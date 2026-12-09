@@ -25,6 +25,16 @@ pub fn format_unix_rfc3339(unix_secs: u64, subsec_nanos: u32) -> String {
     )
 }
 
+/// Return UTC `(year, month, day)` offset by `delta_days` from today.
+pub fn utc_date_offset_days(delta_days: i64) -> (i32, u8, u8) {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let days = (duration.as_secs() / 86_400) as i64 + delta_days;
+    let (year, month, day) = civil_from_days(days);
+    (year as i32, month as u8, day as u8)
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

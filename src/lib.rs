@@ -1,6 +1,10 @@
 pub mod audit;
+pub mod ca;
 pub mod cli;
 pub mod config;
 pub mod error;
 pub mod lockfile;
+pub mod proxy;
+pub mod scrubber;
 pub mod timeutil;
+pub mod vault;
