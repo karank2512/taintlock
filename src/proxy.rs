@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,11 @@ use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTa
 use crate::ca::SessionCa;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
+use crate::lockfile::sha256_hex;
 use crate::scrubber::SlidingWindowScrubber;
+use crate::taint::{
+    ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome, SinkKind, TaintEngine,
+};
 use crate::vault::SecretVault;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -27,12 +32,26 @@ const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_READ_BUF_SIZE: usize = 8 * 1024;
 
 /// Configuration options for starting the local selective TLS proxy.
-#[derive(Debug, Clone)]
 pub struct ProxyOptions {
     pub session_id: String,
     /// Optional additional upstream CA certificates (used for local loopback HTTPS test servers).
     pub upstream_extra_roots: Vec<CertificateDer<'static>>,
     pub max_request_body_bytes: usize,
+    /// Optional shared session taint engine enabling cross-surface IFC enforcement.
+    pub taint: Option<Arc<TaintEngine>>,
+    /// Out-of-band approval gate invoked when a tainted sink policy is `prompt`.
+    pub approval_gate: Arc<dyn ApprovalGate>,
+}
+
+impl fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("session_id", &self.session_id)
+            .field("upstream_extra_roots", &self.upstream_extra_roots.len())
+            .field("max_request_body_bytes", &self.max_request_body_bytes)
+            .field("taint_enabled", &self.taint.is_some())
+            .finish()
+    }
 }
 
 impl Default for ProxyOptions {
@@ -41,6 +60,8 @@ impl Default for ProxyOptions {
             session_id: "session".to_string(),
             upstream_extra_roots: Vec::new(),
             max_request_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            taint: None,
+            approval_gate: Arc::new(NonInteractiveDenyGate),
         }
     }
 }
@@ -74,6 +95,8 @@ struct ProxyState {
     vault: Arc<SecretVault>,
     ca: Arc<SessionCa>,
     audit: Option<Arc<Mutex<AuditLogger>>>,
+    taint: Option<Arc<TaintEngine>>,
+    approval_gate: Arc<dyn ApprovalGate>,
     tls_connector: TlsConnector,
     session_id: String,
     max_request_body_bytes: usize,
@@ -122,6 +145,8 @@ impl ProxyServer {
             vault,
             ca,
             audit,
+            taint: options.taint,
+            approval_gate: options.approval_gate,
             tls_connector: TlsConnector::from(client_tls),
             session_id: options.session_id,
             max_request_body_bytes: options.max_request_body_bytes,
@@ -336,6 +361,19 @@ async fn handle_intercepted_https(
         }
     };
 
+    if let Some(deny_reason) =
+        enforce_http_taint_gate(&state, "https", host, &req.method, &req.target, &req_body).await
+    {
+        write_error_response(
+            &mut client_stream,
+            403,
+            "Forbidden",
+            &format!("taintlock: {}", deny_reason),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let upstream_tcp = match TcpStream::connect((host, port)).await {
         Ok(conn) => conn,
         Err(_) => {
@@ -381,6 +419,15 @@ async fn handle_intercepted_https(
     let (status_code, redacted_secrets) =
         relay_and_scrub_response(upstream_tls, &mut client_stream, &req.method, &state.vault)
             .await?;
+
+    record_http_taint_effects(
+        &state,
+        "https",
+        host,
+        &req.method,
+        &req.target,
+        !authorized.injected_secrets.is_empty(),
+    );
 
     let owasp_tag = if redacted_secrets.is_empty() {
         OwaspTag::None
@@ -483,6 +530,19 @@ async fn handle_plain_http(
         }
     };
 
+    if let Some(deny_reason) =
+        enforce_http_taint_gate(&state, "http", &host, &req.method, &origin_target, &body).await
+    {
+        write_error_response(
+            &mut client,
+            403,
+            "Forbidden",
+            &format!("taintlock: {}", deny_reason),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(conn) => conn,
         Err(_) => {
@@ -509,7 +569,131 @@ async fn handle_plain_http(
     .await?;
 
     let _ = relay_and_scrub_response(upstream, &mut client, &req.method, &state.vault).await?;
+    record_http_taint_effects(&state, "http", &host, &req.method, &origin_target, false);
     Ok(())
+}
+
+fn is_mutating_http_method(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+async fn enforce_http_taint_gate(
+    state: &Arc<ProxyState>,
+    scheme: &str,
+    host: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Option<String> {
+    let taint = state.taint.as_ref()?;
+    if !is_mutating_http_method(method) {
+        return None;
+    }
+
+    let path_only = target.split('?').next().unwrap_or(target);
+    let action = SinkAction {
+        surface: AuditSurface::Http,
+        kind: SinkKind::ExternalHttpWrite,
+        target: host.to_string(),
+        method: method.to_string(),
+        path: path_only.to_string(),
+        summary: format!(
+            "{} {}://{}{} ({} bytes)",
+            method,
+            scheme,
+            host,
+            path_only,
+            body.len()
+        ),
+        payload_sha256: Some(sha256_hex(body)),
+    };
+
+    let taint_clone = Arc::clone(taint);
+    let gate_clone = Arc::clone(&state.approval_gate);
+    let outcome =
+        tokio::task::spawn_blocking(move || taint_clone.enforce_sink(&action, gate_clone.as_ref()))
+            .await;
+
+    match outcome {
+        Ok(SinkEnforcementOutcome::Allowed {
+            via_approval,
+            cleared_taint,
+            action_sha256,
+        }) => {
+            if cleared_taint {
+                state.record_audit(
+                    "taint_cleared_by_human",
+                    OwaspTag::None,
+                    AuditDecision::Allow,
+                    json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
+                );
+            }
+            if via_approval {
+                state.record_audit(
+                    "taint_sink_approved_once",
+                    OwaspTag::None,
+                    AuditDecision::Allow,
+                    json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
+                );
+            }
+            None
+        }
+        Ok(SinkEnforcementOutcome::Denied {
+            action_sha256,
+            reason,
+        }) => {
+            state.record_audit(
+                "taint_sink_denied",
+                OwaspTag::Asi01,
+                AuditDecision::Deny,
+                json!({
+                    "host": host,
+                    "method": method,
+                    "path": path_only,
+                    "action_sha256": action_sha256,
+                    "reason": reason
+                }),
+            );
+            Some(reason)
+        }
+        Err(_) => Some("internal approval gate failure".to_string()),
+    }
+}
+
+fn record_http_taint_effects(
+    state: &Arc<ProxyState>,
+    scheme: &str,
+    host: &str,
+    method: &str,
+    target: &str,
+    used_vaulted_secret: bool,
+) {
+    let Some(taint) = state.taint.as_ref() else {
+        return;
+    };
+    let path_only = target.split('?').next().unwrap_or(target);
+
+    if method == "GET" && !taint.is_trusted_read_host(host) {
+        let source = format!("GET {}://{}{}", scheme, host, path_only);
+        taint.mark_untrusted_read(AuditSurface::Http, source.clone());
+        state.record_audit(
+            "taint_marked_untrusted",
+            OwaspTag::None,
+            AuditDecision::Info,
+            json!({"host": host, "method": method, "path": path_only, "source": source}),
+        );
+    }
+
+    if used_vaulted_secret && !taint.is_llm_host(host) {
+        let source = format!("{} {}://{}{}", method, scheme, host, path_only);
+        taint.mark_sensitive_read(AuditSurface::Http, source.clone());
+        state.record_audit(
+            "taint_marked_sensitive",
+            OwaspTag::None,
+            AuditDecision::Info,
+            json!({"host": host, "method": method, "path": path_only, "source": source}),
+        );
+    }
 }
 
 async fn send_upstream_request<W: AsyncWrite + Unpin>(

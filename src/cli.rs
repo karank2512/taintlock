@@ -38,11 +38,21 @@ pub enum Commands {
     Validate(ValidateArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NonInteractiveMode {
+    Deny,
+    Prompt,
+}
+
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Path to the strict taintlock.yaml policy manifest.
     #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
     pub config: PathBuf,
+
+    /// Behavior when a tainted Tier 1 sink requires approval without an interactive TTY.
+    #[arg(long, value_enum, default_value_t = NonInteractiveMode::Prompt)]
+    pub non_interactive: NonInteractiveMode,
 
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -144,10 +154,10 @@ pub fn dispatch(cli: Cli) -> Result<()> {
 
 fn handle_run(args: RunArgs) -> Result<()> {
     let _cfg = Config::from_file(&args.config)?;
-    let _ = &args.command;
+    let _ = (&args.command, args.non_interactive);
     Err(TaintLockError::NotImplemented {
         command: "run".to_string(),
-        planned_day: "Days 2 to 5 (TLS proxy, taint engine, and OS confinement)".to_string(),
+        planned_day: "Days 4 to 5 (MCP proxy and OS confinement wiring)".to_string(),
     })
 }
 
