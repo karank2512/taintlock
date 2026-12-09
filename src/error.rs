@@ -1,0 +1,98 @@
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+/// Unified fail-closed error type for TaintLock operations.
+#[derive(Debug)]
+pub enum TaintLockError {
+    Io {
+        path: Option<PathBuf>,
+        source: io::Error,
+    },
+    ConfigParse(String),
+    ConfigValidation(String),
+    LockfileParse(String),
+    LockfileValidation(String),
+    LockfileMismatch {
+        server: String,
+        expected: String,
+        actual: String,
+    },
+    AuditFormat {
+        line: usize,
+        reason: String,
+    },
+    AuditChainBroken {
+        line: usize,
+        reason: String,
+    },
+    NotImplemented {
+        command: String,
+        planned_day: String,
+    },
+    CliUsage(String),
+}
+
+impl TaintLockError {
+    pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            path: Some(path.into()),
+            source,
+        }
+    }
+
+    pub fn io_no_path(source: io::Error) -> Self {
+        Self::Io { path: None, source }
+    }
+}
+
+impl fmt::Display for TaintLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                path: Some(path),
+                source,
+            } => write!(f, "I/O error on {}: {}", path.display(), source),
+            Self::Io { path: None, source } => write!(f, "I/O error: {}", source),
+            Self::ConfigParse(msg) => write!(f, "config parse error: {}", msg),
+            Self::ConfigValidation(msg) => write!(f, "config validation error: {}", msg),
+            Self::LockfileParse(msg) => write!(f, "lockfile parse error: {}", msg),
+            Self::LockfileValidation(msg) => write!(f, "lockfile validation error: {}", msg),
+            Self::LockfileMismatch {
+                server,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "lockfile digest mismatch for MCP server '{}': expected {}, got {}",
+                server, expected, actual
+            ),
+            Self::AuditFormat { line, reason } => {
+                write!(f, "audit log format error at line {}: {}", line, reason)
+            }
+            Self::AuditChainBroken { line, reason } => {
+                write!(f, "audit hash chain broken at line {}: {}", line, reason)
+            }
+            Self::NotImplemented {
+                command,
+                planned_day,
+            } => write!(
+                f,
+                "command '{}' is not yet implemented (scheduled for {}); failing closed",
+                command, planned_day
+            ),
+            Self::CliUsage(msg) => write!(f, "CLI error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for TaintLockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, TaintLockError>;
