@@ -442,9 +442,20 @@ fn day7_sigterm_cleans_up_temp_ca_and_unix_socket_with_zero_stray_files() {
         }
     });
 
-    let ready_line = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("timed out waiting for READY line from taintlock run");
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_line = loop {
+        let remaining = ready_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for READY line from taintlock run"
+        );
+        let line = rx
+            .recv_timeout(remaining)
+            .expect("timed out waiting for READY line from taintlock run");
+        if line.trim().starts_with("READY|") {
+            break line;
+        }
+    };
     let trimmed = ready_line.trim();
     let parts: Vec<&str> = trimmed.split('|').collect();
     assert_eq!(parts.len(), 3, "unexpected READY line: {:?}", trimmed);
