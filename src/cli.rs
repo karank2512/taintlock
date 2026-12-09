@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -13,6 +15,10 @@ use crate::lockfile::Lockfile;
 use crate::mcp::{
     AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
 };
+use crate::ptywrap::{run_supervised, SupervisorRunOptions};
+use crate::reposcan::scan_repository;
+use crate::sandbox::apply_landlock_and_exec;
+use crate::taint::{ApprovalGate, NonInteractiveDenyGate, TtyApprovalGate};
 
 pub const DEFAULT_CONFIG_PATH: &str = "taintlock.yaml";
 pub const DEFAULT_LOCK_PATH: &str = "taintlock.lock";
@@ -42,6 +48,9 @@ pub enum Commands {
     Audit(AuditArgs),
     /// Strictly validate taintlock.yaml (and optionally taintlock.lock) and exit non-zero on error.
     Validate(ValidateArgs),
+    /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
+    #[command(name = "__landlock-exec", hide = true)]
+    LandlockExec(LandlockExecArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -60,7 +69,26 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = NonInteractiveMode::Prompt)]
     pub non_interactive: NonInteractiveMode,
 
+    /// Optional override path for the hash-chained JSONL audit log.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+
+    /// Optional hard execution timeout in seconds for the confined command.
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+
     /// Command and arguments to execute under supervision.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LandlockExecArgs {
+    /// Path to the JSON-encoded SandboxSpec written by the supervisor.
+    #[arg(long)]
+    pub spec: PathBuf,
+
+    /// Target command and arguments to exec after applying Landlock rules.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
@@ -126,6 +154,10 @@ pub struct CheckRepoArgs {
     /// Optional policy manifest to validate alongside repository inspection.
     #[arg(short, long)]
     pub config: Option<PathBuf>,
+
+    /// Optional path to taintlock.lock to verify whether repository MCP servers are pinned.
+    #[arg(long)]
+    pub lock: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -154,29 +186,60 @@ pub struct ValidateArgs {
     pub lock: Option<PathBuf>,
 }
 
-pub fn run_from_env() -> Result<()> {
+pub fn run_from_env() -> Result<u8> {
     let cli = Cli::parse();
     dispatch(cli)
 }
 
-pub fn dispatch(cli: Cli) -> Result<()> {
+pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Run(args) => handle_run(args),
-        Commands::McpProxy(args) => handle_mcp_proxy(args),
-        Commands::Init(args) => handle_init(args),
-        Commands::CheckRepo(args) => handle_check_repo(args),
-        Commands::Audit(args) => handle_audit(args),
-        Commands::Validate(args) => handle_validate(args),
+        Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
+        Commands::Init(args) => handle_init(args).map(|()| 0),
+        Commands::CheckRepo(args) => handle_check_repo(args).map(|()| 0),
+        Commands::Audit(args) => handle_audit(args).map(|()| 0),
+        Commands::Validate(args) => handle_validate(args).map(|()| 0),
+        Commands::LandlockExec(args) => {
+            apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
+        }
     }
 }
 
-fn handle_run(args: RunArgs) -> Result<()> {
-    let _cfg = Config::from_file(&args.config)?;
-    let _ = (&args.command, args.non_interactive);
-    Err(TaintLockError::NotImplemented {
-        command: "run".to_string(),
-        planned_day: "Day 5 (OS kernel confinement and PTY supervisor)".to_string(),
-    })
+fn handle_run(args: RunArgs) -> Result<u8> {
+    let cfg = Config::from_file(&args.config)?;
+    let config_dir = args
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let approval_gate: Arc<dyn ApprovalGate> = match args.non_interactive {
+        NonInteractiveMode::Deny => Arc::new(NonInteractiveDenyGate),
+        NonInteractiveMode::Prompt => Arc::new(TtyApprovalGate),
+    };
+
+    let options = SupervisorRunOptions {
+        config_dir,
+        command: args.command,
+        approval_gate,
+        audit_path_override: args.audit,
+        home_dir_override: None,
+        secret_backend: None,
+        timeout: args.timeout_secs.map(Duration::from_secs),
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(TaintLockError::io_no_path)?;
+    let mut stdout = io::stdout();
+    let res = rt.block_on(run_supervised(&cfg, options, &mut stdout));
+    rt.shutdown_background();
+
+    let pty_result = res?;
+    let code = u8::try_from(pty_result.exit_code).unwrap_or(1);
+    Ok(code)
 }
 
 fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
@@ -265,16 +328,39 @@ fn handle_check_repo(args: CheckRepoArgs) -> Result<()> {
     if let Some(config_path) = &args.config {
         let _cfg = Config::from_file(config_path)?;
     }
-    if !Path::new(&args.path).exists() {
-        return Err(TaintLockError::CliUsage(format!(
-            "repository path {} does not exist",
+
+    let lockfile = match &args.lock {
+        Some(lp) => Some(Lockfile::from_file(lp)?),
+        None => {
+            let default_lock = args.path.join(DEFAULT_LOCK_PATH);
+            if default_lock.exists() {
+                Some(Lockfile::from_file(&default_lock)?)
+            } else {
+                None
+            }
+        }
+    };
+
+    let findings = scan_repository(&args.path, lockfile.as_ref())?;
+    if findings.is_empty() {
+        println!(
+            "repository check clean ({}): 0 findings",
             args.path.display()
-        )));
+        );
+        return Ok(());
     }
-    Err(TaintLockError::NotImplemented {
-        command: "check-repo".to_string(),
-        planned_day: "Day 5 (static repository pre-flight detector)".to_string(),
-    })
+
+    for f in &findings {
+        eprintln!(
+            "[{}] {}: {} ({})",
+            f.severity, f.path, f.message, f.category
+        );
+    }
+    Err(TaintLockError::RepoScan(format!(
+        "detected {} security finding(s) in {}",
+        findings.len(),
+        args.path.display()
+    )))
 }
 
 fn handle_audit(args: AuditArgs) -> Result<()> {
