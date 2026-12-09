@@ -153,6 +153,7 @@ The harness has its own tests ([tests/bench_selftest.rs](tests/bench_selftest.rs
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:
 * **Linux kernel requirement:** Landlock filesystem confinement works on Linux 5.15+, while TCP connect port restriction requires Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, TaintLock prints an explicit startup warning noting that raw-socket blocking requires Linux 6.7+ or a network namespace.
+* **Reserved policy field:** `taint.sensitive_paths` is accepted and validated but not enforced: listing a path there does not block reads of it or taint the session. Use `sandbox.deny_read` to block reads of a file. On Linux, the Landlock rules grant the whole workspace and do not carve denied files out of it, so workspace files such as `.env` are kernel-denied on macOS only. See [THREAT_MODEL.md](THREAT_MODEL.md).
 * **Auth modes:** `api-key` mode vaults LLM API keys as opaque handles; `oauth-compat` mode grants narrow read-only access to agent OAuth config directories (such as `~/.claude`) while keeping project secrets, taint gates, and credential directory denials enforced.
 * **WebSocket / pinned TLS hosts:** HTTP/1.1 `Upgrade` requests return `501 Not Implemented` on `intercept_hosts`; hosts that require opaque TLS tunneling (such as certificate-pinned registries) belong in `tunnel_hosts` and can never receive injected secrets.
 
