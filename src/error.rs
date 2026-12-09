@@ -3,6 +3,7 @@ use std::io;
 use std::path::PathBuf;
 
 /// Unified fail-closed error type for TaintLock operations.
+/// Secret values must never be embedded in error strings.
 #[derive(Debug)]
 pub enum TaintLockError {
     Io {
@@ -26,6 +27,9 @@ pub enum TaintLockError {
         line: usize,
         reason: String,
     },
+    Vault(String),
+    Ca(String),
+    Proxy(String),
     NotImplemented {
         command: String,
         planned_day: String,
@@ -73,6 +77,9 @@ impl fmt::Display for TaintLockError {
             Self::AuditChainBroken { line, reason } => {
                 write!(f, "audit hash chain broken at line {}: {}", line, reason)
             }
+            Self::Vault(msg) => write!(f, "vault error: {}", msg),
+            Self::Ca(msg) => write!(f, "session CA error: {}", msg),
+            Self::Proxy(msg) => write!(f, "proxy error: {}", msg),
             Self::NotImplemented {
                 command,
                 planned_day,
