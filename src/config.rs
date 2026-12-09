@@ -242,6 +242,11 @@ impl Config {
             AuthMode::OauthCompat => STARTER_OAUTH_COMPAT_YAML.to_string(),
         }
     }
+
+    /// Generate a strict starter configuration for Codex CLI (`api.openai.com`).
+    pub fn starter_codex_yaml() -> String {
+        STARTER_CODEX_CLI_YAML.to_string()
+    }
 }
 
 fn validate_secrets(secrets: &[SecretConfig], intercept_hosts: &BTreeSet<String>) -> Result<()> {
@@ -778,6 +783,70 @@ sandbox:
     - ~/Library/LaunchAgents
   allow_oauth_paths:
     - ~/.claude
+
+mcp_servers: []
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true
+"#;
+
+const STARTER_CODEX_CLI_YAML: &str = r#"version: 1
+
+profile:
+  name: codex-cli
+  auth_mode: api-key
+
+egress:
+  intercept_hosts:
+    - api.openai.com
+  tunnel_hosts:
+    - crates.io
+    - registry.npmjs.org
+  llm_hosts:
+    - api.openai.com
+
+secrets:
+  - name: OPENAI_API_KEY
+    source:
+      type: keychain
+      service: taintlock-openai
+      account: default
+    inject:
+      - host: api.openai.com
+        methods:
+          - POST
+        path_prefix: /v1/
+        header: Authorization
+        prefix: "Bearer "
+
+taint:
+  on_untrusted_read:
+    external_write: prompt
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: prompt
+  sensitive_paths:
+    - .env
+    - .env.local
+  trusted_read_hosts:
+    - api.openai.com
+
+sandbox:
+  workspace: "."
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
 
 mcp_servers: []
 

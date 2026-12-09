@@ -1,0 +1,51 @@
+version: 1
+
+profile:
+  name: claude-code-oauth
+  auth_mode: oauth-compat
+
+egress:
+  intercept_hosts:
+    - api.anthropic.com
+  tunnel_hosts:
+    - crates.io
+    - registry.npmjs.org
+  llm_hosts:
+    - api.anthropic.com
+
+secrets: []
+
+taint:
+  on_untrusted_read:
+    external_write: prompt
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: prompt
+  sensitive_paths:
+    - .env
+    - .env.local
+  trusted_read_hosts:
+    - api.anthropic.com
+
+sandbox:
+  workspace: "."
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths:
+    - ~/.claude
+
+mcp_servers: []
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true

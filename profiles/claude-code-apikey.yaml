@@ -1,0 +1,61 @@
+version: 1
+
+profile:
+  name: claude-code-apikey
+  auth_mode: api-key
+
+egress:
+  intercept_hosts:
+    - api.anthropic.com
+  tunnel_hosts:
+    - crates.io
+    - registry.npmjs.org
+  llm_hosts:
+    - api.anthropic.com
+
+secrets:
+  - name: ANTHROPIC_API_KEY
+    source:
+      type: keychain
+      service: taintlock-anthropic
+      account: default
+    inject:
+      - host: api.anthropic.com
+        methods:
+          - POST
+        path_prefix: /v1/
+        header: x-api-key
+
+taint:
+  on_untrusted_read:
+    external_write: prompt
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: prompt
+  sensitive_paths:
+    - .env
+    - .env.local
+  trusted_read_hosts:
+    - api.anthropic.com
+
+sandbox:
+  workspace: "."
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
+
+mcp_servers: []
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true
