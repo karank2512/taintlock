@@ -308,6 +308,18 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
             .map_err(|err| TaintLockError::Sandbox(format!("landlock CA rule failed: {}", err)))?;
     }
 
+    // Allow read/execute of the taintlock binary itself so session PATH shims and mcp-proxy
+    // can invoke `taintlock __shim` / `taintlock mcp-proxy` inside Landlock confinement.
+    if let Ok(self_exe) = std::env::current_exe() {
+        if let Ok(fd) = PathFd::new(&self_exe) {
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(fd, read_access))
+                .map_err(|err| {
+                    TaintLockError::Sandbox(format!("landlock self_exe rule failed: {}", err))
+                })?;
+        }
+    }
+
     // Narrow OAuth compatibility read paths (only populated in oauth-compat mode).
     for oauth_path in &spec.allow_oauth_paths {
         if oauth_path.exists() {

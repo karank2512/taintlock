@@ -18,7 +18,11 @@ use crate::mcp::{
 use crate::ptywrap::{run_supervised, SupervisorRunOptions};
 use crate::reposcan::scan_repository;
 use crate::sandbox::apply_landlock_and_exec;
+use crate::shims::execute_shim;
 use crate::taint::{ApprovalGate, NonInteractiveDenyGate, TtyApprovalGate};
+use crate::wrap::{
+    build_agent_command, rollback_mcp_config_file, wrap_mcp_config_file, AgentTarget,
+};
 
 pub const DEFAULT_CONFIG_PATH: &str = "taintlock.yaml";
 pub const DEFAULT_LOCK_PATH: &str = "taintlock.lock";
@@ -38,6 +42,10 @@ pub struct Cli {
 pub enum Commands {
     /// Run a coding agent or command inside the TaintLock supervisor.
     Run(RunArgs),
+    /// Ergonomic wrapper launching Claude Code or Codex CLI under TaintLock supervision.
+    Wrap(WrapArgs),
+    /// Wrap or roll back an MCP config JSON file so servers run through taintlock mcp-proxy.
+    McpWrap(McpWrapArgs),
     /// Wrap an MCP stdio server with SHA-256 tools/list pinning and shared taint tracking.
     McpProxy(McpProxyArgs),
     /// Generate a strict starter taintlock.yaml policy file.
@@ -51,12 +59,21 @@ pub enum Commands {
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
+    /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
+    #[command(name = "__shim", hide = true)]
+    Shim(ShimArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum NonInteractiveMode {
     Deny,
     Prompt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WrapAgentArg {
+    Claude,
+    Codex,
 }
 
 #[derive(Debug, Args)]
@@ -77,9 +94,67 @@ pub struct RunArgs {
     #[arg(long)]
     pub timeout_secs: Option<u64>,
 
+    /// Enable temporary session-scoped PATH shims for git, gh, and ssh taint checks.
+    #[arg(long, default_value_t = false)]
+    pub enable_shims: bool,
+
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WrapArgs {
+    /// Coding agent to supervise (`claude` or `codex`).
+    #[arg(value_enum)]
+    pub agent: WrapAgentArg,
+
+    /// Path to the strict taintlock.yaml policy manifest.
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+
+    /// Behavior when a tainted Tier 1 sink requires approval without an interactive TTY.
+    #[arg(long, value_enum, default_value_t = NonInteractiveMode::Prompt)]
+    pub non_interactive: NonInteractiveMode,
+
+    /// Optional override path for the hash-chained JSONL audit log.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+
+    /// Enable temporary session-scoped PATH shims for git, gh, and ssh taint checks.
+    #[arg(long, default_value_t = false)]
+    pub enable_shims: bool,
+
+    /// Validate policy and print the supervised launch plan without executing the agent binary.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Extra arguments forwarded to the coding agent.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpWrapArgs {
+    /// Path to `.mcp.json` or `.cursor/mcp.json` to wrap or roll back.
+    #[arg(short, long)]
+    pub file: PathBuf,
+
+    /// Path to `taintlock.yaml` passed to wrapped `taintlock mcp-proxy` entries.
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+
+    /// Path to `taintlock.lock` passed to wrapped `taintlock mcp-proxy` entries.
+    #[arg(long, default_value = DEFAULT_LOCK_PATH)]
+    pub lock: PathBuf,
+
+    /// Optional path to the `taintlock` binary written into wrapped entries (defaults to current executable).
+    #[arg(long)]
+    pub taintlock_bin: Option<PathBuf>,
+
+    /// Restore the original MCP config file from `<file>.taintlock.bak`.
+    #[arg(long, default_value_t = false)]
+    pub rollback: bool,
 }
 
 #[derive(Debug, Args)]
@@ -91,6 +166,16 @@ pub struct LandlockExecArgs {
     /// Target command and arguments to exec after applying Landlock rules.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ShimArgs {
+    /// Tool name (`git`, `gh`, or `ssh`).
+    pub tool: String,
+
+    /// Original command arguments passed to the shimmed tool.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -128,6 +213,7 @@ pub struct McpProxyArgs {
 pub enum InitProfile {
     ApiKey,
     OauthCompat,
+    CodexCli,
 }
 
 #[derive(Debug, Args)]
@@ -194,6 +280,8 @@ pub fn run_from_env() -> Result<u8> {
 pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Run(args) => handle_run(args),
+        Commands::Wrap(args) => handle_wrap(args),
+        Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
         Commands::Init(args) => handle_init(args).map(|()| 0),
         Commands::CheckRepo(args) => handle_check_repo(args).map(|()| 0),
@@ -202,6 +290,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::LandlockExec(args) => {
             apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
         }
+        Commands::Shim(args) => execute_shim(&args.tool, &args.args),
     }
 }
 
@@ -227,6 +316,9 @@ fn handle_run(args: RunArgs) -> Result<u8> {
         home_dir_override: None,
         secret_backend: None,
         timeout: args.timeout_secs.map(Duration::from_secs),
+        enable_shims: args.enable_shims,
+        taintlock_bin_override: None,
+        upstream_extra_roots: Vec::new(),
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -240,6 +332,73 @@ fn handle_run(args: RunArgs) -> Result<u8> {
     let pty_result = res?;
     let code = u8::try_from(pty_result.exit_code).unwrap_or(1);
     Ok(code)
+}
+
+fn handle_wrap(args: WrapArgs) -> Result<u8> {
+    let cfg = Config::from_file(&args.config)?;
+    let target = match args.agent {
+        WrapAgentArg::Claude => AgentTarget::Claude,
+        WrapAgentArg::Codex => AgentTarget::Codex,
+    };
+    let command = build_agent_command(target, &args.extra_args);
+
+    if args.dry_run {
+        let secret_names: Vec<&str> = cfg.secrets.iter().map(|s| s.name.as_str()).collect();
+        println!(
+            "wrap dry-run: agent={} command={:?} profile={} auth_mode={:?} intercept_hosts={} tunnel_hosts={} secrets={:?} shims={}",
+            target.binary_name(),
+            command,
+            cfg.profile.name,
+            cfg.profile.auth_mode,
+            cfg.egress.intercept_hosts.len(),
+            cfg.egress.tunnel_hosts.len(),
+            secret_names,
+            args.enable_shims
+        );
+        return Ok(0);
+    }
+
+    handle_run(RunArgs {
+        config: args.config,
+        non_interactive: args.non_interactive,
+        audit: args.audit,
+        timeout_secs: None,
+        enable_shims: args.enable_shims,
+        command,
+    })
+}
+
+fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {
+    if args.rollback {
+        let backup = rollback_mcp_config_file(&args.file)?;
+        println!(
+            "rolled back {} from {}",
+            args.file.display(),
+            backup.display()
+        );
+        return Ok(());
+    }
+
+    let _cfg = Config::from_file(&args.config)?;
+    let taintlock_bin = match args.taintlock_bin {
+        Some(p) => p,
+        None => env::current_exe().map_err(|err| {
+            TaintLockError::CliUsage(format!(
+                "failed to determine taintlock binary path: {}",
+                err
+            ))
+        })?,
+    };
+
+    let result = wrap_mcp_config_file(&args.file, &taintlock_bin, &args.config, &args.lock)?;
+    println!(
+        "wrapped {} server(s) in {} (skipped {} already wrapped; backup={})",
+        result.wrapped_servers.len(),
+        result.target_file.display(),
+        result.skipped_already_wrapped.len(),
+        result.backup_file.display()
+    );
+    Ok(())
 }
 
 fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
@@ -306,11 +465,11 @@ fn handle_init(args: InitArgs) -> Result<()> {
         )));
     }
 
-    let auth_mode = match args.profile {
-        InitProfile::ApiKey => AuthMode::ApiKey,
-        InitProfile::OauthCompat => AuthMode::OauthCompat,
+    let yaml = match args.profile {
+        InitProfile::ApiKey => Config::starter_yaml(AuthMode::ApiKey),
+        InitProfile::OauthCompat => Config::starter_yaml(AuthMode::OauthCompat),
+        InitProfile::CodexCli => Config::starter_codex_yaml(),
     };
-    let yaml = Config::starter_yaml(auth_mode);
     // Self-check generated manifest before writing so init can never emit invalid policy.
     let _ = Config::from_yaml_str(&yaml)?;
 

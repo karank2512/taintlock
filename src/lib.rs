@@ -11,6 +11,8 @@ pub mod ptywrap;
 pub mod reposcan;
 pub mod sandbox;
 pub mod scrubber;
+pub mod shims;
 pub mod taint;
 pub mod timeutil;
 pub mod vault;
+pub mod wrap;

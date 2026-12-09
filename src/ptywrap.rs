@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use rustls_pki_types::CertificateDer;
 use serde_json::json;
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
@@ -16,6 +17,7 @@ use crate::ipc::IpcServer;
 use crate::proxy::{ProxyOptions, ProxyServer};
 use crate::sandbox::{prepare_sandboxed_command, SandboxSpec};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
+use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
 use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine};
 use crate::vault::{HostSecretBackend, SecretBackend, SecretVault};
 
@@ -35,6 +37,13 @@ pub struct SupervisorRunOptions {
     pub home_dir_override: Option<PathBuf>,
     pub secret_backend: Option<Arc<dyn SecretBackend>>,
     pub timeout: Option<Duration>,
+    /// When true, generates temporary per-session PATH shims (`git`, `gh`, `ssh`) inside the
+    /// ephemeral session tmpdir without touching host PATH or user directories.
+    pub enable_shims: bool,
+    /// Optional explicit path to the `taintlock` binary for generated shims (defaults to current_exe).
+    pub taintlock_bin_override: Option<PathBuf>,
+    /// Optional additional upstream root CA certs (for local loopback integration tests).
+    pub upstream_extra_roots: Vec<CertificateDer<'static>>,
 }
 
 /// RAII cleanup guard ensuring temporary session directories (CA PEM, Seatbelt/Landlock spec,
@@ -249,6 +258,7 @@ pub async fn run_supervised(
         Some(Arc::clone(&audit)),
         ProxyOptions {
             session_id: session_id.clone(),
+            upstream_extra_roots: options.upstream_extra_roots,
             taint: Some(Arc::clone(&taint)),
             approval_gate: Arc::clone(&options.approval_gate),
             ..ProxyOptions::default()
@@ -302,7 +312,7 @@ pub async fn run_supervised(
     for (k, v) in ipc.child_env_vars() {
         env_set.push((k.to_string(), v));
     }
-    // 5. Session paths and HOME.
+    // 5. Session paths, optional temp-only PATH shims, and HOME.
     env_set.push((
         "TMPDIR".to_string(),
         spec.tmpdir.to_string_lossy().into_owned(),
@@ -312,6 +322,24 @@ pub async fn run_supervised(
         spec.home_dir.to_string_lossy().into_owned(),
     ));
     env_set.push(("TAINTLOCK_SESSION_ID".to_string(), session_id.clone()));
+
+    if options.enable_shims {
+        let shim_dir = spec.tmpdir.join("shims");
+        let self_bin = match options.taintlock_bin_override {
+            Some(p) => p,
+            None => env::current_exe().map_err(|err| {
+                TaintLockError::Sandbox(format!("failed to resolve taintlock binary: {}", err))
+            })?,
+        };
+        install_session_shims(&shim_dir, &self_bin)?;
+        let existing_path = env::var("PATH").ok();
+        let new_path = prepend_shim_dir_to_path(&shim_dir, existing_path.as_deref());
+        env_set.push(("PATH".to_string(), new_path));
+        env_set.push((
+            SHIM_DIR_ENV.to_string(),
+            shim_dir.to_string_lossy().into_owned(),
+        ));
+    }
 
     if let Ok(mut guard) = audit.lock() {
         let _ = guard.append(AuditEvent {
