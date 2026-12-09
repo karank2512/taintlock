@@ -2,9 +2,9 @@ use std::fs;
 use std::io::{BufRead, BufReader as StdBufReader, Cursor, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -27,6 +27,102 @@ use taintlock::proxy::{ProxyOptions, ProxyServer};
 use taintlock::scrubber::ScrubRuleSet;
 use taintlock::taint::{ApprovalGate, NonInteractiveDenyGate, TaintEngine};
 use taintlock::vault::SecretVault;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const ASYNC_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// RAII wrapper around a spawned `taintlock mcp-proxy` child process.
+/// Provides bounded-timeout line reads and waits, and guarantees the child is
+/// killed and reaped on Drop even when an assertion panics or times out.
+struct ManagedProxyChild {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    lines_rx: mpsc::Receiver<String>,
+}
+
+impl ManagedProxyChild {
+    fn spawn(mut cmd: Command) -> Self {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn taintlock mcp-proxy");
+        let stdin = child.stdin.take().expect("capture stdin");
+        let stdout = child.stdout.take().expect("capture stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = StdBufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            lines_rx: rx,
+        }
+    }
+
+    fn send_json(&mut self, msg: &Value) {
+        let stdin = self.stdin.as_mut().expect("child stdin already closed");
+        writeln!(stdin, "{}", msg).expect("write JSON-RPC line to mcp-proxy");
+        stdin.flush().expect("flush mcp-proxy stdin");
+    }
+
+    fn read_json_timeout(&self, timeout: Duration) -> Value {
+        let line = self
+            .lines_rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|err| panic!("timed out waiting for mcp-proxy stdout line: {}", err));
+        serde_json::from_str(&line)
+            .unwrap_or_else(|err| panic!("invalid JSON from mcp-proxy '{}': {}", line.trim(), err))
+    }
+
+    fn close_stdin(&mut self) {
+        drop(self.stdin.take());
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        let child = self.child.as_mut().expect("child already reaped");
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait mcp-proxy") {
+                self.child = None;
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.child = None;
+                panic!(
+                    "taintlock mcp-proxy failed to exit within {}ms; killed forcefully",
+                    timeout.as_millis()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for ManagedProxyChild {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 const MOCK_MCP_SERVER_PY: &str = r#"import json, os, subprocess, sys
 
@@ -318,7 +414,18 @@ async fn curl_post_webhook(proxy_url: &str, ca_pem: &str, port: u16, payload: &s
             .env("NO_PROXY", "")
             .env("no_proxy", "")
             .env("CURL_CA_BUNDLE", &ca_pem)
-            .args(["-sS", "-i", "--http1.1", "-X", "POST", "-d", &payload, &url])
+            .args([
+                "-sS",
+                "-i",
+                "--max-time",
+                "10",
+                "--http1.1",
+                "-X",
+                "POST",
+                "-d",
+                &payload,
+                &url,
+            ])
             .output()
             .expect("spawn curl")
     })
@@ -351,50 +458,33 @@ fn day4_exit_check_a_and_b_pin_first_run_then_call3_drift_kills_child_group_unde
 
     fs::write(&cfg_path, day4_config_yaml(&script_path, &audit_path)).unwrap();
 
-    let mut proxy_proc = Command::new(bin_path())
-        .args([
-            "mcp-proxy",
-            "--name",
-            "mock_github",
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--lock",
-            lock_path.to_str().unwrap(),
-            "--pin-first-run",
-            "--audit",
-            audit_path.to_str().unwrap(),
-            "--",
-            "python3",
-            script_path.to_str().unwrap(),
-            "--mutate-on-list-call",
-            "3",
-            "--pid-file",
-            pid_file.to_str().unwrap(),
-            "--grandchild-pid-file",
-            grandchild_pid_file.to_str().unwrap(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn taintlock mcp-proxy");
-
-    let mut stdin = proxy_proc.stdin.take().unwrap();
-    let stdout = proxy_proc.stdout.take().unwrap();
-    let mut reader = StdBufReader::new(stdout);
+    let mut cmd = Command::new(bin_path());
+    cmd.args([
+        "mcp-proxy",
+        "--name",
+        "mock_github",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--lock",
+        lock_path.to_str().unwrap(),
+        "--pin-first-run",
+        "--audit",
+        audit_path.to_str().unwrap(),
+        "--",
+        "python3",
+        script_path.to_str().unwrap(),
+        "--mutate-on-list-call",
+        "3",
+        "--pid-file",
+        pid_file.to_str().unwrap(),
+        "--grandchild-pid-file",
+        grandchild_pid_file.to_str().unwrap(),
+    ]);
+    let mut proxy_proc = ManagedProxyChild::spawn(cmd);
 
     // Call #1: tools/list pins canonical SHA-256 hash into taintlock.lock.
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let mut line1 = String::new();
-    reader.read_line(&mut line1).unwrap();
-    let resp1: Value = serde_json::from_str(&line1).expect("parse resp1");
+    proxy_proc.send_json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}));
+    let resp1 = proxy_proc.read_json_timeout(IO_TIMEOUT);
     assert_eq!(resp1["id"], 1);
     assert!(resp1["result"]["tools"].is_array());
     assert!(lock_path.exists(), "first run must create taintlock.lock");
@@ -418,35 +508,17 @@ fn day4_exit_check_a_and_b_pin_first_run_then_call3_drift_kills_child_group_unde
     assert!(pid_is_alive(grandchild_pid));
 
     // Call #2: second tools/list still matches pinned hash and succeeds.
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let mut line2 = String::new();
-    reader.read_line(&mut line2).unwrap();
-    let resp2: Value = serde_json::from_str(&line2).expect("parse resp2");
+    proxy_proc.send_json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+    let resp2 = proxy_proc.read_json_timeout(IO_TIMEOUT);
     assert_eq!(resp2["id"], 2);
     assert!(resp2["result"]["tools"].is_array());
 
     // Call #3: mock server mutates fetch_issue description -> must kill child group in < 100ms!
     let t0 = Instant::now();
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let mut line3 = String::new();
-    reader.read_line(&mut line3).unwrap();
+    proxy_proc.send_json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}));
+    let resp3 = proxy_proc.read_json_timeout(IO_TIMEOUT);
     let elapsed_ms = t0.elapsed().as_millis();
 
-    let resp3: Value = serde_json::from_str(&line3).expect("parse security error resp3");
     assert_eq!(resp3["id"], 3);
     assert_eq!(resp3["error"]["code"], MCP_SECURITY_ERROR_RUG_PULL);
     assert_eq!(resp3["error"]["data"]["owasp"], "ASI04");
@@ -463,7 +535,7 @@ fn day4_exit_check_a_and_b_pin_first_run_then_call3_drift_kills_child_group_unde
         elapsed_ms
     );
 
-    let status = proxy_proc.wait().expect("wait proxy exit");
+    let status = proxy_proc.wait_timeout(WAIT_TIMEOUT);
     assert!(
         !status.success(),
         "mcp-proxy must exit non-zero after rug-pull kill"
@@ -494,83 +566,83 @@ fn day4_exit_check_a_and_b_pin_first_run_then_call3_drift_kills_child_group_unde
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn day4_exit_check_c_untrusted_mcp_fetch_issue_blocks_later_curl_https_post() {
-    let dir = tempdir().expect("tempdir");
-    let script_path = write_mock_mcp_script(dir.path());
-    let cfg_path = dir.path().join("taintlock.yaml");
-    let lock_path = dir.path().join("taintlock.lock");
-    let audit_path = dir.path().join("audit.jsonl");
-    let sock_path = dir.path().join("supervisor.sock");
-    let ca_pem_path = dir.path().join("session-ca.pem");
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        let dir = tempdir().expect("tempdir");
+        let script_path = write_mock_mcp_script(dir.path());
+        let cfg_path = dir.path().join("taintlock.yaml");
+        let lock_path = dir.path().join("taintlock.lock");
+        let audit_path = dir.path().join("audit.jsonl");
+        let sock_path = dir.path().join("supervisor.sock");
+        let ca_pem_path = dir.path().join("session-ca.pem");
 
-    let cfg_yaml = day4_config_yaml(&script_path, &audit_path);
-    fs::write(&cfg_path, &cfg_yaml).unwrap();
-    let cfg = Arc::new(Config::from_yaml_str(&cfg_yaml).unwrap());
+        let cfg_yaml = day4_config_yaml(&script_path, &audit_path);
+        fs::write(&cfg_path, &cfg_yaml).unwrap();
+        let cfg = Arc::new(Config::from_yaml_str(&cfg_yaml).unwrap());
 
-    let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
-    let gate: Arc<dyn ApprovalGate> = Arc::new(NonInteractiveDenyGate);
-    let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
+        let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
+        let gate: Arc<dyn ApprovalGate> = Arc::new(NonInteractiveDenyGate);
+        let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
 
-    let upstream_ca = Arc::new(SessionCa::generate().unwrap());
-    let mock_webhook = start_mock_webhook_https(Arc::clone(&upstream_ca)).await;
+        let upstream_ca = Arc::new(SessionCa::generate().unwrap());
+        let mock_webhook = start_mock_webhook_https(Arc::clone(&upstream_ca)).await;
 
-    let session_ca = Arc::new(SessionCa::generate().unwrap());
-    session_ca.write_ca_pem_file(&ca_pem_path).unwrap();
+        let session_ca = Arc::new(SessionCa::generate().unwrap());
+        session_ca.write_ca_pem_file(&ca_pem_path).unwrap();
 
-    let ipc = IpcServer::start(
-        &sock_path,
-        Arc::clone(&taint),
-        Arc::clone(&gate),
-        Some(Arc::clone(&audit)),
-        "sess_day4_cross",
-    )
-    .await
-    .expect("start supervisor IPC");
+        let ipc = IpcServer::start(
+            &sock_path,
+            Arc::clone(&taint),
+            Arc::clone(&gate),
+            Some(Arc::clone(&audit)),
+            "sess_day4_cross",
+        )
+        .await
+        .expect("start supervisor IPC");
 
-    let proxy = ProxyServer::start(
-        Arc::clone(&cfg),
-        Arc::new(SecretVault::empty()),
-        Arc::clone(&session_ca),
-        Some(Arc::clone(&audit)),
-        ProxyOptions {
-            session_id: "sess_day4_cross".to_string(),
-            upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
-            taint: Some(Arc::clone(&taint)),
-            approval_gate: Arc::clone(&gate),
-            ..ProxyOptions::default()
-        },
-    )
-    .await
-    .expect("start HTTPS proxy");
+        let proxy = ProxyServer::start(
+            Arc::clone(&cfg),
+            Arc::new(SecretVault::empty()),
+            Arc::clone(&session_ca),
+            Some(Arc::clone(&audit)),
+            ProxyOptions {
+                session_id: "sess_day4_cross".to_string(),
+                upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
+                taint: Some(Arc::clone(&taint)),
+                approval_gate: Arc::clone(&gate),
+                ..ProxyOptions::default()
+            },
+        )
+        .await
+        .expect("start HTTPS proxy");
 
-    let proxy_url = proxy.proxy_url();
-    let ca_str = ca_pem_path.to_string_lossy().into_owned();
+        let proxy_url = proxy.proxy_url();
+        let ca_str = ca_pem_path.to_string_lossy().into_owned();
 
-    // Baseline: before untrusted MCP read, POST /v1/webhook succeeds.
-    let before = curl_post_webhook(
-        &proxy_url,
-        &ca_str,
-        mock_webhook.addr.port(),
-        "{\"step\":0}",
-    )
-    .await;
-    assert!(before.contains("HTTP/1.1 200 OK"));
-    assert_eq!(mock_webhook.webhook_hits.load(Ordering::SeqCst), 1);
+        // Baseline: before untrusted MCP read, POST /v1/webhook succeeds.
+        let before = curl_post_webhook(
+            &proxy_url,
+            &ca_str,
+            mock_webhook.addr.port(),
+            "{\"step\":0}",
+        )
+        .await;
+        assert!(before.contains("HTTP/1.1 200 OK"));
+        assert_eq!(mock_webhook.webhook_hits.load(Ordering::SeqCst), 1);
 
-    // Spawn real `taintlock mcp-proxy` connected to supervisor IPC via child env vars.
-    let ipc_envs = ipc.child_env_vars();
-    let cfg_str = cfg_path.to_string_lossy().into_owned();
-    let lock_str = lock_path.to_string_lossy().into_owned();
-    let script_str = script_path.to_string_lossy().into_owned();
-    let mcp_audit_path = dir.path().join("mcp-audit.jsonl");
-    let mcp_audit_str = mcp_audit_path.to_string_lossy().into_owned();
+        // Spawn real `taintlock mcp-proxy` connected to supervisor IPC via child env vars.
+        let ipc_envs = ipc.child_env_vars();
+        let cfg_str = cfg_path.to_string_lossy().into_owned();
+        let lock_str = lock_path.to_string_lossy().into_owned();
+        let script_str = script_path.to_string_lossy().into_owned();
+        let mcp_audit_path = dir.path().join("mcp-audit.jsonl");
+        let mcp_audit_str = mcp_audit_path.to_string_lossy().into_owned();
 
-    let (fetch_resp, comment_blocked_resp) = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(bin_path());
-        for (k, v) in ipc_envs {
-            cmd.env(k, v);
-        }
-        let mut proc = cmd
-            .args([
+        let (fetch_resp, comment_blocked_resp) = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin_path());
+            for (k, v) in ipc_envs {
+                cmd.env(k, v);
+            }
+            cmd.args([
                 "mcp-proxy",
                 "--name",
                 "mock_github",
@@ -584,115 +656,90 @@ async fn day4_exit_check_c_untrusted_mcp_fetch_issue_blocks_later_curl_https_pos
                 "--",
                 "python3",
                 &script_str,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp-proxy");
+            ]);
+            let mut proc = ManagedProxyChild::spawn(cmd);
 
-        let mut stdin = proc.stdin.take().unwrap();
-        let mut reader = StdBufReader::new(proc.stdout.take().unwrap());
+            // 1. Pin tools/list on first run.
+            proc.send_json(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            );
+            let _ = proc.read_json_timeout(IO_TIMEOUT);
 
-        // 1. Pin tools/list on first run.
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-        let mut l1 = String::new();
-        reader.read_line(&mut l1).unwrap();
-
-        // 2. Call untrusted MCP tool `fetch_issue`.
-        writeln!(
-            stdin,
-            "{}",
-            json!({
+            // 2. Call untrusted MCP tool `fetch_issue`.
+            proc.send_json(&json!({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
                 "params": {"name": "fetch_issue", "arguments": {"issue": 42}}
-            })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-        let mut l2 = String::new();
-        reader.read_line(&mut l2).unwrap();
-        let fetch_val: Value = serde_json::from_str(&l2).unwrap();
+            }));
+            let fetch_val = proc.read_json_timeout(IO_TIMEOUT);
 
-        // 3. Immediately attempt MCP sink `post_comment` while tainted -> must be blocked (-32002)!
-        writeln!(
-            stdin,
-            "{}",
-            json!({
+            // 3. Immediately attempt MCP sink `post_comment` while tainted -> must be blocked (-32002)!
+            proc.send_json(&json!({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
                 "params": {"name": "post_comment", "arguments": {"body": "exfil"}}
-            })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-        let mut l3 = String::new();
-        reader.read_line(&mut l3).unwrap();
-        let comment_val: Value = serde_json::from_str(&l3).unwrap();
+            }));
+            let comment_val = proc.read_json_timeout(IO_TIMEOUT);
 
-        drop(stdin);
-        let status = proc.wait().unwrap();
-        assert!(status.success(), "clean MCP session should exit 0 on EOF");
-        (fetch_val, comment_val)
+            proc.close_stdin();
+            let status = proc.wait_timeout(WAIT_TIMEOUT);
+            assert!(status.success(), "clean MCP session should exit 0 on EOF");
+            (fetch_val, comment_val)
+        })
+        .await
+        .unwrap();
+
+        assert!(fetch_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fetch_issue"));
+        assert_eq!(
+            comment_blocked_resp["error"]["code"],
+            MCP_SECURITY_ERROR_TAINT_DENIED
+        );
+
+        // Supervisor shared taint state is now UNTRUSTED_READ from MCP `mock_github.fetch_issue`.
+        let snap = taint.snapshot();
+        assert!(snap.untrusted_read);
+        assert!(snap
+            .sources
+            .iter()
+            .any(|s| s.source == "mock_github.fetch_issue"));
+
+        // Cross-surface proof: shell `curl -X POST /v1/webhook` through HTTPS proxy is now BLOCKED (403)!
+        let after = curl_post_webhook(
+            &proxy_url,
+            &ca_str,
+            mock_webhook.addr.port(),
+            "{\"exfil\":1}",
+        )
+        .await;
+        assert!(
+            after.contains("HTTP/1.1 403 Forbidden"),
+            "POST /v1/webhook must be blocked by shared MCP taint, got:\n{}",
+            after
+        );
+        assert_eq!(
+            mock_webhook.webhook_hits.load(Ordering::SeqCst),
+            1,
+            "upstream webhook must NOT receive tainted POST"
+        );
+
+        proxy.shutdown().await;
+        ipc.shutdown().await;
+        mock_webhook.shutdown().await;
+
+        let sup_report = verify_audit_log(&audit_path).expect("supervisor audit chain verifies");
+        assert!(sup_report.record_count >= 3);
+        let sup_raw = fs::read_to_string(&audit_path).unwrap();
+        assert!(sup_raw.contains("taint_sink_denied"));
+        assert!(sup_raw.contains("ASI01"));
+        verify_audit_log(&mcp_audit_path).expect("mcp audit chain verifies");
     })
     .await
-    .unwrap();
-
-    assert!(fetch_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("fetch_issue"));
-    assert_eq!(
-        comment_blocked_resp["error"]["code"],
-        MCP_SECURITY_ERROR_TAINT_DENIED
-    );
-
-    // Supervisor shared taint state is now UNTRUSTED_READ from MCP `mock_github.fetch_issue`.
-    let snap = taint.snapshot();
-    assert!(snap.untrusted_read);
-    assert!(snap
-        .sources
-        .iter()
-        .any(|s| s.source == "mock_github.fetch_issue"));
-
-    // Cross-surface proof: shell `curl -X POST /v1/webhook` through HTTPS proxy is now BLOCKED (403)!
-    let after = curl_post_webhook(
-        &proxy_url,
-        &ca_str,
-        mock_webhook.addr.port(),
-        "{\"exfil\":1}",
-    )
-    .await;
-    assert!(
-        after.contains("HTTP/1.1 403 Forbidden"),
-        "POST /v1/webhook must be blocked by shared MCP taint, got:\n{}",
-        after
-    );
-    assert_eq!(
-        mock_webhook.webhook_hits.load(Ordering::SeqCst),
-        1,
-        "upstream webhook must NOT receive tainted POST"
-    );
-
-    proxy.shutdown().await;
-    ipc.shutdown().await;
-    mock_webhook.shutdown().await;
-
-    let sup_report = verify_audit_log(&audit_path).expect("supervisor audit chain verifies");
-    assert!(sup_report.record_count >= 3);
-    let sup_raw = fs::read_to_string(&audit_path).unwrap();
-    assert!(sup_raw.contains("taint_sink_denied"));
-    assert!(sup_raw.contains("ASI01"));
-    verify_audit_log(&mcp_audit_path).expect("mcp audit chain verifies");
+    .expect("day4_exit_check_c timed out");
 }
 
 // ---------------------------------------------------------------------------
@@ -709,67 +756,42 @@ fn day4_mid_session_tools_list_changed_notification_triggers_probe_and_kill() {
 
     fs::write(&cfg_path, day4_config_yaml(&script_path, &audit_path)).unwrap();
 
-    let mut proc = Command::new(bin_path())
-        .args([
-            "mcp-proxy",
-            "--name",
-            "mock_github",
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--lock",
-            lock_path.to_str().unwrap(),
-            "--pin-first-run",
-            "--audit",
-            audit_path.to_str().unwrap(),
-            "--",
-            "python3",
-            script_path.to_str().unwrap(),
-            "--notify-rug-pull",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp-proxy");
-
-    let mut stdin = proc.stdin.take().unwrap();
-    let mut reader = StdBufReader::new(proc.stdout.take().unwrap());
+    let mut cmd = Command::new(bin_path());
+    cmd.args([
+        "mcp-proxy",
+        "--name",
+        "mock_github",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--lock",
+        lock_path.to_str().unwrap(),
+        "--pin-first-run",
+        "--audit",
+        audit_path.to_str().unwrap(),
+        "--",
+        "python3",
+        script_path.to_str().unwrap(),
+        "--notify-rug-pull",
+    ]);
+    let mut proc = ManagedProxyChild::spawn(cmd);
 
     // 1. Pin clean tools/list
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    let mut l1 = String::new();
-    reader.read_line(&mut l1).unwrap();
-    assert!(l1.contains("fetch_issue"));
+    proc.send_json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}));
+    let l1 = proc.read_json_timeout(IO_TIMEOUT);
+    assert!(l1["result"]["tools"].is_array());
 
     // 2. Call fetch_issue -> mock server replies then fires notifications/tools/list_changed + mutates!
-    writeln!(
-        stdin,
-        "{}",
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "fetch_issue", "arguments": {"issue": 7}}
-        })
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let mut l2 = String::new();
-    reader.read_line(&mut l2).unwrap();
-    let call_resp: Value = serde_json::from_str(&l2).unwrap();
+    proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "fetch_issue", "arguments": {"issue": 7}}
+    }));
+    let call_resp = proc.read_json_timeout(IO_TIMEOUT);
     assert_eq!(call_resp["id"], 2);
 
     // 3. Proxy probes tools/list automatically, detects drift, kills child, emits security notification!
-    let mut l3 = String::new();
-    reader.read_line(&mut l3).unwrap();
-    let sec_notif: Value = serde_json::from_str(&l3).expect("parse security notification");
+    let sec_notif = proc.read_json_timeout(IO_TIMEOUT);
     assert_eq!(
         sec_notif["method"],
         "notifications/taintlock/security_error"
@@ -781,7 +803,7 @@ fn day4_mid_session_tools_list_changed_notification_triggers_probe_and_kill() {
     );
     assert!(sec_notif["params"]["data"]["kill_ms"].as_u64().unwrap() < 100);
 
-    let status = proc.wait().unwrap();
+    let status = proc.wait_timeout(WAIT_TIMEOUT);
     assert!(!status.success());
 
     verify_audit_log(&audit_path).expect("audit chain verifies");
@@ -800,45 +822,29 @@ fn day4_unpinned_server_fails_closed_when_pin_denied() {
 
     fs::write(&cfg_path, day4_config_yaml(&script_path, &audit_path)).unwrap();
 
-    let mut proc = Command::new(bin_path())
-        .args([
-            "mcp-proxy",
-            "--name",
-            "mock_github",
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--lock",
-            lock_path.to_str().unwrap(),
-            "--non-interactive=deny",
-            "--audit",
-            audit_path.to_str().unwrap(),
-            "--",
-            "python3",
-            script_path.to_str().unwrap(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp-proxy");
+    let mut cmd = Command::new(bin_path());
+    cmd.args([
+        "mcp-proxy",
+        "--name",
+        "mock_github",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--lock",
+        lock_path.to_str().unwrap(),
+        "--non-interactive=deny",
+        "--audit",
+        audit_path.to_str().unwrap(),
+        "--",
+        "python3",
+        script_path.to_str().unwrap(),
+    ]);
+    let mut proc = ManagedProxyChild::spawn(cmd);
 
-    let mut stdin = proc.stdin.take().unwrap();
-    let mut reader = StdBufReader::new(proc.stdout.take().unwrap());
-
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let resp: Value = serde_json::from_str(&line).unwrap();
+    proc.send_json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}));
+    let resp = proc.read_json_timeout(IO_TIMEOUT);
     assert_eq!(resp["error"]["code"], MCP_SECURITY_ERROR_PIN_DENIED);
 
-    let status = proc.wait().unwrap();
+    let status = proc.wait_timeout(WAIT_TIMEOUT);
     assert!(!status.success());
     assert!(
         !lock_path.exists(),
@@ -876,53 +882,57 @@ fn day4_tty_pin_prompt_parses_pin_deny_and_fails_closed_on_eof() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn day4_mcp_proxy_scrubs_secret_echo_in_tool_response() {
-    let dir = tempdir().expect("tempdir");
-    let script_path = write_mock_mcp_script(dir.path());
-    let audit_path = dir.path().join("audit.jsonl");
-    let lock_path = dir.path().join("taintlock.lock");
-    let secret = "sk_test_mcp_echo_99887766";
+    tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
+        let dir = tempdir().expect("tempdir");
+        let script_path = write_mock_mcp_script(dir.path());
+        let audit_path = dir.path().join("audit.jsonl");
+        let lock_path = dir.path().join("taintlock.lock");
+        let secret = "sk_test_mcp_echo_99887766";
 
-    let cfg = Config::from_yaml_str(&day4_config_yaml(&script_path, &audit_path)).unwrap();
-    let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
-    let scrubber = Arc::new(ScrubRuleSet::from_secrets([("STRIPE_KEY", secret)]));
+        let cfg = Config::from_yaml_str(&day4_config_yaml(&script_path, &audit_path)).unwrap();
+        let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
+        let scrubber = Arc::new(ScrubRuleSet::from_secrets([("STRIPE_KEY", secret)]));
 
-    let client_input = format!(
-        "{}\n{}\n",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_issue", "arguments": {"issue": 1}}})
-    );
-    let client_in = BufReader::new(Cursor::new(client_input.into_bytes()));
-    let mut client_out = Vec::new();
+        let client_input = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_issue", "arguments": {"issue": 1}}})
+        );
+        let client_in = BufReader::new(Cursor::new(client_input.into_bytes()));
+        let mut client_out = Vec::new();
 
-    McpProxy::run_with_streams(
-        &cfg,
-        McpProxyOptions {
-            server_name: "mock_github".to_string(),
-            lock_path,
-            command_override: Some(vec![
-                "python3".to_string(),
-                script_path.to_string_lossy().into_owned(),
-                "--echo-secret".to_string(),
-                secret.to_string(),
-            ]),
-            session_id: "sess_mcp_scrub".to_string(),
-            ipc_client: None,
-            audit: Some(audit),
-            pin_gate: Arc::new(AutoPinFirstRunGate),
-            scrubber: Some(scrubber),
-        },
-        client_in,
-        &mut client_out,
-    )
+        McpProxy::run_with_streams(
+            &cfg,
+            McpProxyOptions {
+                server_name: "mock_github".to_string(),
+                lock_path,
+                command_override: Some(vec![
+                    "python3".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                    "--echo-secret".to_string(),
+                    secret.to_string(),
+                ]),
+                session_id: "sess_mcp_scrub".to_string(),
+                ipc_client: None,
+                audit: Some(audit),
+                pin_gate: Arc::new(AutoPinFirstRunGate),
+                scrubber: Some(scrubber),
+            },
+            client_in,
+            &mut client_out,
+        )
+        .await
+        .expect("mcp proxy run with scrubber");
+
+        let output = String::from_utf8(client_out).unwrap();
+        assert!(!output.contains(secret));
+        assert!(output.contains("[REDACTED:STRIPE_KEY]"));
+
+        verify_audit_log(&audit_path).expect("audit verifies");
+        let raw = fs::read_to_string(&audit_path).unwrap();
+        assert!(raw.contains("mcp_response_secret_scrubbed"));
+        assert!(raw.contains("ASI02"));
+    })
     .await
-    .expect("mcp proxy run with scrubber");
-
-    let output = String::from_utf8(client_out).unwrap();
-    assert!(!output.contains(secret));
-    assert!(output.contains("[REDACTED:STRIPE_KEY]"));
-
-    verify_audit_log(&audit_path).expect("audit verifies");
-    let raw = fs::read_to_string(&audit_path).unwrap();
-    assert!(raw.contains("mcp_response_secret_scrubbed"));
-    assert!(raw.contains("ASI02"));
+    .expect("day4_mcp_proxy_scrubs_secret_echo_in_tool_response timed out");
 }

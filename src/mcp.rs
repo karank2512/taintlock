@@ -27,6 +27,7 @@ pub const MCP_SECURITY_ERROR_PIN_DENIED: i64 = -32003;
 const INTERNAL_VERIFY_ID_PREFIX: &str = "__taintlock_verify_";
 const MAX_JSONRPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Approval gate consulted when an MCP server is encountered for the first time
 /// and does not yet have a pinned SHA-256 entry in `taintlock.lock`.
@@ -229,6 +230,7 @@ impl McpProxy {
         let mut client_line = String::new();
         let mut child_line = String::new();
         let mut client_eof = false;
+        let mut eof_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             client_line.clear();
@@ -241,6 +243,7 @@ impl McpProxy {
                         client_eof = true;
                         // Drop ChildStdin to close the OS pipe write FD and deliver EOF to child.
                         drop(child_stdin.take());
+                        eof_deadline = Some(tokio::time::Instant::now() + CLIENT_EOF_DRAIN_TIMEOUT);
                         continue;
                     }
                     if client_line.len() > MAX_JSONRPC_LINE_BYTES {
@@ -268,6 +271,15 @@ impl McpProxy {
                         )
                         .await?;
                     }
+                }
+
+                _ = async {
+                    if let Some(deadline) = eof_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if eof_deadline.is_some() => {
+                    let _ = kill_child_process_group(&mut child, child_pid).await;
+                    break;
                 }
 
                 res = child_out_reader.read_line(&mut child_line) => {
