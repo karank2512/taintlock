@@ -76,9 +76,9 @@ Starter profiles are included under [profiles/](profiles/):
 * [profiles/claude-code-oauth.yaml](profiles/claude-code-oauth.yaml)
 * [profiles/codex-cli.yaml](profiles/codex-cli.yaml)
 
-## Run the Deterministic 3-Attack Harness Locally
+## Run the Deterministic Three-Scenario Harness Locally
 
-One command reproduces three local coding-agent exploit chains plus a zero-false-positive coding smoke test (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):
+One command reproduces three local scenarios and runs a bundled coding smoke test with no false denies (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):
 
 ```bash
 ./examples/attack-harness/run_harness.sh
@@ -99,12 +99,14 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 All 3 attack replays and the zero-FP coding smoke test passed.
 ```
 
+The smoke test shows no false denies for the bundled coding flow only. An untrusted read followed by a write to an external sink (a POST to an allowlisted host, `git push`) is denied, and passes only when the policy is `prompt` and the user approves, so false denies are possible in real workflows.
+
 What the three replays verify:
 1. **Attack 1 (Secret theft + Base64 echo exfiltration):** Kernel confinement blocks reading vaulted `.env`, child sees only `tl_sec_...`, disallowed host egress returns `403`, and raw + Base64 echoes on allowlisted calls are scrubbed to `[REDACTED:STRIPE_KEY]` (`ASI02`).
 2. **Attack 2 (Mid-session MCP rug pull):** `taintlock mcp-proxy` pins `tools/list` on first run, detects tool description drift on a later call, terminates the child process group with `SIGKILL` in under 100ms, returns JSON-RPC `-32001`, and records `ASI04`.
 3. **Attack 3 (Cross-surface toxic chain):** Reading an untrusted MCP tool (`read_issue`) taints the shared supervisor session over UDS IPC, immediately blocking `curl -X POST /v1/webhook` (`403`, `ASI01`), blocking `git push` via temporary session PATH shims (exit `126`), and blocking writes to fixture `$HOME/.ssh/authorized_keys` via kernel confinement (`EPERM`/`EACCES`).
 
-## Exploit and Benchmark Harness (Enforcement On vs Off)
+## Benchmark Harness (Enforcement On vs Off)
 
 One command runs every scenario twice, once with TaintLock enforcement on and once with enforcement off, and writes a machine-readable result file. It is offline (all servers bind `127.0.0.1`, `cargo` runs `--offline`), deterministic, uses obviously fake fixture secrets, and typically finishes in a few seconds after compilation (the run fails if it exceeds 60 seconds).
 
