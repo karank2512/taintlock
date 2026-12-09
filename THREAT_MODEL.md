@@ -50,10 +50,13 @@ TaintLock is designed to mitigate five concrete local coding-agent attack classe
   * Any schema drift or mid-session mutation triggers immediate child process-group termination (`SIGKILL`), a JSON-RPC error returned to the agent, and an `ASI04` audit record.
 
 ### T5: Host Credential Theft and Local Persistence
-* **Attack:** A prompt-injected command or compromised tool attempts to read host credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`) or install persistence in `~/.ssh/authorized_keys`, `.git/hooks`, `~/.zshrc`, `~/.bashrc`, or `~/Library/LaunchAgents`.
+* **Attack:** A prompt-injected command or compromised tool attempts to read host credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`) or install persistence in `~/.ssh/authorized_keys`, `.git/hooks`, `~/.zshrc`, `~/.bashrc`, or `~/Library/LaunchAgents`, or plants malicious repository configs (`.mcp.json`, `.vscode/tasks.json`, `.git/hooks`).
 * **Controls:**
   * Tier 2 kernel rules unconditionally deny reads of credential directories and writes outside the configured project workspace and ephemeral `$TMPDIR`, as well as writes to `.git/hooks` and startup/persistence paths.
   * Policy validation refuses overly broad workspaces (`/`, `~`) and refuses OAuth carve-outs targeting credential roots.
+  * `taintlock check-repo` performs static pre-flight inspection for unpinned/risky `.mcp.json` and `.cursor/mcp.json`, `.vscode/tasks.json` auto-run tasks, active `.git/hooks`, and wildcard `.claude/settings*.json` permissions.
+  * Optional session-scoped PATH shims (`--enable-shims`, created only inside the ephemeral session `tmpdir`) gate mutating `git push`, `gh` write commands, and `ssh` against the supervisor taint engine while keeping local `git status`/`diff`/`commit` frictionless.
+  * HTTP/1.1 `Upgrade` requests (such as WebSocket upgrades) fail closed with `501 Not Implemented` on `intercept_hosts` so clients cannot switch out of HTTP/1.1 framing into uninspected binary streams; hosts requiring raw tunneling must be explicitly listed in `tunnel_hosts` (which can never receive injected secrets).
 
 ## 3. Audit Integrity Model
 

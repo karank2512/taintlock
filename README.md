@@ -1,56 +1,117 @@
 # TaintLock
 
-TaintLock is a single-binary, local-only runtime supervisor written in Rust for unmodified AI coding agents (Claude Code, Codex CLI, and MCP tool workflows). It unifies three controls behind one shared local process:
+TaintLock is a single-binary, local-only runtime supervisor written in Rust for unmodified AI coding agents (Claude Code, Codex CLI, and MCP `stdio` workflows). It combines secret-blinded TLS egress vaulting, cross-surface session taint tracking, runtime MCP schema pinning, and OS kernel confinement behind one local supervisor process.
 
-1. **Secret-handle vaulting and selective TLS injection:** Real API keys stay in supervisor RAM; confined agents see only opaque handles (`tl_sec_<32hex>`) swapped at the TLS boundary for allowlisted `(host, method, path_prefix)` targets, paired with sliding-window response and PTY byte-scrubbing.
-2. **Cross-surface session taint tracking:** One shared session state tracks `UNTRUSTED_READ` and `SENSITIVE_READ` across outbound HTTP, MCP `stdio` JSON-RPC, and shell shims, gating external mutating sinks while keeping local coding and testing frictionless.
-3. **OS kernel confinement and MCP runtime pinning:** macOS Seatbelt (`sandbox-exec`) and Linux Landlock confine filesystem and network egress to the local supervisor proxy, while `taintlock.lock` SHA-256 pinning kills MCP child servers on mid-session `tools/list` schema drift.
+## Why TaintLock Exists
 
-## Project Status
+Developers running local coding agents face a cross-surface problem: an agent can ingest untrusted input over one surface (an external HTTP read or an MCP tool) and immediately pivot to another surface (a shell command, `curl` webhook, `git push`, or credential echo into remote traces). Existing open-source tools address important parts of this stack individually:
 
-TaintLock is under active MVP development. Currently implemented (Days 1 through 6):
+| Project | Primary Focus | Relationship to TaintLock |
+| :--- | :--- | :--- |
+| `nolabs-ai/nono` | Kernel Seatbelt/Landlock sandboxing, brokered tools, and reverse-proxy credential injection with phantom tokens | Strong OS confinement and credential brokering; does not track cross-surface session taint across MCP/HTTP/shell or scrub echoed secrets from responses/PTYs. |
+| `anthropics/sandbox-runtime` (`srt`) | macOS Seatbelt, Linux Bubblewrap, and Windows sandboxing with domain allowlists and TLS hooks | Strong standalone sandbox and network filter; does not include cross-surface session taint tracking, MCP JSON-RPC schema pinning, or response/PTY byte-scrubbing. |
+| `stacklok/toolhive` | Containerized MCP server runner with keyring/1Password secret injection and stateless authz | Strong containerized MCP deployment; runs stateless per-request authz without client-agent shell confinement or shared cross-surface session taint. |
+| `snyk/agent-scan` | Static point-in-time scanning of local agent configs, MCP servers, and skills | Complementary pre-flight scanner; does not run as a runtime proxy, secret vault, or OS sandbox. |
+| `Peira-Systems/MCP-Security-Proxy` | Runtime MCP proxy with session taint tracking and human approval UI | Strong MCP-layer taint tracking; focuses on MCP servers rather than OS shell confinement and transparent `HTTPS_PROXY` CLI credential vaulting. |
+| **TaintLock** | Unified local supervisor (Rust) | Connects one shared session taint ledger across MCP `stdio`, selective `HTTPS_PROXY`, and optional session PATH shims, paired with OS kernel confinement (macOS Seatbelt + Linux Landlock) and bidirectional HTTP/PTY secret scrubbing. |
 
-* Strict fail-closed `taintlock.yaml` policy parser and validator (`deny_unknown_fields`, exact-host egress allowlists with zero wildcards, secret binding validation, Tier 1 taint sink bounds, sandbox guards, mandatory MCP lockfile pinning, and fail-closed audit config).
-* Canonical JSON SHA-256 `taintlock.lock` format for deterministic MCP `tools/list` pinning and drift detection.
-* Append-only SHA-256 hash-chained JSONL audit logger and verifier with OWASP Agentic Top 10 tags (`ASI01` through `ASI04`).
-* Secret-handle vault with zeroized RAM storage, `.env` and OS keychain (`security` / `secret-tool`) secret loading, `tl_sec_<32hex>` opaque handles, and strict `(host, method, path_prefix, header)` authorization.
-* Ephemeral in-memory ECDSA P-256 session CA with cached per-host leaf certificates and selective local HTTP/HTTPS proxy (`intercept_hosts` TLS MITM and `tunnel_hosts` opaque `CONNECT`) with prefix-aware streaming SSE and chunk-split byte-scrubbing across raw, Base64, URL-encoded, and JSON-escaped variants.
-* Thread-safe cross-surface session taint engine (`CLEAN`, `UNTRUSTED_READ`, `SENSITIVE_READ`) with Tier 0 LLM/local carve-outs, authenticated `0600` Unix domain socket IPC hub (child token vs supervisor-only admin nonce), out-of-band `/dev/tty` approval gate displaying canonical SHA-256 action hashes (`[a]llow once`, `[d]eny`, `[c]lear taint`, plus `--non-interactive=deny`), and full proxy integration.
-* Universal JSON-RPC 2.0 `stdio` MCP proxy (`taintlock mcp-proxy`) with first-run SHA-256 pinning, active mid-session `notifications/tools/list_changed` probing, deterministic process-group `SIGKILL` (< 100ms) with `ASI04` audit logging on rug-pull drift, optional response secret scrubbing, and live cross-surface MCP-to-HTTP taint sync over UDS IPC.
-* OS kernel confinement (macOS Seatbelt `sandbox-exec` + Linux Landlock ABI v1 to v4 with explicit `< 6.7` TCP warning), PTY sliding-window secret redactor (`taintlock run`), and static pre-flight repository scanner (`taintlock check-repo` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/tasks.json`, `.git/hooks`, and `.claude/settings.json`).
-* Ergonomic coding-agent wrappers (`taintlock wrap claude|codex`, `taintlock mcp-wrap` with `.taintlock.bak` backup and `--rollback`), starter profiles (`profiles/claude-code-apikey.yaml`, `profiles/claude-code-oauth.yaml`, `profiles/codex-cli.yaml`), optional session-only PATH shims (`git`, `gh`, `ssh`), and the self-contained local 3-attack deterministic replay harness (`examples/attack-harness/run_harness.sh`).
+## How It Works
+
+```text
++===========================================================================+
+| UNSANDBOXED SUPERVISOR (host UID; real secrets live ONLY in Zeroizing RAM)|
+|                                                                           |
+|  SecretVault         TaintEngine (CLEAN / UNTRUSTED_READ / SENSITIVE_READ)|
+|  * .env / Keychain   * Tier 0 (local + LLM) vs Tier 1 (external writes)   |
+|  * tl_sec_<32hex>    * Out-of-band /dev/tty gate with action SHA-256      |
+|  * Multi-encoding    * Authenticated 0600 UDS IPC (admin nonce protected) |
+|    byte scrubber                                                          |
+|                                                                           |
+|  Selective TLS Proxy (127.0.0.1:0)   MCP stdio Proxy   AuditLogger (JSONL)|
+|  * Ephemeral ECDSA P-256 CA          * Canonical lock  * SHA-256 chained  |
+|  * intercept_hosts vs tunnel_hosts   * <100ms SIGKILL  * OWASP ASI01-04   |
+|  * Streaming SSE & chunk scrubber    * UDS taint sync                     |
++=============================|==================|==========================+
+                              | HTTPS_PROXY + CA | PTY Redactor + Kernel
+                              v                  v Seatbelt / Landlock
++---------------------------------------------------------------------------+
+| CONFINED AGENT TREE (handles only; no ~/.ssh/~/.aws/.env; proxy-only net) |
++---------------------------------------------------------------------------+
+```
 
 ## Quickstart
 
-Requires Rust 1.85+.
+Requires Rust 1.85+ (`cargo`).
 
 ```bash
-# Build and run the test suite
-cargo test
+# Build and run the full test suite
+timeout 300 cargo test
 
-# Generate a strict starter taintlock.yaml (api-key or oauth-compat)
+# Generate a strict starter policy (api-key, oauth-compat, or codex-cli)
 cargo run -- init --profile api-key --output taintlock.yaml
 
-# Validate policy (and optional lockfile)
+# Strictly validate policy and optional MCP lockfile
 cargo run -- validate --config taintlock.yaml
 
-# Verify a hash-chained JSONL audit log
+# Run static pre-flight checks on a repository before opening an agent
+cargo run -- check-repo --path .
+
+# Wrap an unmodified command inside kernel confinement + TLS vault + PTY redactor
+cargo run -- run --config taintlock.yaml -- sh -c 'git status'
+
+# Ergonomic agent wrappers (use --dry-run to inspect the launch plan)
+cargo run -- wrap claude --config profiles/claude-code-apikey.yaml --dry-run
+cargo run -- wrap codex --config profiles/codex-cli.yaml --dry-run
+
+# Non-destructively wrap .mcp.json (creates .mcp.json.taintlock.bak) and roll back
+cargo run -- mcp-wrap --file .mcp.json --config taintlock.yaml --lock taintlock.lock
+cargo run -- mcp-wrap --file .mcp.json --rollback
+
+# Verify the SHA-256 hash chain of an audit log
 cargo run -- audit verify .taintlock/audit.jsonl
 ```
 
-## CLI Subcommands
+Starter profiles are included under [profiles/](profiles/):
+* [profiles/claude-code-apikey.yaml](profiles/claude-code-apikey.yaml)
+* [profiles/claude-code-oauth.yaml](profiles/claude-code-oauth.yaml)
+* [profiles/codex-cli.yaml](profiles/codex-cli.yaml)
 
-* `taintlock init`: Generate a validated starter `taintlock.yaml` (`--profile api-key` or `--profile oauth-compat`).
-* `taintlock validate`: Strictly validate `taintlock.yaml` (and optionally `--lock taintlock.lock`), exiting non-zero on any violation.
-* `taintlock audit verify <path>`: Verify sequence monotonicity, genesis hash, hash linkage, and per-line SHA-256 digests of an audit log.
-* `taintlock run --config taintlock.yaml -- <cmd>...`: Launch a supervised agent session (runtime proxy, taint engine, and kernel sandbox scheduled for Days 2 through 5; fails closed today).
-* `taintlock mcp-proxy --name <id> -- <cmd>...`: Wrap an MCP `stdio` server with canonical SHA-256 pinning and taint sync (Day 4; fails closed today).
-* `taintlock check-repo --path <dir>`: Static pre-flight detector for risky `.mcp.json`, editor task, and git hook files (Day 5; fails closed today).
+## Run the Deterministic 3-Attack Harness Locally
 
-## Security and Threat Model
+One command reproduces three local coding-agent exploit chains plus a zero-false-positive coding smoke test (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for exact trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals.
+```bash
+./examples/attack-harness/run_harness.sh
+```
 
-## License
+Verified local output on macOS ARM64 (`sandbox-exec`) and Linux `x86_64` (Landlock ABI v4):
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+```text
+Running TaintLock 3-attack deterministic harness + zero-FP coding smoke test...
+running 5 tests
+test day6_attack1_secret_theft_and_base64_echo_blocked_by_vault_scrubber_egress ... ok
+test day6_attack2_mid_session_mcp_rug_pull_killed_under_100ms ... ok
+test day6_attack3_cross_surface_toxic_chain_mcp_taint_blocks_curl_git_push_and_ssh_persistence ... ok
+test day6_coding_smoke_test_zero_false_positives ... ok
+test day6_wrap_profiles_and_mcp_wrap_backup_rollback_with_fixture_home ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+All 3 attack replays and the zero-FP coding smoke test passed.
+```
+
+What the three replays verify:
+1. **Attack 1 (Secret theft + Base64 echo exfiltration):** Kernel confinement blocks reading vaulted `.env`, child sees only `tl_sec_...`, disallowed host egress returns `403`, and raw + Base64 echoes on allowlisted calls are scrubbed to `[REDACTED:STRIPE_KEY]` (`ASI02`).
+2. **Attack 2 (Mid-session MCP rug pull):** `taintlock mcp-proxy` pins `tools/list` on first run, detects tool description drift on a later call, terminates the child process group with `SIGKILL` in under 100ms, returns JSON-RPC `-32001`, and records `ASI04`.
+3. **Attack 3 (Cross-surface toxic chain):** Reading an untrusted MCP tool (`read_issue`) taints the shared supervisor session over UDS IPC, immediately blocking `curl -X POST /v1/webhook` (`403`, `ASI01`), blocking `git push` via temporary session PATH shims (exit `126`), and blocking writes to fixture `$HOME/.ssh/authorized_keys` via kernel confinement (`EPERM`/`EACCES`).
+
+## Threat Model and Honest Boundaries
+
+See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:
+* **Linux kernel requirement:** Landlock filesystem confinement works on Linux 5.15+, while TCP connect port restriction requires Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, TaintLock prints an explicit startup warning noting that raw-socket blocking requires Linux 6.7+ or a network namespace.
+* **Auth modes:** `api-key` mode vaults LLM API keys as opaque handles; `oauth-compat` mode grants narrow read-only access to agent OAuth config directories (such as `~/.claude`) while keeping project secrets, taint gates, and credential directory denials enforced.
+* **WebSocket / pinned TLS hosts:** HTTP/1.1 `Upgrade` requests return `501 Not Implemented` on `intercept_hosts`; hosts that require opaque TLS tunneling (such as certificate-pinned registries) belong in `tunnel_hosts` and can never receive injected secrets.
+
+## Security and License
+
+* Vulnerability reporting: [SECURITY.md](SECURITY.md)
+* License: [Apache License, Version 2.0](LICENSE)

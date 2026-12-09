@@ -8,7 +8,7 @@ on:
 
 jobs:
   linux-landlock:
-    name: Linux Tests and Landlock Confinement
+    name: Linux Tests, Landlock Confinement, and Release Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -32,3 +32,8 @@ jobs:
 
       - name: Run full test suite (including Linux Landlock confinement)
         run: timeout 300 cargo test -- --nocapture
+
+      - name: Verify release build and SHA-256 checksum
+        run: |
+          cargo build --release
+          sha256sum target/release/taintlock
