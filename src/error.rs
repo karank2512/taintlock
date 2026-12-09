@@ -33,6 +33,8 @@ pub enum TaintLockError {
     Taint(String),
     Ipc(String),
     Mcp(String),
+    Sandbox(String),
+    RepoScan(String),
     NotImplemented {
         command: String,
         planned_day: String,
@@ -86,6 +88,8 @@ impl fmt::Display for TaintLockError {
             Self::Taint(msg) => write!(f, "taint engine error: {}", msg),
             Self::Ipc(msg) => write!(f, "IPC error: {}", msg),
             Self::Mcp(msg) => write!(f, "MCP proxy error: {}", msg),
+            Self::Sandbox(msg) => write!(f, "sandbox error: {}", msg),
+            Self::RepoScan(msg) => write!(f, "repository check failed: {}", msg),
             Self::NotImplemented {
                 command,
                 planned_day,
