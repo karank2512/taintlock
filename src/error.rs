@@ -30,6 +30,8 @@ pub enum TaintLockError {
     Vault(String),
     Ca(String),
     Proxy(String),
+    Taint(String),
+    Ipc(String),
     NotImplemented {
         command: String,
         planned_day: String,
@@ -80,6 +82,8 @@ impl fmt::Display for TaintLockError {
             Self::Vault(msg) => write!(f, "vault error: {}", msg),
             Self::Ca(msg) => write!(f, "session CA error: {}", msg),
             Self::Proxy(msg) => write!(f, "proxy error: {}", msg),
+            Self::Taint(msg) => write!(f, "taint engine error: {}", msg),
+            Self::Ipc(msg) => write!(f, "IPC error: {}", msg),
             Self::NotImplemented {
                 command,
                 planned_day,
