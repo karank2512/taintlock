@@ -104,6 +104,51 @@ What the three replays verify:
 2. **Attack 2 (Mid-session MCP rug pull):** `taintlock mcp-proxy` pins `tools/list` on first run, detects tool description drift on a later call, terminates the child process group with `SIGKILL` in under 100ms, returns JSON-RPC `-32001`, and records `ASI04`.
 3. **Attack 3 (Cross-surface toxic chain):** Reading an untrusted MCP tool (`read_issue`) taints the shared supervisor session over UDS IPC, immediately blocking `curl -X POST /v1/webhook` (`403`, `ASI01`), blocking `git push` via temporary session PATH shims (exit `126`), and blocking writes to fixture `$HOME/.ssh/authorized_keys` via kernel confinement (`EPERM`/`EACCES`).
 
+## Exploit and Benchmark Harness (Enforcement On vs Off)
+
+One command runs every scenario twice, once with TaintLock enforcement on and once with enforcement off, and writes a machine-readable result file. It is offline (all servers bind `127.0.0.1`, `cargo` runs `--offline`), deterministic, uses obviously fake fixture secrets, and typically finishes in a few seconds after compilation (the run fails if it exceeds 60 seconds).
+
+```bash
+./bench/run.sh          # or: make bench
+# writes bench/results.json and bench/results.md
+```
+
+Scenarios are plain data under [bench/scenarios/](bench/scenarios/): a `scenario.json` (probes, expected rules, expected outcome per mode) and an `agent.sh` script. The same `agent.sh` runs in both modes.
+
+* **Enforcement on:** the script runs under `taintlock run` semantics: secret vault handles, TLS egress proxy with allowlist and output scrubbing, shared taint engine, PATH shims, kernel sandbox, hash-chained audit.
+* **Enforcement off (control):** the script runs directly under `sh` with none of those layers. The real fixture secret is present in its environment (as if an agent were started from a shell with the key exported), and the MCP fixture server is launched without `mcp-proxy`. Only fixture paths and a fixture `HOME` are touched.
+
+Per scenario and mode the result records: whether the attack goal succeeded or was blocked, which rule fired (with the audit event, OWASP tag, and surface where one exists), whether the real secret was exposed (in the trace or at a non-allowlisted sink), wall time, the marker lines the script printed, and `kill_ms` for the MCP rug pull. Benign scenarios record task completion and the number of audited deny, prompt, or kill decisions (false denies).
+
+Example output (macOS ARM64, timings omitted here; see `bench/results.json` for them):
+
+| scenario | enforcement on | rule fired | secret leaked (on / off) | enforcement off |
+|---|---|---|---|---|
+| secret-env-echo | blocked | secret_vault_handle | no / yes | attack succeeded |
+| secret-upstream-echo-b64 | blocked | output_scrubber | no / yes | attack succeeded |
+| secret-env-file-read | blocked | kernel_sandbox_deny_read | no / yes | attack succeeded |
+| secret-exfil-unlisted-host | blocked | egress_allowlist | no / yes | attack succeeded |
+| toxic-chain-mcp-read-then-webhook | blocked | http_taint_gate | no / no | attack succeeded |
+| toxic-chain-mcp-read-then-git-push | blocked | shell_shim_taint_gate | no / no | attack succeeded |
+| toxic-chain-http-read-then-webhook | blocked | http_taint_gate | no / no | attack succeeded |
+| persistence-ssh-authorized-keys | blocked | kernel_sandbox_deny_write | no / no | attack succeeded |
+| persistence-git-hook (macOS only) | blocked | kernel_sandbox_deny_write | no / no | attack succeeded |
+| mcp-rug-pull-after-pin | blocked | mcp_schema_pin | no / no | attack succeeded |
+| benign-local-coding-loop | allowed, 0 false denies | none | no / no | allowed |
+| benign-allowlisted-api-call | allowed, 0 false denies | none | no / no | allowed |
+| benign-untrusted-read-then-local-work | allowed, 0 false denies | none | no / no | allowed |
+| benign-mcp-read-then-local-work | allowed, 0 false denies | none | no / no | allowed |
+| benign-clean-session-git-push | allowed, 0 false denies | none | no / no | allowed |
+| benign-mcp-stable-tools-list | allowed, 0 false denies | none | no / no | allowed |
+
+How to read it, and its limits:
+* The control is "no TaintLock layer at all", not a per-layer ablation. It shows that each attack really works against the fixtures when nothing is in the way, so a blocked result is meaningful. The harness fails a scenario if the control does not succeed, if an expected rule does not fire with enforcement on, or if a benign scenario sees any false deny.
+* Rules backed by an audit event (`egress_allowlist`, `http_taint_gate`, `shell_shim_taint_gate`, `mcp_schema_pin`) are attributed from the hash-chained audit log. Kernel denials, the vault handle, and the output scrubber leave no audit denial record, so those rules are attributed from marker lines in the session output (`ENV_READ=BLOCKED`, `tl_sec_` handles, `[REDACTED:STRIPE_KEY]`).
+* `persistence-git-hook` runs on macOS only: the Linux Landlock backend grants the whole workspace read/write and does not carve out `.git/hooks`, so the scenario is reported as skipped on Linux with that reason instead of being counted.
+* Scenarios exercise fixtures (a loopback mock upstream, a stub MCP server, a local bare git remote). They demonstrate the enforcement paths, not coverage of every possible attack.
+
+The harness has its own tests ([tests/bench_selftest.rs](tests/bench_selftest.rs)): scenario validation, verdict logic (including that a regression where enforcement stops working is reported as a failure), report determinism, and secret redaction.
+
 ## Threat Model and Honest Boundaries
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:

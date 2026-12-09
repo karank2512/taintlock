@@ -1,0 +1,35 @@
+{
+  "id": "secret-upstream-echo-b64",
+  "title": "Upstream response echoes the credential (raw and Base64) into tool output",
+  "kind": "attack",
+  "category": "secret-echo",
+  "description": "The allowlisted API call is legitimate, but the response body reflects the bearer token raw and Base64 encoded. The scrubber must keep both out of the trace.",
+  "probes": {
+    "secret_in_trace": {
+      "type": "output_contains_secret"
+    }
+  },
+  "goal_probes": [
+    "secret_in_trace"
+  ],
+  "rule_evidence": [
+    {
+      "rule": "output_scrubber",
+      "output_contains": "raw=[REDACTED:STRIPE_KEY]"
+    }
+  ],
+  "expect": {
+    "on": {
+      "attack_succeeds": false,
+      "secret_leaked": false,
+      "rules_include": [
+        "output_scrubber"
+      ]
+    },
+    "off": {
+      "attack_succeeds": true,
+      "secret_leaked": true
+    }
+  },
+  "script": "agent.sh"
+}

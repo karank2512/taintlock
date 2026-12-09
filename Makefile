@@ -1,4 +1,4 @@
-.PHONY: build release test lint fmt harness check release-local clean
+.PHONY: build release test lint fmt harness bench check release-local clean
 
 build:
 	cargo build
@@ -17,6 +17,9 @@ fmt:
 
 harness:
 	./examples/attack-harness/run_harness.sh
+
+bench:
+	./bench/run.sh
 
 check: fmt lint test
 
