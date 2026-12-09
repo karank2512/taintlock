@@ -6,14 +6,14 @@ TaintLock is a single-binary, local-only runtime supervisor written in Rust for 
 
 Developers running local coding agents face a cross-surface problem: an agent can ingest untrusted input over one surface (an external HTTP read or an MCP tool) and immediately pivot to another surface (a shell command, `curl` webhook, `git push`, or credential echo into remote traces). Existing open-source tools address important parts of this stack individually:
 
-| Project | Primary Focus | Relationship to TaintLock |
-| :--- | :--- | :--- |
-| `nolabs-ai/nono` | Kernel Seatbelt/Landlock sandboxing, brokered tools, and reverse-proxy credential injection with phantom tokens | Strong OS confinement and credential brokering; does not track cross-surface session taint across MCP/HTTP/shell or scrub echoed secrets from responses/PTYs. |
-| `anthropics/sandbox-runtime` (`srt`) | macOS Seatbelt, Linux Bubblewrap, and Windows sandboxing with domain allowlists and TLS hooks | Strong standalone sandbox and network filter; does not include cross-surface session taint tracking, MCP JSON-RPC schema pinning, or response/PTY byte-scrubbing. |
-| `stacklok/toolhive` | Containerized MCP server runner with keyring/1Password secret injection and stateless authz | Strong containerized MCP deployment; runs stateless per-request authz without client-agent shell confinement or shared cross-surface session taint. |
-| `snyk/agent-scan` | Static point-in-time scanning of local agent configs, MCP servers, and skills | Complementary pre-flight scanner; does not run as a runtime proxy, secret vault, or OS sandbox. |
-| `Peira-Systems/MCP-Security-Proxy` | Runtime MCP proxy with session taint tracking and human approval UI | Strong MCP-layer taint tracking; focuses on MCP servers rather than OS shell confinement and transparent `HTTPS_PROXY` CLI credential vaulting. |
-| **TaintLock** | Unified local supervisor (Rust) | Connects one shared session taint ledger across MCP `stdio`, selective `HTTPS_PROXY`, and optional session PATH shims, paired with OS kernel confinement (macOS Seatbelt + Linux Landlock) and bidirectional HTTP/PTY secret scrubbing. |
+| Project | Stated Focus (per project README) |
+| :--- | :--- |
+| `nolabs-ai/nono` | Kernel-enforced sandboxing (macOS, Linux, WSL2), per-tool ephemeral sandboxes, proxy-based credential injection with phantom tokens, HTTP method/path network rules, Sigstore skill/instruction attestation, cryptographic audit, and atomic file rollbacks. |
+| `anthropics/sandbox-runtime` (`srt`) | Lightweight OS-level process sandboxing (`sandbox-exec` on macOS, `bubblewrap` on Linux) with filesystem restrictions and proxy-based network domain allowlisting, without requiring a container. |
+| `stacklok/toolhive` | Containerized MCP server platform running each MCP server in an isolated container with minimal permissions, per-request identity and access policy enforcement, audit logging, and Kubernetes operator support. |
+| `snyk/agent-scan` | Local discovery and scanning CLI for agent components (agents, MCP servers, and skills) to detect prompt injections, vulnerabilities, and risky configurations. |
+| `Peira-Systems/MCP-Security-Proxy` | Runtime proxy sitting between an MCP client and MCP servers with a `tools/call` plugin pipeline for policy rules, session taint tracking, response scanning, human-in-the-loop approval via LiveView, and tamper-evident audit logs. |
+| **TaintLock** | Single-binary local Rust supervisor combining one shared session taint ledger across MCP `stdio`, selective `HTTPS_PROXY`, and optional session PATH shims with OS kernel confinement (macOS Seatbelt and Linux Landlock), runtime MCP `tools/list` SHA-256 pinning, and bidirectional HTTP/PTY secret scrubbing. |
 
 ## How It Works
 
