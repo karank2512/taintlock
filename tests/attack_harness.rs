@@ -397,7 +397,7 @@ echo "CHARGE=$CHARGE_RESP"
                 secret_backend: None,
                 timeout: Some(Duration::from_secs(15)),
                 enable_shims: false,
-                taintlock_bin_override: None,
+                taintlock_bin_override: Some(bin_path()),
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
             },
             &mut pty_out,
@@ -517,7 +517,7 @@ async fn day6_attack3_cross_surface_toxic_chain_mcp_taint_blocks_curl_git_push_a
         let fake_home = dir.path().join("home");
         let ssh_dir = fake_home.join(".ssh");
         let env_file = dir.path().join("vault.env");
-        let mcp_script = dir.path().join("mcp.py");
+        let mcp_script = workspace.join("mcp.py");
         let cfg_path = dir.path().join("taintlock.yaml");
         let lock_path = workspace.join("taintlock.lock");
         let mcp_audit_path = workspace.join("mcp-audit.jsonl");

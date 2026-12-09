@@ -168,6 +168,7 @@ pub fn prepare_sandboxed_command(
     spec: &SandboxSpec,
     session_dir: &Path,
     cmd: &[String],
+    taintlock_bin: Option<&Path>,
 ) -> Result<PreparedSandboxCommand> {
     if cmd.is_empty() {
         return Err(TaintLockError::Sandbox(
@@ -177,6 +178,7 @@ pub fn prepare_sandboxed_command(
 
     #[cfg(target_os = "macos")]
     {
+        let _ = taintlock_bin;
         let profile = generate_seatbelt_profile(spec);
         let profile_path = session_dir.join("seatbelt.sb");
         write_private_file(&profile_path, profile.as_bytes())?;
@@ -200,9 +202,12 @@ pub fn prepare_sandboxed_command(
             .map_err(|err| TaintLockError::Sandbox(format!("failed to serialize spec: {}", err)))?;
         write_private_file(&spec_path, &serialized)?;
 
-        let self_exe = std::env::current_exe().map_err(|err| {
-            TaintLockError::Sandbox(format!("failed to locate taintlock binary: {}", err))
-        })?;
+        let self_exe = match taintlock_bin {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe().map_err(|err| {
+                TaintLockError::Sandbox(format!("failed to locate taintlock binary: {}", err))
+            })?,
+        };
 
         let mut args = Vec::with_capacity(cmd.len() + 4);
         args.push("__landlock-exec".to_string());

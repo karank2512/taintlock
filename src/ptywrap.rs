@@ -283,7 +283,12 @@ pub async fn run_supervised(
         &ca_pem_path,
     )?;
 
-    let prepared = prepare_sandboxed_command(&spec, session_root, &options.command)?;
+    let prepared = prepare_sandboxed_command(
+        &spec,
+        session_root,
+        &options.command,
+        options.taintlock_bin_override.as_deref(),
+    )?;
 
     let mut env_remove: Vec<String> = cfg.secrets.iter().map(|s| s.name.clone()).collect();
     env_remove.push("TAINTLOCK_ADMIN_NONCE".to_string());
