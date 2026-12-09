@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Secrets, keys, certificates, and runtime logs
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.log
+*.jsonl
+.taintlock/
+
+# OS and editor noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Internal planning documents (must never be committed)
+BUILD-PLAN.md
+CYBER-AI-IDEAS.md
+CITATION-CHECK.md
+STATUS.txt
+STATUS-*.txt
