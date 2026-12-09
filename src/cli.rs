@@ -1,12 +1,18 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::audit::verify_audit_log;
+use crate::audit::{verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
 use crate::error::{Result, TaintLockError};
+use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::lockfile::Lockfile;
+use crate::mcp::{
+    AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
+};
 
 pub const DEFAULT_CONFIG_PATH: &str = "taintlock.yaml";
 pub const DEFAULT_LOCK_PATH: &str = "taintlock.lock";
@@ -72,6 +78,18 @@ pub struct McpProxyArgs {
     /// Path to the canonical SHA-256 taintlock.lock file.
     #[arg(long, default_value = DEFAULT_LOCK_PATH)]
     pub lock: PathBuf,
+
+    /// Explicitly authorize pinning an unpinned MCP server on first run without TTY prompt.
+    #[arg(long, default_value_t = false)]
+    pub pin_first_run: bool,
+
+    /// Behavior when an unpinned MCP server requires first-run pin confirmation without a TTY.
+    #[arg(long, value_enum, default_value_t = NonInteractiveMode::Prompt)]
+    pub non_interactive: NonInteractiveMode,
+
+    /// Optional override path for the hash-chained JSONL audit log.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
 
     /// Child MCP server command and arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -157,20 +175,64 @@ fn handle_run(args: RunArgs) -> Result<()> {
     let _ = (&args.command, args.non_interactive);
     Err(TaintLockError::NotImplemented {
         command: "run".to_string(),
-        planned_day: "Days 4 to 5 (MCP proxy and OS confinement wiring)".to_string(),
+        planned_day: "Day 5 (OS kernel confinement and PTY supervisor)".to_string(),
     })
 }
 
 fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
-    let _cfg = Config::from_file(&args.config)?;
+    let cfg = Config::from_file(&args.config)?;
     if args.lock.exists() {
         let _lock = Lockfile::from_file(&args.lock)?;
     }
-    let _ = (&args.name, &args.command);
-    Err(TaintLockError::NotImplemented {
-        command: "mcp-proxy".to_string(),
-        planned_day: "Day 4 (stdio JSON-RPC proxy and runtime SHA-256 pinning)".to_string(),
-    })
+
+    let ipc_client = match (env::var(IPC_SOCK_ENV), env::var(IPC_TOKEN_ENV)) {
+        (Ok(sock), Ok(tok)) if !sock.is_empty() && !tok.is_empty() => {
+            Some(IpcClient::new(sock, tok))
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+            return Err(TaintLockError::Mcp(format!(
+                "incomplete IPC configuration: both {} and {} must be set",
+                IPC_SOCK_ENV, IPC_TOKEN_ENV
+            )));
+        }
+        _ => None,
+    };
+
+    let audit_path = args
+        .audit
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&cfg.audit.path));
+    let audit = Some(Arc::new(Mutex::new(AuditLogger::open(&audit_path)?)));
+
+    let pin_gate: Arc<dyn PinApprovalGate> = if args.pin_first_run {
+        Arc::new(AutoPinFirstRunGate)
+    } else if args.non_interactive == NonInteractiveMode::Deny {
+        Arc::new(DenyUnpinnedGate)
+    } else {
+        Arc::new(TtyPinGate)
+    };
+
+    let options = McpProxyOptions {
+        server_name: args.name,
+        lock_path: args.lock,
+        command_override: Some(args.command),
+        session_id: env::var("TAINTLOCK_SESSION_ID").unwrap_or_else(|_| "mcp-session".to_string()),
+        ipc_client,
+        audit,
+        pin_gate,
+        scrubber: None,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(TaintLockError::io_no_path)?;
+    let result = rt.block_on(McpProxy::run_stdio(&cfg, options));
+    // tokio::io::stdin uses a blocking pool thread that cannot be interrupted if
+    // the parent has not closed stdin yet; shut down the runtime in background
+    // so rug-pull termination exits immediately.
+    rt.shutdown_background();
+    result
 }
 
 fn handle_init(args: InitArgs) -> Result<()> {
