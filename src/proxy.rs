@@ -321,12 +321,50 @@ async fn handle_intercepted_https(
     let Some(req) = read_http_request_head(&mut client_reader).await? else {
         return Ok(());
     };
-    let req_body = read_http_body(
+    if let Some(upgrade_proto) = requested_upgrade_protocol(&req.headers) {
+        let mut client_stream = client_reader.into_inner();
+        state.record_audit(
+            "http_upgrade_denied",
+            OwaspTag::None,
+            AuditDecision::Deny,
+            json!({"host": host, "method": req.method, "upgrade": upgrade_proto}),
+        );
+        write_error_response(
+            &mut client_stream,
+            501,
+            "Not Implemented",
+            "taintlock: protocol upgrade (such as WebSocket) is not supported on intercepted hosts; move host to tunnel_hosts for opaque tunneling",
+        )
+        .await?;
+        return Ok(());
+    }
+    let req_body = match read_http_body(
         &mut client_reader,
         &req.headers,
         state.max_request_body_bytes,
     )
-    .await?;
+    .await
+    {
+        Ok(b) => b,
+        Err(TaintLockError::Proxy(msg)) if msg.contains("maximum allowed size") => {
+            let mut client_stream = client_reader.into_inner();
+            state.record_audit(
+                "http_body_too_large",
+                OwaspTag::None,
+                AuditDecision::Deny,
+                json!({"host": host, "method": req.method, "reason": msg}),
+            );
+            write_error_response(
+                &mut client_stream,
+                413,
+                "Payload Too Large",
+                "taintlock: request body exceeded configured size limit",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     let mut client_stream = client_reader.into_inner();
 
     let authorized = match state.vault.authorize_and_rewrite_request(
@@ -456,7 +494,38 @@ async fn handle_plain_http(
     req: HttpRequestHead,
     state: Arc<ProxyState>,
 ) -> Result<()> {
-    let body = read_http_body(&mut reader, &req.headers, state.max_request_body_bytes).await?;
+    if let Some(upgrade_proto) = requested_upgrade_protocol(&req.headers) {
+        let mut client = reader.into_inner();
+        state.record_audit(
+            "http_upgrade_denied",
+            OwaspTag::None,
+            AuditDecision::Deny,
+            json!({"target": req.target, "method": req.method, "upgrade": upgrade_proto}),
+        );
+        write_error_response(
+            &mut client,
+            501,
+            "Not Implemented",
+            "taintlock: protocol upgrade (such as WebSocket) is not supported on intercepted hosts; move host to tunnel_hosts for opaque tunneling",
+        )
+        .await?;
+        return Ok(());
+    }
+    let body = match read_http_body(&mut reader, &req.headers, state.max_request_body_bytes).await {
+        Ok(b) => b,
+        Err(TaintLockError::Proxy(msg)) if msg.contains("maximum allowed size") => {
+            let mut client = reader.into_inner();
+            write_error_response(
+                &mut client,
+                413,
+                "Payload Too Large",
+                "taintlock: request body exceeded configured size limit",
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     let mut client = reader.into_inner();
 
     let Some((host, port, origin_target)) = parse_http_proxy_url(&req.target) else {
@@ -575,6 +644,15 @@ async fn handle_plain_http(
 
 fn is_mutating_http_method(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+fn requested_upgrade_protocol(headers: &[(String, String)]) -> Option<String> {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("upgrade") && !v.trim().is_empty() {
+            return Some(v.trim().to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 async fn enforce_http_taint_gate(

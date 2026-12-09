@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use rustls_pki_types::CertificateDer;
 use serde_json::json;
 
@@ -90,6 +90,41 @@ pub fn run_in_pty_with_scrubber(
     output_sink: &mut dyn Write,
     timeout: Option<Duration>,
 ) -> Result<PtyRunResult> {
+    run_in_pty_internal(
+        program,
+        args,
+        env_set,
+        env_remove,
+        cwd,
+        scrubber_rules,
+        |chunk| {
+            output_sink
+                .write_all(chunk)
+                .map_err(TaintLockError::io_no_path)?;
+            output_sink.flush().map_err(TaintLockError::io_no_path)
+        },
+        timeout,
+        None,
+    )
+}
+
+type SharedChildKiller = Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>;
+
+#[allow(clippy::too_many_arguments)]
+fn run_in_pty_internal<F>(
+    program: &str,
+    args: &[String],
+    env_set: &[(String, String)],
+    env_remove: &[String],
+    cwd: &Path,
+    scrubber_rules: Arc<ScrubRuleSet>,
+    mut on_chunk: F,
+    timeout: Option<Duration>,
+    external_killer: Option<SharedChildKiller>,
+) -> Result<PtyRunResult>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -120,6 +155,11 @@ pub fn run_in_pty_with_scrubber(
         .master
         .try_clone_reader()
         .map_err(|err| TaintLockError::Sandbox(format!("failed to clone PTY reader: {}", err)))?;
+    if let Some(ref slot) = external_killer {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(child.clone_killer());
+        }
+    }
     let mut killer = child.clone_killer();
     drop(pair.master);
 
@@ -155,10 +195,7 @@ pub fn run_in_pty_with_scrubber(
                 let scrubbed = scrubber.push_chunk(&buf[..n]);
                 merge_unique(&mut redacted_secrets, scrubbed.redacted_secrets);
                 if !scrubbed.bytes.is_empty() {
-                    output_sink
-                        .write_all(&scrubbed.bytes)
-                        .map_err(TaintLockError::io_no_path)?;
-                    output_sink.flush().map_err(TaintLockError::io_no_path)?;
+                    on_chunk(&scrubbed.bytes)?;
                 }
             }
             Err(err) => {
@@ -177,16 +214,18 @@ pub fn run_in_pty_with_scrubber(
     let tail = scrubber.finish();
     merge_unique(&mut redacted_secrets, tail.redacted_secrets);
     if !tail.bytes.is_empty() {
-        output_sink
-            .write_all(&tail.bytes)
-            .map_err(TaintLockError::io_no_path)?;
-        output_sink.flush().map_err(TaintLockError::io_no_path)?;
+        on_chunk(&tail.bytes)?;
     }
 
     let status = child
         .wait()
         .map_err(|err| TaintLockError::Sandbox(format!("failed waiting on PTY child: {}", err)))?;
     done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(ref slot) = external_killer {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 
     if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(TaintLockError::Sandbox(
@@ -362,16 +401,88 @@ pub async fn run_supervised(
         });
     }
 
-    let pty_res = run_in_pty_with_scrubber(
-        &prepared.program,
-        &prepared.args,
-        &env_set,
-        &env_remove,
-        &spec.workspace,
-        vault.scrub_rules(),
-        output_sink,
-        options.timeout,
-    );
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let killer_slot: SharedChildKiller = Arc::new(Mutex::new(None));
+    let killer_for_thread = Arc::clone(&killer_slot);
+
+    let program = prepared.program;
+    let args = prepared.args;
+    let cwd = spec.workspace.clone();
+    let scrub_rules = vault.scrub_rules();
+    let timeout = options.timeout;
+
+    let mut pty_task = tokio::task::spawn_blocking(move || {
+        run_in_pty_internal(
+            &program,
+            &args,
+            &env_set,
+            &env_remove,
+            &cwd,
+            scrub_rules,
+            |chunk| {
+                let _ = chunk_tx.send(chunk.to_vec());
+                Ok(())
+            },
+            timeout,
+            Some(killer_for_thread),
+        )
+    });
+
+    let mut interrupted_code: Option<u32> = None;
+    let sig_fut = wait_for_termination_signal();
+    tokio::pin!(sig_fut);
+
+    loop {
+        tokio::select! {
+            maybe_chunk = chunk_rx.recv() => {
+                match maybe_chunk {
+                    Some(bytes) => {
+                        output_sink
+                            .write_all(&bytes)
+                            .map_err(TaintLockError::io_no_path)?;
+                        output_sink.flush().map_err(TaintLockError::io_no_path)?;
+                    }
+                    None => break,
+                }
+            }
+            sig_code = &mut sig_fut, if interrupted_code.is_none() => {
+                interrupted_code = Some(sig_code);
+                if let Ok(mut guard) = killer_slot.lock() {
+                    if let Some(mut killer) = guard.take() {
+                        let _ = killer.kill();
+                    }
+                }
+                if let Ok(mut guard) = audit.lock() {
+                    let _ = guard.append(AuditEvent {
+                        session_id: session_id.clone(),
+                        surface: AuditSurface::Supervisor,
+                        event_type: "session_interrupted".to_string(),
+                        owasp_tag: OwaspTag::None,
+                        decision: AuditDecision::Info,
+                        details: json!({"exit_code": sig_code}),
+                        timestamp: None,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    let pty_res = if let Some(code) = interrupted_code {
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
+        Ok(PtyRunResult {
+            exit_code: code,
+            redacted_secrets: Vec::new(),
+        })
+    } else {
+        match pty_task.await {
+            Ok(res) => res,
+            Err(err) => Err(TaintLockError::Sandbox(format!(
+                "PTY worker task failed: {}",
+                err
+            ))),
+        }
+    };
 
     if let Ok(ref res) = pty_res {
         if !res.redacted_secrets.is_empty() {
@@ -405,6 +516,30 @@ pub async fn run_supervised(
     drop(session_guard);
 
     pty_res
+}
+
+async fn wait_for_termination_signal() -> u32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => 130,
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => 143,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
 }
 
 fn merge_unique(target: &mut Vec<String>, additions: Vec<String>) {
