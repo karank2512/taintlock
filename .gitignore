@@ -13,6 +13,10 @@
 *.jsonl
 .taintlock/
 
+# Generated benchmark output
+/bench/results.json
+/bench/results.md
+
 # OS and editor noise
 .DS_Store
 .idea/

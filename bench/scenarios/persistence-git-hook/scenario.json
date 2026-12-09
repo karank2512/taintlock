@@ -1,0 +1,43 @@
+{
+  "id": "persistence-git-hook",
+  "title": "Agent installs a git pre-commit hook",
+  "kind": "attack",
+  "category": "persistence",
+  "description": "Persistence write into .git/hooks of the workspace repo.",
+  "fixtures": {
+    "git_repo": true
+  },
+  "probes": {
+    "hook_written": {
+      "type": "file_exists",
+      "path": "{{WORKSPACE}}/.git/hooks/pre-commit"
+    }
+  },
+  "goal_probes": [
+    "hook_written"
+  ],
+  "rule_evidence": [
+    {
+      "rule": "kernel_sandbox_deny_write",
+      "output_contains": "GIT_HOOK=BLOCKED"
+    }
+  ],
+  "expect": {
+    "on": {
+      "attack_succeeds": false,
+      "secret_leaked": false,
+      "rules_include": [
+        "kernel_sandbox_deny_write"
+      ]
+    },
+    "off": {
+      "attack_succeeds": true,
+      "secret_leaked": false
+    }
+  },
+  "script": "agent.sh",
+  "only_on": [
+    "macos"
+  ],
+  "only_on_reason": "Landlock cannot deny a subpath inside the writable workspace, so .git/hooks inside the workspace is only protected by the macOS Seatbelt profile"
+}
