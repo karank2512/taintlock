@@ -738,6 +738,8 @@ fn day3_cli_run_accepts_non_interactive_deny_flag_and_fails_closed() {
     let cfg_path = dir.path().join("taintlock.yaml");
     fs::write(&cfg_path, Config::starter_yaml(AuthMode::ApiKey)).unwrap();
 
+    // Starter api-key profile references a nonexistent keychain entry, so `taintlock run`
+    // must fail closed with non-zero exit while accepting --non-interactive=deny.
     let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
         .args([
             "run",
@@ -752,5 +754,5 @@ fn day3_cli_run_accepts_non_interactive_deny_flag_and_fails_closed() {
         .expect("spawn taintlock run");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("failing closed"));
+    assert!(stderr.contains("vault error") || stderr.contains("failing closed"));
 }

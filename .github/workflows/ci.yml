@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-landlock:
+    name: Linux Tests and Landlock Confinement
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.85 toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Inspect kernel and LSM configuration
+        run: |
+          uname -a
+          cat /sys/kernel/security/lsm || true
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full test suite (including Linux Landlock confinement)
+        run: timeout 300 cargo test -- --nocapture
