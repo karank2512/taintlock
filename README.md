@@ -8,11 +8,13 @@ TaintLock is a single-binary, local-only runtime supervisor written in Rust for 
 
 ## Project Status
 
-TaintLock is under active MVP development. Currently implemented (Day 1 foundation):
+TaintLock is under active MVP development. Currently implemented (Days 1 and 2):
 
 * Strict fail-closed `taintlock.yaml` policy parser and validator (`deny_unknown_fields`, exact-host egress allowlists with zero wildcards, secret binding validation, Tier 1 taint sink bounds, sandbox guards, mandatory MCP lockfile pinning, and fail-closed audit config).
 * Canonical JSON SHA-256 `taintlock.lock` format for deterministic MCP `tools/list` pinning and drift detection.
 * Append-only SHA-256 hash-chained JSONL audit logger and verifier with OWASP Agentic Top 10 tags (`ASI01` through `ASI04`).
+* Secret-handle vault with zeroized RAM storage, `.env` and OS keychain (`security` / `secret-tool`) secret loading, `tl_sec_<32hex>` opaque handles, and strict `(host, method, path_prefix, header)` authorization.
+* Ephemeral in-memory ECDSA P-256 session CA with cached per-host leaf certificates and selective local HTTP/HTTPS proxy (`intercept_hosts` TLS MITM and `tunnel_hosts` opaque `CONNECT`) with prefix-aware streaming SSE and chunk-split byte-scrubbing across raw, Base64, URL-encoded, and JSON-escaped variants.
 * CLI skeleton with working `init`, `validate`, and `audit verify` commands, plus fail-closed placeholders for `run`, `mcp-proxy`, and `check-repo`.
 
 ## Quickstart
