@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod ipc;
 pub mod lockfile;
+pub mod mcp;
 pub mod proxy;
 pub mod scrubber;
 pub mod taint;

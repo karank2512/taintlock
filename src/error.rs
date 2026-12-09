@@ -32,6 +32,7 @@ pub enum TaintLockError {
     Proxy(String),
     Taint(String),
     Ipc(String),
+    Mcp(String),
     NotImplemented {
         command: String,
         planned_day: String,
@@ -84,6 +85,7 @@ impl fmt::Display for TaintLockError {
             Self::Proxy(msg) => write!(f, "proxy error: {}", msg),
             Self::Taint(msg) => write!(f, "taint engine error: {}", msg),
             Self::Ipc(msg) => write!(f, "IPC error: {}", msg),
+            Self::Mcp(msg) => write!(f, "MCP proxy error: {}", msg),
             Self::NotImplemented {
                 command,
                 planned_day,

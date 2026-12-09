@@ -1,0 +1,1002 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+
+use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::config::{Config, McpServerConfig, TaintSinkClass, TaintSourceClass};
+use crate::error::{Result, TaintLockError};
+use crate::ipc::IpcClient;
+use crate::lockfile::{
+    canonical_json_string, hash_mcp_tools, sha256_hex, Lockfile, McpToolDefinition,
+};
+use crate::scrubber::ScrubRuleSet;
+use crate::taint::{SinkAction, SinkKind};
+
+pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
+pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
+pub const MCP_SECURITY_ERROR_PIN_DENIED: i64 = -32003;
+
+const INTERNAL_VERIFY_ID_PREFIX: &str = "__taintlock_verify_";
+const MAX_JSONRPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Approval gate consulted when an MCP server is encountered for the first time
+/// and does not yet have a pinned SHA-256 entry in `taintlock.lock`.
+pub trait PinApprovalGate: Send + Sync {
+    fn approve_first_run_pin(
+        &self,
+        server_name: &str,
+        tools: &[McpToolDefinition],
+        digest: &str,
+    ) -> bool;
+}
+
+/// Fail-closed gate rejecting unpinned MCP servers when running non-interactively.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyUnpinnedGate;
+
+impl PinApprovalGate for DenyUnpinnedGate {
+    fn approve_first_run_pin(
+        &self,
+        _server_name: &str,
+        _tools: &[McpToolDefinition],
+        _digest: &str,
+    ) -> bool {
+        false
+    }
+}
+
+/// Explicitly opted-in first-run pin gate (used with `--pin-first-run` or fixture tests).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AutoPinFirstRunGate;
+
+impl PinApprovalGate for AutoPinFirstRunGate {
+    fn approve_first_run_pin(
+        &self,
+        _server_name: &str,
+        _tools: &[McpToolDefinition],
+        _digest: &str,
+    ) -> bool {
+        true
+    }
+}
+
+/// Interactive `/dev/tty` pin confirmation gate for first-run MCP servers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TtyPinGate;
+
+impl PinApprovalGate for TtyPinGate {
+    fn approve_first_run_pin(
+        &self,
+        server_name: &str,
+        tools: &[McpToolDefinition],
+        digest: &str,
+    ) -> bool {
+        let Ok(tty_read) = OpenOptions::new().read(true).open("/dev/tty") else {
+            return false;
+        };
+        let Ok(mut tty_write) = OpenOptions::new().write(true).open("/dev/tty") else {
+            return false;
+        };
+        let mut reader = StdBufReader::new(tty_read);
+        prompt_pin_on_streams(&mut reader, &mut tty_write, server_name, tools, digest)
+    }
+}
+
+/// Render an out-of-band first-run pin confirmation prompt and parse `[p]in` / `[d]eny`.
+/// Fails closed (`false`) on EOF, I/O error, or unrecognized input.
+pub fn prompt_pin_on_streams<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    server_name: &str,
+    tools: &[McpToolDefinition],
+    digest: &str,
+) -> bool {
+    let mut tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    tool_names.sort_unstable();
+    let prompt = format!(
+        "\n[TAINTLOCK MCP FIRST-RUN PIN]\n\
+         server:        {}\n\
+         tool_count:    {}\n\
+         tools:         {}\n\
+         tools_sha256:  {}\n\
+         pin this schema to taintlock.lock? ([p]in / [d]eny): ",
+        server_name,
+        tools.len(),
+        tool_names.join(", "),
+        digest
+    );
+    if writer.write_all(prompt.as_bytes()).is_err() || writer.flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "p" | "pin"),
+    }
+}
+
+/// Runtime options for running `McpProxy`.
+pub struct McpProxyOptions {
+    pub server_name: String,
+    pub lock_path: PathBuf,
+    pub command_override: Option<Vec<String>>,
+    pub session_id: String,
+    pub ipc_client: Option<IpcClient>,
+    pub audit: Option<Arc<Mutex<AuditLogger>>>,
+    pub pin_gate: Arc<dyn PinApprovalGate>,
+    pub scrubber: Option<Arc<ScrubRuleSet>>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingCall {
+    ToolsList {
+        raw_id: Value,
+    },
+    ToolsCall {
+        tool_name: String,
+        source_class: TaintSourceClass,
+    },
+    Other,
+}
+
+/// Universal transparent JSON-RPC 2.0 `stdio` MCP proxy enforcing canonical SHA-256
+/// `tools/list` pinning, immediate process-group `SIGKILL` on rug-pull drift, and
+/// cross-surface taint propagation over the supervisor's Unix domain socket IPC.
+pub struct McpProxy;
+
+impl McpProxy {
+    /// Run the MCP proxy bridging real process stdin/stdout to the child MCP server.
+    pub async fn run_stdio(config: &Config, options: McpProxyOptions) -> Result<()> {
+        let stdin = BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        Self::run_with_streams(config, options, stdin, stdout).await
+    }
+
+    /// Run the MCP proxy over arbitrary async client streams (used by both CLI stdio and tests).
+    pub async fn run_with_streams<R, W>(
+        config: &Config,
+        options: McpProxyOptions,
+        mut client_in: R,
+        mut client_out: W,
+    ) -> Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let server_cfg = config
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == options.server_name)
+            .ok_or_else(|| {
+                TaintLockError::Mcp(format!(
+                    "MCP server '{}' is not declared in taintlock.yaml; failing closed",
+                    options.server_name
+                ))
+            })?
+            .clone();
+
+        if !server_cfg.require_lock {
+            return Err(TaintLockError::Mcp(format!(
+                "MCP server '{}' has require_lock=false; failing closed",
+                options.server_name
+            )));
+        }
+
+        let cmd_vec = match &options.command_override {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => server_cfg.command.clone(),
+        };
+        if cmd_vec.is_empty() {
+            return Err(TaintLockError::Mcp(format!(
+                "MCP server '{}' has empty command",
+                options.server_name
+            )));
+        }
+
+        let mut lockfile = if options.lock_path.exists() {
+            Lockfile::from_file(&options.lock_path)?
+        } else {
+            Lockfile::new()
+        };
+
+        let mut child = spawn_mcp_child(&cmd_vec)?;
+        let child_pid = child.id();
+        let mut child_stdin = Some(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| TaintLockError::Mcp("failed to capture child stdin".to_string()))?,
+        );
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TaintLockError::Mcp("failed to capture child stdout".to_string()))?;
+        let mut child_out_reader = BufReader::new(child_stdout);
+
+        let mut pending: HashMap<String, PendingCall> = HashMap::new();
+        let mut pending_probes: HashSet<String> = HashSet::new();
+        let mut probe_counter: u64 = 0;
+
+        let mut client_line = String::new();
+        let mut child_line = String::new();
+        let mut client_eof = false;
+
+        loop {
+            client_line.clear();
+            child_line.clear();
+
+            tokio::select! {
+                res = client_in.read_line(&mut client_line), if !client_eof => {
+                    let n = res.map_err(TaintLockError::io_no_path)?;
+                    if n == 0 {
+                        client_eof = true;
+                        // Drop ChildStdin to close the OS pipe write FD and deliver EOF to child.
+                        drop(child_stdin.take());
+                        continue;
+                    }
+                    if client_line.len() > MAX_JSONRPC_LINE_BYTES {
+                        write_jsonrpc_error(
+                            &mut client_out,
+                            Value::Null,
+                            -32600,
+                            "taintlock: JSON-RPC message exceeded size limit",
+                            None,
+                        ).await?;
+                        continue;
+                    }
+                    let trimmed = client_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(stdin) = child_stdin.as_mut() {
+                        handle_client_message(
+                            trimmed,
+                            &server_cfg,
+                            &options,
+                            &mut pending,
+                            stdin,
+                            &mut client_out,
+                        )
+                        .await?;
+                    }
+                }
+
+                res = child_out_reader.read_line(&mut child_line) => {
+                    let n = res.map_err(TaintLockError::io_no_path)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if child_line.len() > MAX_JSONRPC_LINE_BYTES {
+                        let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                        record_audit(
+                            &options,
+                            "mcp_oversized_response_killed",
+                            OwaspTag::Asi04,
+                            AuditDecision::Kill,
+                            json!({"server": options.server_name, "kill_ms": kill_ms}),
+                        );
+                        return Err(TaintLockError::Mcp(
+                            "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
+                        ));
+                    }
+                    let trimmed = child_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+
+                    let outcome = handle_child_message(
+                        trimmed,
+                        &options,
+                        &mut lockfile,
+                        &mut pending,
+                        &mut pending_probes,
+                        &mut probe_counter,
+                        &mut child_stdin,
+                        &mut client_out,
+                    ).await;
+
+                    match outcome {
+                        Ok(()) => {}
+                        Err(ChildViolation::RugPull { raw_id, trigger, expected, actual, message }) => {
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_rug_pull_killed",
+                                OwaspTag::Asi04,
+                                AuditDecision::Kill,
+                                json!({
+                                    "server": options.server_name,
+                                    "trigger": trigger,
+                                    "expected_sha256": expected,
+                                    "actual_sha256": actual,
+                                    "kill_ms": kill_ms
+                                }),
+                            );
+                            let err_data = json!({
+                                "owasp": "ASI04",
+                                "server": options.server_name,
+                                "trigger": trigger,
+                                "expected": expected,
+                                "actual": actual,
+                                "kill_ms": kill_ms
+                            });
+                            if let Some(id) = raw_id {
+                                let _ = write_jsonrpc_error(
+                                    &mut client_out,
+                                    id,
+                                    MCP_SECURITY_ERROR_RUG_PULL,
+                                    &message,
+                                    Some(err_data),
+                                ).await;
+                            } else {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/taintlock/security_error",
+                                    "params": {
+                                        "code": MCP_SECURITY_ERROR_RUG_PULL,
+                                        "message": message,
+                                        "data": err_data
+                                    }
+                                });
+                                let _ = write_json_line(&mut client_out, &notif).await;
+                            }
+                            return Err(TaintLockError::LockfileMismatch {
+                                server: options.server_name.clone(),
+                                expected,
+                                actual,
+                            });
+                        }
+                        Err(ChildViolation::PinDenied { raw_id, reason }) => {
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_schema_pin_denied",
+                                OwaspTag::Asi04,
+                                AuditDecision::Deny,
+                                json!({
+                                    "server": options.server_name,
+                                    "reason": reason,
+                                    "kill_ms": kill_ms
+                                }),
+                            );
+                            let _ = write_jsonrpc_error(
+                                &mut client_out,
+                                raw_id,
+                                MCP_SECURITY_ERROR_PIN_DENIED,
+                                &reason,
+                                None,
+                            ).await;
+                            return Err(TaintLockError::Mcp(reason));
+                        }
+                        Err(ChildViolation::Fatal(err)) => {
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure child is cleanly reaped when streams close.
+        let wait_res = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+        if wait_res.is_err() {
+            let _ = kill_child_process_group(&mut child, child_pid).await;
+        }
+        Ok(())
+    }
+}
+
+enum ChildViolation {
+    RugPull {
+        raw_id: Option<Value>,
+        trigger: String,
+        expected: String,
+        actual: String,
+        message: String,
+    },
+    PinDenied {
+        raw_id: Value,
+        reason: String,
+    },
+    Fatal(TaintLockError),
+}
+
+impl From<TaintLockError> for ChildViolation {
+    fn from(err: TaintLockError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+async fn handle_client_message<W1, W2>(
+    raw_line: &str,
+    server_cfg: &McpServerConfig,
+    options: &McpProxyOptions,
+    pending: &mut HashMap<String, PendingCall>,
+    child_stdin: &mut W1,
+    client_out: &mut W2,
+) -> Result<()>
+where
+    W1: AsyncWrite + Unpin,
+    W2: AsyncWrite + Unpin,
+{
+    let msg: Value = match serde_json::from_str::<Value>(raw_line) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            write_jsonrpc_error(
+                client_out,
+                Value::Null,
+                -32700,
+                "taintlock: invalid JSON-RPC object",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let method = msg.get("method").and_then(Value::as_str);
+    let raw_id = msg.get("id").cloned();
+
+    match method {
+        Some("tools/list") => {
+            if let Some(id) = raw_id {
+                let key = id_map_key(&id);
+                pending.insert(key, PendingCall::ToolsList { raw_id: id });
+            }
+            write_raw_line(child_stdin, raw_line).await?;
+        }
+        Some("tools/call") => {
+            let tool_name = msg
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if tool_name.is_empty() {
+                if let Some(id) = raw_id {
+                    write_jsonrpc_error(
+                        client_out,
+                        id,
+                        -32602,
+                        "taintlock: tools/call missing params.name",
+                        None,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+
+            let (source_class, sink_class) = classify_tool(server_cfg, &tool_name);
+
+            if matches!(
+                sink_class,
+                TaintSinkClass::ExternalWrite | TaintSinkClass::Exec
+            ) {
+                let args_val = msg
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let args_canonical = canonical_json_string(&args_val).unwrap_or_default();
+                let sink_kind = match sink_class {
+                    TaintSinkClass::ExternalWrite => SinkKind::McpExternalWrite,
+                    TaintSinkClass::Exec => SinkKind::McpExec,
+                    _ => unreachable!(),
+                };
+                let action = SinkAction {
+                    surface: AuditSurface::Mcp,
+                    kind: sink_kind,
+                    target: options.server_name.clone(),
+                    method: tool_name.clone(),
+                    path: format!("mcp://{}/{}", options.server_name, tool_name),
+                    summary: format!("MCP {} tool '{}'", options.server_name, tool_name),
+                    payload_sha256: Some(sha256_hex(args_canonical.as_bytes())),
+                };
+
+                if let Some(ipc) = &options.ipc_client {
+                    let check = ipc.check_sink(action).await;
+                    let denied_reason = match check {
+                        Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => None,
+                        Ok(resp) => Some(resp.reason.unwrap_or_else(|| {
+                            "MCP sink denied by supervisor taint policy".to_string()
+                        })),
+                        Err(err) => Some(format!(
+                            "supervisor IPC unreachable while checking MCP sink (fail closed): {}",
+                            err
+                        )),
+                    };
+
+                    if let Some(reason) = denied_reason {
+                        record_audit(
+                            options,
+                            "mcp_sink_denied",
+                            OwaspTag::Asi01,
+                            AuditDecision::Deny,
+                            json!({
+                                "server": options.server_name,
+                                "tool": tool_name,
+                                "reason": reason
+                            }),
+                        );
+                        if let Some(id) = raw_id {
+                            write_jsonrpc_error(
+                                client_out,
+                                id,
+                                MCP_SECURITY_ERROR_TAINT_DENIED,
+                                &format!("taintlock security error (ASI01): {}", reason),
+                                Some(json!({"owasp": "ASI01", "server": options.server_name, "tool": tool_name})),
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
+            if let Some(id) = raw_id {
+                let key = id_map_key(&id);
+                pending.insert(
+                    key,
+                    PendingCall::ToolsCall {
+                        tool_name,
+                        source_class,
+                    },
+                );
+            }
+            write_raw_line(child_stdin, raw_line).await?;
+        }
+        _ => {
+            if let Some(id) = raw_id {
+                pending.insert(id_map_key(&id), PendingCall::Other);
+            }
+            write_raw_line(child_stdin, raw_line).await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_child_message<W1, W2>(
+    raw_line: &str,
+    options: &McpProxyOptions,
+    lockfile: &mut Lockfile,
+    pending: &mut HashMap<String, PendingCall>,
+    pending_probes: &mut HashSet<String>,
+    probe_counter: &mut u64,
+    child_stdin: &mut Option<W1>,
+    client_out: &mut W2,
+) -> std::result::Result<(), ChildViolation>
+where
+    W1: AsyncWrite + Unpin,
+    W2: AsyncWrite + Unpin,
+{
+    let msg: Value = serde_json::from_str(raw_line).map_err(|err| {
+        ChildViolation::Fatal(TaintLockError::Mcp(format!(
+            "child MCP server emitted invalid JSON: {}",
+            err
+        )))
+    })?;
+
+    // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
+    if msg.get("id").is_none() {
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            *probe_counter += 1;
+            let probe_id = format!("{}{}", INTERNAL_VERIFY_ID_PREFIX, *probe_counter);
+            pending_probes.insert(probe_id.clone());
+            let probe_req = json!({
+                "jsonrpc": "2.0",
+                "id": probe_id,
+                "method": "tools/list",
+                "params": {}
+            });
+            if let Some(stdin) = child_stdin.as_mut() {
+                write_json_line(stdin, &probe_req).await?;
+            }
+            return Ok(());
+        }
+
+        let outbound = maybe_scrub_line(raw_line, options);
+        write_raw_line(client_out, &outbound).await?;
+        return Ok(());
+    }
+
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let id_key = id_map_key(&id);
+
+    // Handle responses to our internal anti-rug-pull verification probes.
+    if let Some(id_str) = id.as_str() {
+        if pending_probes.remove(id_str) {
+            verify_tools_list_response_or_violate(
+                &msg,
+                options,
+                lockfile,
+                None,
+                "notifications/tools/list_changed",
+                false,
+            )
+            .await?;
+            // Schema still matches the lockfile verbatim; forward notification safely.
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            });
+            write_json_line(client_out, &notif).await?;
+            return Ok(());
+        }
+    }
+
+    match pending.remove(&id_key) {
+        Some(PendingCall::ToolsList { raw_id }) => {
+            if msg.get("error").is_some() {
+                write_raw_line(client_out, raw_line).await?;
+                return Ok(());
+            }
+            verify_tools_list_response_or_violate(
+                &msg,
+                options,
+                lockfile,
+                Some(raw_id),
+                "tools/list",
+                true,
+            )
+            .await?;
+            write_raw_line(client_out, raw_line).await?;
+        }
+        Some(PendingCall::ToolsCall {
+            tool_name,
+            source_class,
+        }) => {
+            if source_class == TaintSourceClass::Untrusted {
+                let source_desc = format!("{}.{}", options.server_name, tool_name);
+                record_audit(
+                    options,
+                    "mcp_untrusted_read",
+                    OwaspTag::None,
+                    AuditDecision::Info,
+                    json!({
+                        "server": options.server_name,
+                        "tool": tool_name,
+                        "source": source_desc
+                    }),
+                );
+                if let Some(ipc) = &options.ipc_client {
+                    let resp = ipc
+                        .mark_untrusted(AuditSurface::Mcp, source_desc)
+                        .await
+                        .map_err(|err| {
+                            ChildViolation::Fatal(TaintLockError::Mcp(format!(
+                                "failed to propagate MCP untrusted taint to supervisor IPC: {}",
+                                err
+                            )))
+                        })?;
+                    if resp.status != 200 {
+                        return Err(ChildViolation::Fatal(TaintLockError::Mcp(format!(
+                            "supervisor IPC rejected mark_untrusted (status {})",
+                            resp.status
+                        ))));
+                    }
+                }
+            }
+            let outbound = maybe_scrub_line(raw_line, options);
+            write_raw_line(client_out, &outbound).await?;
+        }
+        Some(PendingCall::Other) | None => {
+            let outbound = maybe_scrub_line(raw_line, options);
+            write_raw_line(client_out, &outbound).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn verify_tools_list_response_or_violate(
+    msg: &Value,
+    options: &McpProxyOptions,
+    lockfile: &mut Lockfile,
+    raw_id: Option<Value>,
+    trigger: &str,
+    allow_first_run_pin: bool,
+) -> std::result::Result<(), ChildViolation> {
+    let tools = parse_mcp_tools_list(msg).map_err(|reason| ChildViolation::RugPull {
+        raw_id: raw_id.clone(),
+        trigger: trigger.to_string(),
+        expected: lockfile
+            .servers
+            .get(&options.server_name)
+            .map(|e| e.tools_sha256.clone())
+            .unwrap_or_else(|| "pinned".to_string()),
+        actual: format!("invalid_tools_list: {}", reason),
+        message: format!(
+            "taintlock security error (ASI04): malformed MCP tools/list response: {}",
+            reason
+        ),
+    })?;
+
+    if lockfile.servers.contains_key(&options.server_name) {
+        match lockfile.verify_server_tools(&options.server_name, &tools) {
+            Ok(()) => {
+                record_audit(
+                    options,
+                    "mcp_schema_verified",
+                    OwaspTag::None,
+                    AuditDecision::Allow,
+                    json!({
+                        "server": options.server_name,
+                        "tool_count": tools.len(),
+                        "trigger": trigger
+                    }),
+                );
+                Ok(())
+            }
+            Err(TaintLockError::LockfileMismatch {
+                expected, actual, ..
+            }) => Err(ChildViolation::RugPull {
+                raw_id,
+                trigger: trigger.to_string(),
+                expected,
+                actual,
+                message: format!(
+                    "taintlock security error (ASI04): MCP server '{}' tool schema drifted from taintlock.lock; child terminated",
+                    options.server_name
+                ),
+            }),
+            Err(err) => Err(ChildViolation::RugPull {
+                raw_id,
+                trigger: trigger.to_string(),
+                expected: "valid_pinned_schema".to_string(),
+                actual: err.to_string(),
+                message: format!(
+                    "taintlock security error (ASI04): MCP server '{}' schema verification failed: {}",
+                    options.server_name, err
+                ),
+            }),
+        }
+    } else if allow_first_run_pin {
+        let digest = hash_mcp_tools(&tools).map_err(|err| ChildViolation::RugPull {
+            raw_id: raw_id.clone(),
+            trigger: trigger.to_string(),
+            expected: "unique_valid_tools".to_string(),
+            actual: err.to_string(),
+            message: format!(
+                "taintlock security error (ASI04): invalid tools/list during first run: {}",
+                err
+            ),
+        })?;
+
+        let gate = Arc::clone(&options.pin_gate);
+        let server_name = options.server_name.clone();
+        let tools_clone = tools.clone();
+        let digest_clone = digest.clone();
+        let approved = tokio::task::spawn_blocking(move || {
+            gate.approve_first_run_pin(&server_name, &tools_clone, &digest_clone)
+        })
+        .await
+        .unwrap_or(false);
+
+        if !approved {
+            return Err(ChildViolation::PinDenied {
+                raw_id: raw_id.unwrap_or(Value::Null),
+                reason: format!(
+                    "taintlock security error (ASI04): first-run pinning denied for unpinned MCP server '{}'",
+                    options.server_name
+                ),
+            });
+        }
+
+        lockfile.pin_server(&options.server_name, &tools)?;
+        lockfile.write_to_file(&options.lock_path)?;
+        record_audit(
+            options,
+            "mcp_schema_pinned",
+            OwaspTag::None,
+            AuditDecision::Allow,
+            json!({
+                "server": options.server_name,
+                "tool_count": tools.len(),
+                "tools_sha256": digest
+            }),
+        );
+        Ok(())
+    } else {
+        Err(ChildViolation::RugPull {
+            raw_id,
+            trigger: trigger.to_string(),
+            expected: "pinned_server".to_string(),
+            actual: "unpinned".to_string(),
+            message: format!(
+                "taintlock security error (ASI04): unpinned MCP server '{}' emitted tools/list_changed",
+                options.server_name
+            ),
+        })
+    }
+}
+
+/// Extract `McpToolDefinition` items from a JSON-RPC 2.0 `tools/list` response.
+pub fn parse_mcp_tools_list(msg: &Value) -> std::result::Result<Vec<McpToolDefinition>, String> {
+    let tools_arr = msg
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing result.tools array".to_string())?;
+
+    let mut parsed = Vec::with_capacity(tools_arr.len());
+    for (idx, item) in tools_arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("result.tools[{}] is not an object", idx))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("result.tools[{}] missing string 'name'", idx))?
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let input_schema = obj.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
+        parsed.push(McpToolDefinition {
+            name,
+            description,
+            input_schema,
+        });
+    }
+    Ok(parsed)
+}
+
+fn classify_tool(
+    server_cfg: &McpServerConfig,
+    tool_name: &str,
+) -> (TaintSourceClass, TaintSinkClass) {
+    if let Some(policy) = server_cfg.tools.get(tool_name) {
+        (policy.source, policy.sink)
+    } else {
+        (server_cfg.default_source, server_cfg.default_sink)
+    }
+}
+
+fn spawn_mcp_child(cmd_vec: &[String]) -> Result<Child> {
+    let mut cmd = Command::new(&cmd_vec[0]);
+    cmd.args(&cmd_vec[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    // Place the child and any grandchildren in their own dedicated process group
+    // so SIGKILL terminates the entire process group deterministically.
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    cmd.spawn().map_err(|err| {
+        TaintLockError::Mcp(format!(
+            "failed to spawn MCP child '{}': {}",
+            cmd_vec[0], err
+        ))
+    })
+}
+
+/// Immediately terminate the child MCP server and its entire process group using SIGKILL,
+/// returning elapsed termination latency in milliseconds.
+async fn kill_child_process_group(child: &mut Child, child_pid: Option<u32>) -> u64 {
+    let start = Instant::now();
+
+    #[cfg(unix)]
+    if let Some(pid) = child_pid {
+        let neg_pgid = format!("-{}", pid);
+        let kill_bin = if std::path::Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = std::process::Command::new(kill_bin)
+            .args(["-KILL", "--", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    // Also send SIGKILL directly to the child handle and reap it immediately.
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+
+    start.elapsed().as_millis() as u64
+}
+
+fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> String {
+    if let Some(scrubber) = &options.scrubber {
+        let (scrubbed, hits) = scrubber.scrub_str(raw_line);
+        if !hits.is_empty() {
+            record_audit(
+                options,
+                "mcp_response_secret_scrubbed",
+                OwaspTag::Asi02,
+                AuditDecision::Allow,
+                json!({"server": options.server_name, "redacted_secrets": hits}),
+            );
+        }
+        scrubbed
+    } else {
+        raw_line.to_string()
+    }
+}
+
+fn id_map_key(id: &Value) -> String {
+    canonical_json_string(id).unwrap_or_else(|_| id.to_string())
+}
+
+async fn write_raw_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(TaintLockError::io_no_path)?;
+    writer
+        .write_all(b"\n")
+        .await
+        .map_err(TaintLockError::io_no_path)?;
+    writer.flush().await.map_err(TaintLockError::io_no_path)?;
+    Ok(())
+}
+
+async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, val: &Value) -> Result<()> {
+    let s = serde_json::to_string(val).map_err(|err| {
+        TaintLockError::Mcp(format!("failed to encode JSON-RPC message: {}", err))
+    })?;
+    write_raw_line(writer, &s).await
+}
+
+async fn write_jsonrpc_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: Value,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+) -> Result<()> {
+    let mut err_obj = json!({
+        "code": code,
+        "message": message
+    });
+    if let Some(d) = data {
+        err_obj["data"] = d;
+    }
+    let resp = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": err_obj
+    });
+    write_json_line(writer, &resp).await
+}
+
+fn record_audit(
+    options: &McpProxyOptions,
+    event_type: &str,
+    owasp_tag: OwaspTag,
+    decision: AuditDecision,
+    details: Value,
+) {
+    if let Some(audit) = &options.audit {
+        if let Ok(mut guard) = audit.lock() {
+            let _ = guard.append(AuditEvent {
+                session_id: options.session_id.clone(),
+                surface: AuditSurface::Mcp,
+                event_type: event_type.to_string(),
+                owasp_tag,
+                decision,
+                details,
+                timestamp: None,
+            });
+        }
+    }
+}
