@@ -8,7 +8,7 @@ TaintLock is a single-binary, local-only runtime supervisor written in Rust for 
 
 ## Project Status
 
-TaintLock is under active MVP development. Currently implemented (Days 1 through 5):
+TaintLock is under active MVP development. Currently implemented (Days 1 through 6):
 
 * Strict fail-closed `taintlock.yaml` policy parser and validator (`deny_unknown_fields`, exact-host egress allowlists with zero wildcards, secret binding validation, Tier 1 taint sink bounds, sandbox guards, mandatory MCP lockfile pinning, and fail-closed audit config).
 * Canonical JSON SHA-256 `taintlock.lock` format for deterministic MCP `tools/list` pinning and drift detection.
@@ -18,6 +18,7 @@ TaintLock is under active MVP development. Currently implemented (Days 1 through
 * Thread-safe cross-surface session taint engine (`CLEAN`, `UNTRUSTED_READ`, `SENSITIVE_READ`) with Tier 0 LLM/local carve-outs, authenticated `0600` Unix domain socket IPC hub (child token vs supervisor-only admin nonce), out-of-band `/dev/tty` approval gate displaying canonical SHA-256 action hashes (`[a]llow once`, `[d]eny`, `[c]lear taint`, plus `--non-interactive=deny`), and full proxy integration.
 * Universal JSON-RPC 2.0 `stdio` MCP proxy (`taintlock mcp-proxy`) with first-run SHA-256 pinning, active mid-session `notifications/tools/list_changed` probing, deterministic process-group `SIGKILL` (< 100ms) with `ASI04` audit logging on rug-pull drift, optional response secret scrubbing, and live cross-surface MCP-to-HTTP taint sync over UDS IPC.
 * OS kernel confinement (macOS Seatbelt `sandbox-exec` + Linux Landlock ABI v1 to v4 with explicit `< 6.7` TCP warning), PTY sliding-window secret redactor (`taintlock run`), and static pre-flight repository scanner (`taintlock check-repo` for `.mcp.json`, `.cursor/mcp.json`, `.vscode/tasks.json`, `.git/hooks`, and `.claude/settings.json`).
+* Ergonomic coding-agent wrappers (`taintlock wrap claude|codex`, `taintlock mcp-wrap` with `.taintlock.bak` backup and `--rollback`), starter profiles (`profiles/claude-code-apikey.yaml`, `profiles/claude-code-oauth.yaml`, `profiles/codex-cli.yaml`), optional session-only PATH shims (`git`, `gh`, `ssh`), and the self-contained local 3-attack deterministic replay harness (`examples/attack-harness/run_harness.sh`).
 
 ## Quickstart
 
