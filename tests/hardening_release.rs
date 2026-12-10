@@ -276,10 +276,21 @@ async fn day7_large_http_upload_and_413_limit_enforcement() {
         .await
         .unwrap();
 
+        // The proxy answers 413 and closes while curl may still be sending the body. Depending on
+        // timing, curl either prints the 413 response or fails with a send/reset error and prints
+        // only the CONNECT line. Both are a clean rejection. The audit assertion below proves the
+        // proxy enforced the limit in either case.
         let text_413 = String::from_utf8_lossy(&out_413.stdout);
+        let stderr_413 = String::from_utf8_lossy(&out_413.stderr);
         assert!(
-            text_413.contains("HTTP/1.1 413 Payload Too Large"),
-            "expected 413 Payload Too Large, got:\n{}",
+            text_413.contains("HTTP/1.1 413 Payload Too Large") || !out_413.status.success(),
+            "expected 413 Payload Too Large or a curl transfer failure, got:\nstdout:\n{}\nstderr:\n{}",
+            text_413,
+            stderr_413
+        );
+        assert!(
+            !text_413.contains("uploaded="),
+            "oversized upload must not reach the upstream, got:\n{}",
             text_413
         );
         assert_eq!(mock.requests.load(Ordering::SeqCst), 1);
