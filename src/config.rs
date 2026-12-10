@@ -89,6 +89,13 @@ pub struct SecretInjectionRule {
 #[serde(deny_unknown_fields)]
 pub struct TaintConfig {
     pub on_untrusted_read: UntrustedSinkPolicy,
+    /// Reserved and not enforced. Entries are validated (no empty values, no wildcards) and
+    /// accepted for forward compatibility, but they have no runtime effect: listing a path here
+    /// does not deny reads of it and does not raise `SENSITIVE_READ`. The supervisor does not
+    /// observe file reads made by the confined agent tree. To keep a file from the agent, list
+    /// it under `sandbox.deny_read` (see `THREAT_MODEL.md` for the platform limits of that
+    /// list). `SENSITIVE_READ` is currently raised only when a vaulted secret is injected for a
+    /// non-LLM host, or when a client reports it over the supervisor IPC.
     #[serde(default)]
     pub sensitive_paths: Vec<String>,
     #[serde(default)]
@@ -169,7 +176,13 @@ impl Config {
     /// Load and strictly validate a `taintlock.yaml` policy file from disk.
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).map_err(|err| TaintLockError::io(path, err))?;
-        Self::from_yaml_str(&raw)
+        let cfg = Self::from_yaml_str(&raw)?;
+        if !cfg.taint.sensitive_paths.is_empty() {
+            eprintln!(
+                "taintlock warning: taint.sensitive_paths is reserved and not enforced; use sandbox.deny_read to block reads of a path"
+            );
+        }
+        Ok(cfg)
     }
 
     /// Parse and strictly validate a `taintlock.yaml` document.
@@ -709,9 +722,6 @@ taint:
     mcp_external_write: deny
     mcp_exec: deny
     shell_network_write: prompt
-  sensitive_paths:
-    - .env
-    - .env.local
   trusted_read_hosts:
     - api.anthropic.com
 
@@ -761,9 +771,6 @@ taint:
     mcp_external_write: deny
     mcp_exec: deny
     shell_network_write: prompt
-  sensitive_paths:
-    - .env
-    - .env.local
   trusted_read_hosts:
     - api.anthropic.com
 
@@ -826,9 +833,6 @@ taint:
     mcp_external_write: deny
     mcp_exec: deny
     shell_network_write: prompt
-  sensitive_paths:
-    - .env
-    - .env.local
   trusted_read_hosts:
     - api.openai.com
 

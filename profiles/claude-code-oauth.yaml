@@ -21,9 +21,6 @@ taint:
     mcp_external_write: deny
     mcp_exec: deny
     shell_network_write: prompt
-  sensitive_paths:
-    - .env
-    - .env.local
   trusted_read_hosts:
     - api.anthropic.com
 
