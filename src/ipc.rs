@@ -45,6 +45,9 @@ pub enum IpcOp {
     },
     CheckSink {
         action: SinkAction,
+        /// Exact argv of a shimmed shell command; required to persist a pending hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv: Option<Vec<String>>,
     },
     ClearTaint {
         #[serde(default)]
@@ -64,6 +67,9 @@ pub struct IpcResponse {
     pub reason: Option<String>,
     #[serde(default)]
     pub snapshot: Option<TaintSnapshot>,
+    /// Present only with status `202` (held as a SIMULATED pending action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_id: Option<String>,
 }
 
 impl IpcResponse {
@@ -74,6 +80,7 @@ impl IpcResponse {
             action_sha256: None,
             reason: None,
             snapshot: Some(snapshot),
+            pending_id: None,
         }
     }
 
@@ -84,6 +91,7 @@ impl IpcResponse {
             action_sha256: None,
             reason: Some(reason.into()),
             snapshot: None,
+            pending_id: None,
         }
     }
 }
@@ -156,6 +164,136 @@ impl IpcState {
                     timestamp: None,
                 });
             }
+        }
+    }
+
+    /// Append an audit record and report whether it was written (true when no log is configured).
+    fn try_record_audit(
+        &self,
+        surface: AuditSurface,
+        event_type: &str,
+        owasp_tag: OwaspTag,
+        decision: AuditDecision,
+        details: serde_json::Value,
+    ) -> bool {
+        let Some(audit) = &self.audit else {
+            return true;
+        };
+        let Ok(mut guard) = audit.lock() else {
+            return false;
+        };
+        guard
+            .append(AuditEvent {
+                session_id: self.session_id.clone(),
+                surface,
+                event_type: event_type.to_string(),
+                owasp_tag,
+                decision,
+                details,
+                timestamp: None,
+            })
+            .is_ok()
+    }
+
+    fn deny_response(
+        &self,
+        action: &SinkAction,
+        action_sha256: String,
+        reason: String,
+    ) -> IpcResponse {
+        self.record_audit(
+            action.surface,
+            "taint_sink_denied",
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            json!({
+                "target": action.target,
+                "method": action.method,
+                "path": action.path,
+                "action_sha256": action_sha256,
+                "reason": reason
+            }),
+        );
+        IpcResponse {
+            status: 403,
+            allowed: Some(false),
+            action_sha256: Some(action_sha256),
+            reason: Some(reason),
+            snapshot: Some(self.taint.snapshot()),
+            pending_id: None,
+        }
+    }
+
+    /// Persist a held action as a SIMULATED pending record, or fail closed to a denial.
+    fn hold_or_deny(
+        &self,
+        action: &SinkAction,
+        argv: Option<&[String]>,
+        action_sha256: String,
+        reason: String,
+    ) -> IpcResponse {
+        let Some(hold) = self.approval_gate.pending_hold() else {
+            return self.deny_response(
+                action,
+                action_sha256,
+                format!(
+                    "SIMULATED pending store unavailable: no pending store configured; {reason}"
+                ),
+            );
+        };
+        let snapshot = self.taint.snapshot();
+        let receipt =
+            match hold.create_held(&self.session_id, action, &action_sha256, argv, &snapshot) {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    return self.deny_response(
+                        action,
+                        action_sha256,
+                        format!("SIMULATED pending store unavailable: {err}"),
+                    )
+                }
+            };
+        let audited = self.try_record_audit(
+            action.surface,
+            crate::pending::HELD_EVENT_TYPE,
+            OwaspTag::Asi01,
+            AuditDecision::Prompt,
+            json!({
+                "pending_id": receipt.pending_id,
+                "proposal_sha256": receipt.proposal_sha256,
+                "action_sha256": action_sha256,
+                "target": action.target,
+                "method": action.method,
+                "duplicate_hold": receipt.duplicate,
+                "supersedes": receipt.supersedes,
+                "simulated": true,
+                "label": crate::pending::SIMULATED
+            }),
+        );
+        // The hold becomes actionable only after its audit record is appended (commit).
+        let committed = audited && (receipt.duplicate || hold.commit(&receipt.pending_id).is_ok());
+        if !committed {
+            if !receipt.duplicate {
+                let _ = hold.void_unaudited(&receipt.pending_id);
+            }
+            return self.deny_response(
+                action,
+                action_sha256,
+                "SIMULATED pending store unavailable: the hold could not be audited or committed"
+                    .to_string(),
+            );
+        }
+        IpcResponse {
+            status: 202,
+            allowed: Some(false),
+            action_sha256: Some(action_sha256),
+            reason: Some(format!(
+                "held as pending approval {} ({})",
+                receipt.pending_id,
+                crate::pending::SIMULATED_LABEL
+            )),
+            snapshot: Some(self.taint.snapshot()),
+            pending_id: Some(receipt.pending_id),
         }
     }
 }
@@ -312,7 +450,7 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             );
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
-        IpcOp::CheckSink { action } => {
+        IpcOp::CheckSink { action, argv } => {
             let taint = Arc::clone(&state.taint);
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
@@ -358,32 +496,25 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                         action_sha256: Some(action_sha256),
                         reason: None,
                         snapshot: Some(state.taint.snapshot()),
+                        pending_id: None,
                     }
                 }
                 Ok(SinkEnforcementOutcome::Denied {
                     action_sha256,
                     reason,
+                }) => state.deny_response(&action, action_sha256, reason),
+                Ok(SinkEnforcementOutcome::Held {
+                    action_sha256,
+                    reason,
                 }) => {
-                    state.record_audit(
-                        action.surface,
-                        "taint_sink_denied",
-                        OwaspTag::Asi01,
-                        AuditDecision::Deny,
-                        json!({
-                            "target": action.target,
-                            "method": action.method,
-                            "path": action.path,
-                            "action_sha256": action_sha256,
-                            "reason": reason
-                        }),
-                    );
-                    IpcResponse {
-                        status: 403,
-                        allowed: Some(false),
-                        action_sha256: Some(action_sha256),
-                        reason: Some(reason),
-                        snapshot: Some(state.taint.snapshot()),
-                    }
+                    let hold_state = Arc::clone(state);
+                    let held = tokio::task::spawn_blocking(move || {
+                        hold_state.hold_or_deny(&action, argv.as_deref(), action_sha256, reason)
+                    })
+                    .await;
+                    held.unwrap_or_else(|_| {
+                        IpcResponse::err(500, "internal pending worker failure")
+                    })
                 }
                 Err(_) => IpcResponse::err(500, "internal approval worker failure"),
             }
@@ -460,7 +591,20 @@ impl IpcClient {
     }
 
     pub async fn check_sink(&self, action: SinkAction) -> Result<IpcResponse> {
-        self.send(IpcOp::CheckSink { action }).await
+        self.send(IpcOp::CheckSink { action, argv: None }).await
+    }
+
+    /// Check a shimmed shell command, sending its exact argv so a hold can be persisted.
+    pub async fn check_shell_sink(
+        &self,
+        action: SinkAction,
+        argv: Vec<String>,
+    ) -> Result<IpcResponse> {
+        self.send(IpcOp::CheckSink {
+            action,
+            argv: Some(argv),
+        })
+        .await
     }
 
     pub async fn clear_taint(&self, admin_nonce: Option<String>) -> Result<IpcResponse> {

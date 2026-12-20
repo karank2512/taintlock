@@ -716,7 +716,12 @@ async fn enforce_http_taint_gate(
             }
             None
         }
+        // The HTTP proxy cannot persist a pending record, so a hold fails closed as a denial.
         Ok(SinkEnforcementOutcome::Denied {
+            action_sha256,
+            reason,
+        })
+        | Ok(SinkEnforcementOutcome::Held {
             action_sha256,
             reason,
         }) => {

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::audit::{verify_audit_log, AuditLogger};
+use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
@@ -15,9 +15,15 @@ use crate::lockfile::Lockfile;
 use crate::mcp::{
     AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
 };
+use crate::pending::{
+    self as pending_flow, refuse_inside_session, HoldConfig, Operator, PendingHoldGate,
+    PendingStore, SystemClock, DEFAULT_TTL_MS, LEDGER_FILE, MOCK_SINK_KIND, SIMULATED,
+    SIMULATED_LABEL,
+};
+use crate::preflight::{report_host, require_host_prerequisite};
 use crate::ptywrap::{run_supervised, SupervisorRunOptions};
 use crate::reposcan::scan_repository;
-use crate::sandbox::apply_landlock_and_exec;
+use crate::sandbox::{apply_landlock_and_exec, checked_workspace};
 use crate::shims::execute_shim;
 use crate::taint::{ApprovalGate, NonInteractiveDenyGate, TtyApprovalGate};
 use crate::wrap::{
@@ -42,6 +48,8 @@ pub struct Cli {
 pub enum Commands {
     /// Run a coding agent or command inside the TaintLock supervisor.
     Run(RunArgs),
+    /// Check the policy and host prerequisites without starting a command.
+    Doctor(DoctorArgs),
     /// Ergonomic wrapper launching Claude Code or Codex CLI under TaintLock supervision.
     Wrap(WrapArgs),
     /// Wrap or roll back an MCP config JSON file so servers run through taintlock mcp-proxy.
@@ -56,6 +64,10 @@ pub enum Commands {
     Audit(AuditArgs),
     /// Strictly validate taintlock.yaml (and optionally taintlock.lock) and exit non-zero on error.
     Validate(ValidateArgs),
+    /// Inspect and decide SIMULATED pending actions held by `run --non-interactive hold`.
+    /// `approve` records the decision only; `resume` appends one SIMULATED mock sink ledger line.
+    /// No external tool is executed.
+    Pending(PendingArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
@@ -68,12 +80,22 @@ pub enum Commands {
 pub enum NonInteractiveMode {
     Deny,
     Prompt,
+    /// Refuse in-session (shim exit 75) and persist a SIMULATED pending record for later
+    /// operator review. Only for `taintlock run`; requires --pending-dir.
+    Hold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WrapAgentArg {
     Claude,
     Codex,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Path to the strict taintlock.yaml policy manifest.
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -97,6 +119,28 @@ pub struct RunArgs {
     /// Enable temporary session-scoped PATH shims for git, gh, and ssh taint checks.
     #[arg(long, default_value_t = false)]
     pub enable_shims: bool,
+
+    /// Directory for SIMULATED pending records (`--non-interactive hold` only). Must be outside
+    /// the policy workspace and the temporary directory so the confined command cannot write
+    /// decisions.
+    #[arg(long)]
+    pub pending_dir: Option<PathBuf>,
+
+    /// Local SIMULATED mock sink directory bound to every held record (`--non-interactive
+    /// hold` only). Must be outside the workspace, the temporary directory and the pending
+    /// directory. `resume` appends one line to `mock-sink-ledger.jsonl` inside it.
+    #[arg(long, alias = "sink-dir")]
+    pub mock_sink_dir: Option<PathBuf>,
+
+    /// Milliseconds a held action stays approvable, measured from its first submission
+    /// (`--non-interactive hold` only; 1000..=86400000; default 86400000).
+    #[arg(long)]
+    pub pending_ttl_ms: Option<u64>,
+
+    /// Stable job key (`--non-interactive hold` only). A later hold of a different proposal
+    /// under the same key supersedes the earlier one, which becomes `changed`.
+    #[arg(long)]
+    pub job_key: Option<String>,
 
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -259,6 +303,96 @@ pub enum AuditSubcommand {
         /// Path to the JSONL audit log file.
         path: PathBuf,
     },
+    /// Explain a verified local audit record without printing raw details.
+    Explain {
+        /// Path to the JSONL audit log file.
+        path: PathBuf,
+        /// Zero-based record number in that file.
+        #[arg(long)]
+        seq: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PendingArgs {
+    #[command(subcommand)]
+    pub action: PendingSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PendingSubcommand {
+    /// List SIMULATED pending records and their states (read-only).
+    List {
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// Optional; when given it must equal the mock sink bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: Option<PathBuf>,
+        /// Print canonical JSON instead of text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show the exact held proposal, deadline, bindings, workspace digest and local edits
+    /// (read-only).
+    Show {
+        id: String,
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// Optional; when given it must equal the mock sink bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: Option<PathBuf>,
+        /// Print canonical JSON instead of text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Record approval only (pending -> approved). Never invokes the SIMULATED mock sink.
+    Approve {
+        id: String,
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// The proposal_sha256 printed by `pending show`; binds approval to what was reviewed.
+        #[arg(long)]
+        proposal_sha256: String,
+        /// Must equal the mock sink directory bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: PathBuf,
+    },
+    /// Refuse a record (also revokes an unapplied approval). No SIMULATED effect, ever.
+    Refuse {
+        id: String,
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// Optional; when given it must equal the mock sink bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: Option<PathBuf>,
+    },
+    /// Cancel a record (also revokes an unapplied approval). No SIMULATED effect, ever.
+    Cancel {
+        id: String,
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// Optional; when given it must equal the mock sink bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: Option<PathBuf>,
+    },
+    /// Apply an approved record: re-validate, then append exactly one SIMULATED line to the
+    /// bound mock sink ledger (approved -> completed). Never approves.
+    Resume {
+        id: String,
+        #[arg(long)]
+        pending_dir: PathBuf,
+        /// Must equal the mock sink directory bound at hold.
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: PathBuf,
+    },
+    /// List every line of a SIMULATED mock sink ledger (read-only, never deduplicated).
+    SinkList {
+        #[arg(long, alias = "sink-dir")]
+        mock_sink_dir: PathBuf,
+        /// Print canonical JSON instead of text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -280,6 +414,11 @@ pub fn run_from_env() -> Result<u8> {
 pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Run(args) => handle_run(args),
+        Commands::Doctor(args) => {
+            validate_preflight_policy(&args.config)?;
+            print_preflight()?;
+            Ok(0)
+        }
         Commands::Wrap(args) => handle_wrap(args),
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
@@ -287,6 +426,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::CheckRepo(args) => handle_check_repo(args).map(|()| 0),
         Commands::Audit(args) => handle_audit(args).map(|()| 0),
         Commands::Validate(args) => handle_validate(args).map(|()| 0),
+        Commands::Pending(args) => handle_pending(args),
         Commands::LandlockExec(args) => {
             apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
         }
@@ -294,18 +434,89 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     }
 }
 
-fn handle_run(args: RunArgs) -> Result<u8> {
-    let cfg = Config::from_file(&args.config)?;
-    let config_dir = args
-        .config
-        .parent()
+fn config_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+}
+
+fn validate_preflight_policy(path: &Path) -> Result<()> {
+    let cfg = Config::from_file(path).map_err(|_| {
+        TaintLockError::CliUsage(
+            "could not read or validate the policy; inspect it locally for details".to_string(),
+        )
+    })?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    checked_workspace(&cfg, config_parent(path), &home)?;
+    Ok(())
+}
+
+fn print_preflight() -> Result<()> {
+    let (description, outcome) = report_host();
+    println!("policy: valid; {description}");
+    outcome
+}
+
+fn handle_run(args: RunArgs) -> Result<u8> {
+    let cfg = Config::from_file(&args.config)?;
+    require_host_prerequisite()?;
+    let config_dir = config_parent(&args.config).to_path_buf();
+
+    if args.non_interactive != NonInteractiveMode::Hold
+        && (args.pending_dir.is_some()
+            || args.mock_sink_dir.is_some()
+            || args.pending_ttl_ms.is_some()
+            || args.job_key.is_some())
+    {
+        return Err(TaintLockError::CliUsage(
+            "SIMULATED hold mode: --pending-dir, --mock-sink-dir, --pending-ttl-ms and --job-key are only valid with --non-interactive hold"
+                .to_string(),
+        ));
+    }
 
     let approval_gate: Arc<dyn ApprovalGate> = match args.non_interactive {
         NonInteractiveMode::Deny => Arc::new(NonInteractiveDenyGate),
         NonInteractiveMode::Prompt => Arc::new(TtyApprovalGate),
+        NonInteractiveMode::Hold => {
+            let pending_dir = args.pending_dir.clone().ok_or_else(|| {
+                TaintLockError::CliUsage(
+                    "SIMULATED hold mode needs --pending-dir outside the workspace".to_string(),
+                )
+            })?;
+            let mock_sink_dir = args.mock_sink_dir.clone().ok_or_else(|| {
+                TaintLockError::CliUsage(
+                    "SIMULATED hold mode needs --mock-sink-dir outside the workspace".to_string(),
+                )
+            })?;
+            let home = env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+                TaintLockError::Sandbox("HOME environment variable is unset".into())
+            })?;
+            let workspace = checked_workspace(&cfg, &config_dir, &home)?;
+            let audit_path = args.audit.clone().unwrap_or_else(|| {
+                let p = PathBuf::from(&cfg.audit.path);
+                if p.is_absolute() {
+                    p
+                } else {
+                    config_dir.join(p)
+                }
+            });
+            // The session-start workspace manifest is taken here, before the child spawns.
+            // The session temporary root is created under the process temp dir.
+            Arc::new(PendingHoldGate::new(
+                HoldConfig {
+                    pending_dir,
+                    mock_sink_dir,
+                    workspace,
+                    tmp_root: env::temp_dir(),
+                    audit_path: Some(audit_path),
+                    ttl_ms: args.pending_ttl_ms.unwrap_or(DEFAULT_TTL_MS),
+                    job_key: args.job_key.clone(),
+                },
+                Box::new(SystemClock),
+            )?)
+        }
     };
 
     let options = SupervisorRunOptions {
@@ -335,35 +546,39 @@ fn handle_run(args: RunArgs) -> Result<u8> {
 }
 
 fn handle_wrap(args: WrapArgs) -> Result<u8> {
-    let cfg = Config::from_file(&args.config)?;
     let target = match args.agent {
         WrapAgentArg::Claude => AgentTarget::Claude,
         WrapAgentArg::Codex => AgentTarget::Codex,
     };
-    let command = build_agent_command(target, &args.extra_args);
+
+    if args.non_interactive == NonInteractiveMode::Hold {
+        return Err(TaintLockError::CliUsage(
+            "SIMULATED hold mode is only supported by `taintlock run` with --pending-dir and --mock-sink-dir".to_string(),
+        ));
+    }
 
     if args.dry_run {
-        let secret_names: Vec<&str> = cfg.secrets.iter().map(|s| s.name.as_str()).collect();
+        validate_preflight_policy(&args.config)?;
         println!(
-            "wrap dry-run: agent={} command={:?} profile={} auth_mode={:?} intercept_hosts={} tunnel_hosts={} secrets={:?} shims={}",
+            "wrap dry-run: agent={} shims={}",
             target.binary_name(),
-            command,
-            cfg.profile.name,
-            cfg.profile.auth_mode,
-            cfg.egress.intercept_hosts.len(),
-            cfg.egress.tunnel_hosts.len(),
-            secret_names,
             args.enable_shims
         );
+        print_preflight()?;
         return Ok(0);
     }
 
+    let command = build_agent_command(target, &args.extra_args);
     handle_run(RunArgs {
         config: args.config,
         non_interactive: args.non_interactive,
         audit: args.audit,
         timeout_secs: None,
         enable_shims: args.enable_shims,
+        pending_dir: None,
+        mock_sink_dir: None,
+        pending_ttl_ms: None,
+        job_key: None,
         command,
     })
 }
@@ -428,7 +643,8 @@ fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
 
     let pin_gate: Arc<dyn PinApprovalGate> = if args.pin_first_run {
         Arc::new(AutoPinFirstRunGate)
-    } else if args.non_interactive == NonInteractiveMode::Deny {
+    } else if args.non_interactive != NonInteractiveMode::Prompt {
+        // `hold` has no meaning for MCP pinning; it fails closed like `deny`.
         Arc::new(DenyUnpinnedGate)
     } else {
         Arc::new(TtyPinGate)
@@ -524,6 +740,10 @@ fn handle_check_repo(args: CheckRepoArgs) -> Result<()> {
 
 fn handle_audit(args: AuditArgs) -> Result<()> {
     match args.action {
+        AuditSubcommand::Explain { path, seq } => {
+            println!("{}", explain_audit_entry(&path, seq)?);
+            Ok(())
+        }
         AuditSubcommand::Verify { path } => {
             let report = verify_audit_log(&path)?;
             match report.head_hash {
@@ -555,4 +775,179 @@ fn handle_validate(args: ValidateArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn print_outcome(outcome: &pending_flow::PendingOutcome) -> u8 {
+    let code = outcome.exit_code();
+    let line = format!("SIMULATED pending: {}", outcome.message());
+    if code == 0 || code == 3 {
+        println!("{line}");
+    } else {
+        eprintln!("{line}");
+    }
+    code
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", crate::lockfile::canonical_json_string(value)?);
+    Ok(())
+}
+
+fn handle_pending(args: PendingArgs) -> Result<u8> {
+    // Every error from a pending subcommand carries the SIMULATED label.
+    handle_pending_inner(args).map_err(|err| match err {
+        TaintLockError::Pending(_) => err,
+        other => TaintLockError::Pending(other.to_string()),
+    })
+}
+
+fn handle_pending_inner(args: PendingArgs) -> Result<u8> {
+    let clock = SystemClock;
+    let tmp_root = env::temp_dir();
+    let mutating = matches!(
+        args.action,
+        PendingSubcommand::Approve { .. }
+            | PendingSubcommand::Refuse { .. }
+            | PendingSubcommand::Cancel { .. }
+            | PendingSubcommand::Resume { .. }
+    );
+    if mutating {
+        refuse_inside_session(|name| env::var_os(name))?;
+    }
+    fn operator<'a>(
+        clock: &'a SystemClock,
+        tmp_root: &'a Path,
+        sink: Option<&'a PathBuf>,
+    ) -> Operator<'a> {
+        let op = Operator::new(clock).with_tmp_root(tmp_root);
+        match sink {
+            Some(path) => op.with_sink(path.as_path()),
+            None => op,
+        }
+    }
+    match args.action {
+        PendingSubcommand::List {
+            pending_dir,
+            mock_sink_dir,
+            json,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let op = operator(&clock, &tmp_root, mock_sink_dir.as_ref());
+            let mut items = Vec::new();
+            for id in store.list_ids()? {
+                items.push(pending_flow::inspect(&store, &id, &op)?);
+            }
+            if json {
+                let rows: Vec<serde_json::Value> = items.iter().map(|i| i.to_json()).collect();
+                print_json(&serde_json::json!({
+                    "simulated": true,
+                    "label": SIMULATED,
+                    "label_detail": SIMULATED_LABEL,
+                    "count": rows.len(),
+                    "records": rows
+                }))?;
+            } else {
+                println!(
+                    "SIMULATED / MOCK PENDING ACTIONS: {} record(s); destination {} only",
+                    items.len(),
+                    MOCK_SINK_KIND
+                );
+                for item in &items {
+                    println!("{}", item.summary_line());
+                }
+            }
+            Ok(0)
+        }
+        PendingSubcommand::Show {
+            id,
+            pending_dir,
+            mock_sink_dir,
+            json,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let item = pending_flow::inspect(
+                &store,
+                &id,
+                &operator(&clock, &tmp_root, mock_sink_dir.as_ref()),
+            )?;
+            if json {
+                print_json(&item.to_json())?;
+            } else {
+                print!(
+                    "{}",
+                    item.render_text(pending_flow::Clock::now_unix_ms(&clock))
+                );
+            }
+            Ok(0)
+        }
+        PendingSubcommand::Approve {
+            id,
+            pending_dir,
+            proposal_sha256,
+            mock_sink_dir,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let outcome = pending_flow::approve(
+                &store,
+                &id,
+                &proposal_sha256,
+                &operator(&clock, &tmp_root, Some(&mock_sink_dir)),
+            )?;
+            Ok(print_outcome(&outcome))
+        }
+        PendingSubcommand::Refuse {
+            id,
+            pending_dir,
+            mock_sink_dir,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let op = operator(&clock, &tmp_root, mock_sink_dir.as_ref());
+            Ok(print_outcome(&pending_flow::refuse(&store, &id, &op)?))
+        }
+        PendingSubcommand::Cancel {
+            id,
+            pending_dir,
+            mock_sink_dir,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let op = operator(&clock, &tmp_root, mock_sink_dir.as_ref());
+            Ok(print_outcome(&pending_flow::cancel(&store, &id, &op)?))
+        }
+        PendingSubcommand::Resume {
+            id,
+            pending_dir,
+            mock_sink_dir,
+        } => {
+            let store = PendingStore::open(&pending_dir)?;
+            let op = operator(&clock, &tmp_root, Some(&mock_sink_dir));
+            Ok(print_outcome(&pending_flow::resume(&store, &id, &op)?))
+        }
+        PendingSubcommand::SinkList {
+            mock_sink_dir,
+            json,
+        } => {
+            let lines = pending_flow::read_ledger(&mock_sink_dir)?;
+            if json {
+                let values: Vec<&serde_json::Value> = lines.iter().map(|l| &l.value).collect();
+                print_json(&serde_json::json!({
+                    "simulated": true,
+                    "label": SIMULATED,
+                    "sink": MOCK_SINK_KIND,
+                    "ledger_file": LEDGER_FILE,
+                    "count": values.len(),
+                    "lines": values
+                }))?;
+            } else {
+                println!(
+                    "SIMULATED MOCK LOCAL SINK LEDGER ({}): {} line(s); nothing was sent anywhere",
+                    MOCK_SINK_KIND,
+                    lines.len()
+                );
+                for line in &lines {
+                    println!("{}", pending_flow::render_ledger_line(&line.value));
+                }
+            }
+            Ok(0)
+        }
+    }
 }

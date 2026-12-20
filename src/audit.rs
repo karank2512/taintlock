@@ -204,8 +204,46 @@ pub fn verify_audit_log(path: &Path) -> Result<AuditVerificationReport> {
     verify_audit_reader(reader)
 }
 
+/// Render only typed, deliberately selected fields from a locally verified audit record.
+/// Chain integrity is not proof of the policy, external effect, or log authorship.
+pub fn explain_audit_entry(path: &Path, seq: u64) -> Result<String> {
+    let file = File::open(path)
+        .map_err(|_| TaintLockError::CliUsage("could not open local audit log".to_string()))?;
+    explain_audit_reader(BufReader::new(file), seq)
+}
+
+fn explain_audit_reader<R: BufRead>(reader: R, seq: u64) -> Result<String> {
+    let mut explanation = None;
+    scan_audit_reader(reader, |record| {
+        if record.seq == seq {
+            let kind = match record.event_type.as_str() {
+                "session_start" => "session started",
+                "session_end" => "session ended",
+                "session_interrupted" => "session interrupted",
+                "pty_secret_scrubbed" => "output redacted",
+                "taint_sink_held_pending" => "SIMULATED action held pending approval",
+                _ => "other recorded event",
+            };
+            explanation = Some(format!(
+                "Record {seq}: {kind}\nSurface: {:?}\nRecorded decision: {:?}\nEvidence: local audit chain. It does not prove who wrote the log, the policy revision, the target, or an external effect.",
+                record.surface, record.decision
+            ));
+        }
+    })
+    .map_err(|_| TaintLockError::CliUsage("could not verify local audit chain; no explanation returned".to_string()))?;
+    explanation.ok_or_else(|| TaintLockError::CliUsage("audit record not found".to_string()))
+}
+
 /// Verify an audit JSONL stream line by line.
 pub fn verify_audit_reader<R: BufRead>(reader: R) -> Result<AuditVerificationReport> {
+    scan_audit_reader(reader, |_| {})
+}
+
+fn scan_audit_reader<R, F>(reader: R, mut observer: F) -> Result<AuditVerificationReport>
+where
+    R: BufRead,
+    F: FnMut(&AuditRecord),
+{
     let mut expected_seq: u64 = 0;
     let mut expected_prev_hash = GENESIS_PREV_HASH.to_string();
     let mut head_hash: Option<String> = None;
@@ -282,6 +320,7 @@ pub fn verify_audit_reader<R: BufRead>(reader: R) -> Result<AuditVerificationRep
             });
         }
 
+        observer(&record);
         expected_prev_hash = record.entry_hash.clone();
         head_hash = Some(record.entry_hash);
         expected_seq += 1;
@@ -341,4 +380,62 @@ pub fn compute_record_hash(record: &AuditRecord) -> Result<String> {
 
     let canonical = canonical_json_string(&Value::Object(obj))?;
     Ok(sha256_hex(canonical.as_bytes()))
+}
+
+#[cfg(test)]
+mod explanation_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn explanation_only_prints_closed_labels_and_checks_the_whole_chain() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("explain.jsonl");
+        let mut logger = AuditLogger::open(&path).unwrap();
+        for event_type in ["fictional-private-field", "session_end"] {
+            logger
+                .append(AuditEvent {
+                    session_id: "fictional-private-session".into(),
+                    surface: AuditSurface::Supervisor,
+                    event_type: event_type.into(),
+                    owasp_tag: OwaspTag::None,
+                    decision: AuditDecision::Info,
+                    details: serde_json::json!({ "note": "fictional-private-detail" }),
+                    timestamp: None,
+                })
+                .unwrap();
+        }
+        drop(logger);
+        let explanation = explain_audit_entry(&path, 0).unwrap();
+        assert!(explanation.contains("other recorded event"));
+        assert!(explanation.contains("does not prove who wrote the log"));
+        assert!(!explanation.contains("fictional-private"));
+        assert!(explain_audit_entry(&path, 1)
+            .unwrap()
+            .contains("session ended"));
+        assert!(explain_audit_entry(&path, 2).is_err());
+        let held_path = folder.path().join("held.jsonl");
+        let mut held = AuditLogger::open(&held_path).unwrap();
+        held.append(AuditEvent {
+            session_id: "fictional-private-session".into(),
+            surface: AuditSurface::Shell,
+            event_type: "taint_sink_held_pending".into(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Prompt,
+            details: serde_json::json!({ "pending_id": "fictional-private-pending" }),
+            timestamp: None,
+        })
+        .unwrap();
+        drop(held);
+        let held_text = explain_audit_entry(&held_path, 0).unwrap();
+        assert!(held_text.contains("SIMULATED action held pending approval"));
+        assert!(!held_text.contains("fictional-private"));
+        let mut invalid_tail = fs::read(path).unwrap();
+        invalid_tail.extend_from_slice(b"not valid json\n");
+        let error = explain_audit_reader(Cursor::new(invalid_tail), 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no explanation returned"));
+        assert!(!error.contains("invalid JSON record"));
+    }
 }

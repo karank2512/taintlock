@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::ipc::IpcServer;
 use crate::proxy::{ProxyOptions, ProxyServer};
-use crate::sandbox::{prepare_sandboxed_command, SandboxSpec};
+use crate::sandbox::{checked_workspace, prepare_sandboxed_command, SandboxSpec};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
 use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine};
@@ -48,6 +48,21 @@ pub struct SupervisorRunOptions {
 
 /// RAII cleanup guard ensuring temporary session directories (CA PEM, Seatbelt/Landlock spec,
 /// IPC socket, ephemeral TMPDIR) are always removed when a session ends.
+fn session_ipc_socket_path(root: &Path) -> PathBuf {
+    root.join("tmp").join("taintlock.sock")
+}
+
+fn check_session_ipc_path(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(session_ipc_socket_path(root)).map_err(|_| {
+        TaintLockError::Ipc(
+            "the temporary directory cannot hold a session socket; set TMPDIR to a shorter private directory"
+                .to_string(),
+        )
+    })?;
+    Ok(())
+}
+
 struct SessionDirGuard {
     root: PathBuf,
 }
@@ -56,6 +71,7 @@ impl SessionDirGuard {
     fn create() -> Result<Self> {
         let token = mint_random_hex_token(8)?;
         let root = env::temp_dir().join(format!("taintlock-sess-{}", token.as_str()));
+        check_session_ipc_path(&root)?;
         fs::create_dir_all(&root).map_err(|err| TaintLockError::io(&root, err))?;
         #[cfg(unix)]
         {
@@ -228,9 +244,7 @@ where
     }
 
     if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err(TaintLockError::Sandbox(
-            "confined child command exceeded execution timeout".to_string(),
-        ));
+        return Err(TaintLockError::ChildTimeout);
     }
 
     Ok(PtyRunResult {
@@ -252,6 +266,15 @@ pub async fn run_supervised(
             "taintlock run requires a command after --".to_string(),
         ));
     }
+
+    let home_dir = match options.home_dir_override {
+        Some(h) => h,
+        None => env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?,
+    };
+
+    checked_workspace(cfg, &options.config_dir, &home_dir)?;
 
     let session_guard = SessionDirGuard::create()?;
     let session_root = session_guard.path();
@@ -280,7 +303,7 @@ pub async fn run_supervised(
     let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path)?));
 
     let taint = Arc::new(TaintEngine::new(cfg)?);
-    let ipc_sock_path = session_tmpdir.join("taintlock.sock");
+    let ipc_sock_path = session_ipc_socket_path(session_root);
     let ipc = IpcServer::start(
         &ipc_sock_path,
         Arc::clone(&taint),
@@ -304,13 +327,6 @@ pub async fn run_supervised(
         },
     )
     .await?;
-
-    let home_dir = match options.home_dir_override {
-        Some(h) => h,
-        None => env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?,
-    };
 
     let spec = SandboxSpec::from_config(
         cfg,
@@ -429,6 +445,7 @@ pub async fn run_supervised(
     });
 
     let mut interrupted_code: Option<u32> = None;
+    let mut output_failed = false;
     let sig_fut = wait_for_termination_signal();
     tokio::pin!(sig_fut);
 
@@ -437,21 +454,22 @@ pub async fn run_supervised(
             maybe_chunk = chunk_rx.recv() => {
                 match maybe_chunk {
                     Some(bytes) => {
-                        output_sink
+                        if output_sink
                             .write_all(&bytes)
-                            .map_err(TaintLockError::io_no_path)?;
-                        output_sink.flush().map_err(TaintLockError::io_no_path)?;
+                            .and_then(|()| output_sink.flush())
+                            .is_err()
+                        {
+                            output_failed = true;
+                            stop_owned_child(&killer_slot);
+                            break;
+                        }
                     }
                     None => break,
                 }
             }
             sig_code = &mut sig_fut, if interrupted_code.is_none() => {
                 interrupted_code = Some(sig_code);
-                if let Ok(mut guard) = killer_slot.lock() {
-                    if let Some(mut killer) = guard.take() {
-                        let _ = killer.kill();
-                    }
-                }
+                stop_owned_child(&killer_slot);
                 if let Ok(mut guard) = audit.lock() {
                     let _ = guard.append(AuditEvent {
                         session_id: session_id.clone(),
@@ -468,7 +486,10 @@ pub async fn run_supervised(
         }
     }
 
-    let pty_res = if let Some(code) = interrupted_code {
+    let pty_res = if output_failed {
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
+        Err(TaintLockError::OutputSinkFailure)
+    } else if let Some(code) = interrupted_code {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
         Ok(PtyRunResult {
             exit_code: code,
@@ -511,11 +532,57 @@ pub async fn run_supervised(
         }
     }
 
+    let terminal_audit = if let Err(err) = &pty_res {
+        record_failed_session_end(&audit, &session_id, err)
+    } else {
+        Ok(())
+    };
+
     proxy.shutdown().await;
     ipc.shutdown().await;
     drop(session_guard);
 
+    terminal_audit?;
     pty_res
+}
+
+fn stop_owned_child(killer_slot: &SharedChildKiller) {
+    if let Ok(mut guard) = killer_slot.lock() {
+        if let Some(mut killer) = guard.take() {
+            let _ = killer.kill();
+        }
+    }
+}
+
+fn terminal_audit_error() -> TaintLockError {
+    TaintLockError::Sandbox(
+        "the child did not complete and the terminal audit record could not be written".to_string(),
+    )
+}
+
+fn record_failed_session_end(
+    audit: &Mutex<AuditLogger>,
+    session_id: &str,
+    err: &TaintLockError,
+) -> Result<()> {
+    let outcome = match err {
+        TaintLockError::ChildTimeout => "timed_out",
+        TaintLockError::OutputSinkFailure => "output_unavailable",
+        _ => "worker_error",
+    };
+    let mut guard = audit.lock().map_err(|_| terminal_audit_error())?;
+    guard
+        .append(AuditEvent {
+            session_id: session_id.to_string(),
+            surface: AuditSurface::Supervisor,
+            event_type: "session_end".to_string(),
+            owasp_tag: OwaspTag::None,
+            decision: AuditDecision::Info,
+            details: json!({"outcome": outcome}),
+            timestamp: None,
+        })
+        .map_err(|_| terminal_audit_error())?;
+    Ok(())
 }
 
 async fn wait_for_termination_signal() -> u32 {
@@ -547,5 +614,103 @@ fn merge_unique(target: &mut Vec<String>, additions: Vec<String>) {
         if !target.contains(&item) {
             target.push(item);
         }
+    }
+}
+
+#[cfg(all(unix, test))]
+mod session_preflight_tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn closed_output_ends_the_local_session_and_records_the_reason() {
+        use crate::audit::verify_audit_log;
+        use crate::config::AuthMode;
+        use crate::taint::NonInteractiveDenyGate;
+        use std::io;
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "fictional output unavailable",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let work = root.path().join("workspace");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&work).unwrap();
+        let audit_path = root.path().join("audit.jsonl");
+        let mut cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        cfg.secrets.clear();
+        cfg.egress.intercept_hosts = vec!["fixture.invalid".to_string()];
+        cfg.egress.llm_hosts.clear();
+        cfg.egress.tunnel_hosts.clear();
+        cfg.taint.trusted_read_hosts.clear();
+        cfg.sandbox.workspace = "workspace".into();
+        cfg.validate().unwrap();
+        let opts = SupervisorRunOptions {
+            config_dir: root.path().to_path_buf(),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "i=0; while [ $i -lt 180 ]; do printf 'fixture output\\n'; i=$((i+1)); done; /bin/sleep 2; printf finished > child-finished".into(),
+            ],
+            approval_gate: Arc::new(NonInteractiveDenyGate),
+            audit_path_override: Some(audit_path.clone()),
+            home_dir_override: Some(home),
+            secret_backend: None,
+            timeout: Some(Duration::from_secs(5)),
+            enable_shims: false,
+            taintlock_bin_override: None,
+            upstream_extra_roots: Vec::new(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(run_supervised(&cfg, opts, &mut Closed))
+            .unwrap_err();
+        assert!(matches!(err, TaintLockError::OutputSinkFailure));
+        assert!(!work.join("child-finished").exists());
+        assert_eq!(verify_audit_log(&audit_path).unwrap().record_count, 2);
+        let log = fs::read_to_string(audit_path).unwrap();
+        assert!(log.contains("output_unavailable"));
+        assert!(!log.contains("fictional output unavailable"));
+    }
+
+    #[test]
+    fn terminal_audit_failure_is_not_silent() {
+        let folder = tempfile::tempdir().unwrap();
+        let logger =
+            Mutex::new(AuditLogger::open(folder.path().join("private-fictional.log")).unwrap());
+        let _ = std::panic::catch_unwind(|| {
+            let _held = logger.lock().unwrap();
+            panic!("fictional lock failure");
+        });
+        let err = record_failed_session_end(
+            &logger,
+            "private-fictional-name",
+            &TaintLockError::ChildTimeout,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("terminal audit record could not be written"));
+        assert!(!err.contains("private-fictional"));
+    }
+
+    #[test]
+    fn checks_socket_address_without_touching_the_filesystem() {
+        assert!(check_session_ipc_path(Path::new("/tmp/taintlock-fictional")).is_ok());
+        let long = Path::new("/tmp").join("private-fictional-name-".repeat(12));
+        let err = check_session_ipc_path(&long).unwrap_err().to_string();
+        assert!(err.contains("set TMPDIR to a shorter private directory"));
+        assert!(!err.contains("private-fictional-name"));
     }
 }

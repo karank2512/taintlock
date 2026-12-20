@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::audit::AuditSurface;
 use crate::error::{Result, TaintLockError};
-use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
+use crate::ipc::{IpcClient, IpcResponse, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::lockfile::sha256_hex;
 use crate::taint::{SinkAction, SinkKind};
 
@@ -190,7 +190,11 @@ pub fn execute_shim(tool: &str, args: &[String]) -> Result<u8> {
             .map_err(TaintLockError::io_no_path)?;
         let client = IpcClient::new(sock, token);
         let check_res = rt.block_on(async {
-            tokio::time::timeout(SHIM_IPC_TIMEOUT, client.check_sink(action)).await
+            tokio::time::timeout(
+                SHIM_IPC_TIMEOUT,
+                client.check_shell_sink(action, args.to_vec()),
+            )
+            .await
         });
 
         let resp = match check_res {
@@ -208,16 +212,10 @@ pub fn execute_shim(tool: &str, args: &[String]) -> Result<u8> {
             }
         };
 
-        if resp.status != 200 || resp.allowed != Some(true) {
-            let reason = resp
-                .reason
-                .unwrap_or_else(|| "denied by session taint policy".to_string());
-            eprintln!(
-                "taintlock shim: blocked '{}' (ASI01): {}",
-                format!("{} {}", tool, joined_args).trim(),
-                reason
-            );
-            return Ok(126);
+        let command_line = format!("{} {}", tool, joined_args);
+        if let Some((code, message)) = shim_exit_for_response(command_line.trim(), &resp) {
+            eprintln!("{}", message);
+            return Ok(code);
         }
     }
 
@@ -248,6 +246,41 @@ pub fn execute_shim(tool: &str, args: &[String]) -> Result<u8> {
             .map_err(|err| TaintLockError::io(&real_bin, err))?;
         Ok(status.code().unwrap_or(1) as u8)
     }
+}
+
+/// Map a supervisor sink-check response to the shim's refusal, or `None` when allowed.
+/// `202` with a well-formed pending id is `held` (exit 75, nothing executed, SIMULATED record);
+/// every other non-allowed response keeps the unchanged `denied` exit 126 and text.
+pub fn shim_exit_for_response(command_line: &str, resp: &IpcResponse) -> Option<(u8, String)> {
+    if resp.status == 200 && resp.allowed == Some(true) {
+        return None;
+    }
+    if resp.status == 202 && resp.allowed == Some(false) {
+        if let Some(id) = resp
+            .pending_id
+            .as_deref()
+            .filter(|id| crate::pending::is_valid_pending_id(id))
+        {
+            return Some((
+                crate::pending::HELD_EXIT_CODE,
+                format!(
+                    "taintlock shim: HELD '{}' as pending approval {} (SIMULATED: approve records a decision only; resume appends one line to the bound local mock sink ledger; nothing is sent)",
+                    command_line, id
+                ),
+            ));
+        }
+    }
+    let reason = resp
+        .reason
+        .clone()
+        .unwrap_or_else(|| "denied by session taint policy".to_string());
+    Some((
+        126,
+        format!(
+            "taintlock shim: blocked '{}' (ASI01): {}",
+            command_line, reason
+        ),
+    ))
 }
 
 /// Find `tool` in `PATH` while skipping `skip_dir` (the temporary shim directory).
@@ -297,4 +330,48 @@ fn single_quote_posix(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod shim_response_tests {
+    use super::*;
+
+    fn response(status: u16, allowed: bool, pending_id: Option<&str>) -> IpcResponse {
+        IpcResponse {
+            status,
+            allowed: Some(allowed),
+            action_sha256: None,
+            reason: Some("fictional policy reason".to_string()),
+            snapshot: None,
+            pending_id: pending_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn held_and_denied_responses_map_to_distinct_exits() {
+        let line = "gh issue comment 42 --body fictional";
+        assert_eq!(
+            shim_exit_for_response(line, &response(200, true, None)),
+            None
+        );
+
+        let id = format!("pend_{}", "a".repeat(32));
+        let (code, text) = shim_exit_for_response(line, &response(202, false, Some(&id))).unwrap();
+        assert_eq!(code, 75);
+        assert!(text.contains("HELD") && text.contains("SIMULATED") && text.contains(&id));
+
+        let (code, text) = shim_exit_for_response(line, &response(403, false, None)).unwrap();
+        assert_eq!(code, 126);
+        assert_eq!(
+            text,
+            "taintlock shim: blocked 'gh issue comment 42 --body fictional' (ASI01): fictional policy reason"
+        );
+
+        // A 202 without a well-formed pending id is never treated as held.
+        let (code, _) =
+            shim_exit_for_response(line, &response(202, false, Some("pend_fictional"))).unwrap();
+        assert_eq!(code, 126);
+        let (code, _) = shim_exit_for_response(line, &response(202, false, None)).unwrap();
+        assert_eq!(code, 126);
+    }
 }
