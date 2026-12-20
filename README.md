@@ -133,7 +133,8 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
 * Exit codes: `0` done or inert repeat, `3` already-completed, `4` not approved or
   refused/cancelled/staged, `5` proposal hash mismatch, `6` expired, `7` changed,
   `8` effect outcome unknown (never retried automatically), `1` error.
-* Limits: macOS confinement of these directories is the tested boundary; Linux is
+* Limits: The macOS checks validate the paths for the pending store and mock sink.
+  They do not verify that Seatbelt blocks writes to either directory. Linux is
   not verified. Durability uses `fsync`, not `F_FULLFSYNC`. Local filesystems only.
 
 ## Run the Deterministic Three-Scenario Harness Locally
