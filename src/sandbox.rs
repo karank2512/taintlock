@@ -42,8 +42,7 @@ impl SandboxSpec {
         ca_pem_path: &Path,
     ) -> Result<Self> {
         let home_canon = resolve_canonical_path(home_dir);
-        let workspace_raw = expand_path(&cfg.sandbox.workspace, base_dir, &home_canon);
-        let workspace = resolve_canonical_path(&workspace_raw);
+        let workspace = checked_workspace(cfg, base_dir, &home_canon)?;
         let tmpdir_canon = resolve_canonical_path(tmpdir);
         let ipc_canon = resolve_canonical_path(ipc_sock_path);
         let ca_canon = resolve_canonical_path(ca_pem_path);
@@ -402,6 +401,17 @@ pub fn apply_landlock_and_exec(_spec_path: &Path, _cmd: &[String]) -> Result<()>
     ))
 }
 
+pub(crate) fn checked_workspace(cfg: &Config, base_dir: &Path, home_dir: &Path) -> Result<PathBuf> {
+    let home = resolve_canonical_path(home_dir);
+    let workspace = resolve_canonical_path(&expand_path(&cfg.sandbox.workspace, base_dir, &home));
+    if workspace.parent().is_none() || workspace == home {
+        return Err(TaintLockError::Sandbox(
+            "resolved workspace is too broad; choose a separate project directory".to_string(),
+        ));
+    }
+    Ok(workspace)
+}
+
 fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
     if raw == "~" {
         home_dir.to_path_buf()
@@ -478,4 +488,24 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|err| TaintLockError::io(path, err))?;
     file.flush().map_err(|err| TaintLockError::io(path, err))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_scope_tests {
+    use super::*;
+    use crate::config::AuthMode;
+
+    #[test]
+    fn accepts_separate_project_and_refuses_whole_home() {
+        let folder = tempfile::tempdir().unwrap();
+        let project = folder.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let result = checked_workspace(&cfg, &project, folder.path()).unwrap();
+        assert_eq!(result, resolve_canonical_path(&project));
+        let denied = checked_workspace(&cfg, folder.path(), folder.path()).unwrap_err();
+        assert!(denied
+            .to_string()
+            .contains("resolved workspace is too broad"));
+    }
 }

@@ -6,6 +6,8 @@ pub mod error;
 pub mod ipc;
 pub mod lockfile;
 pub mod mcp;
+pub mod pending;
+mod preflight;
 pub mod proxy;
 pub mod ptywrap;
 pub mod reposcan;

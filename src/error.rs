@@ -34,12 +34,16 @@ pub enum TaintLockError {
     Ipc(String),
     Mcp(String),
     Sandbox(String),
+    ChildTimeout,
+    OutputSinkFailure,
     RepoScan(String),
     NotImplemented {
         command: String,
         planned_day: String,
     },
     CliUsage(String),
+    /// Local pending-approval workflow error. Messages never include absolute paths.
+    Pending(String),
 }
 
 impl TaintLockError {
@@ -89,6 +93,13 @@ impl fmt::Display for TaintLockError {
             Self::Ipc(msg) => write!(f, "IPC error: {}", msg),
             Self::Mcp(msg) => write!(f, "MCP proxy error: {}", msg),
             Self::Sandbox(msg) => write!(f, "sandbox error: {}", msg),
+            Self::ChildTimeout => write!(
+                f,
+                "sandbox error: confined child command exceeded execution timeout"
+            ),
+            Self::OutputSinkFailure => {
+                write!(f, "sandbox error: supervised output could not be delivered")
+            }
             Self::RepoScan(msg) => write!(f, "repository check failed: {}", msg),
             Self::NotImplemented {
                 command,
@@ -99,6 +110,7 @@ impl fmt::Display for TaintLockError {
                 command, planned_day
             ),
             Self::CliUsage(msg) => write!(f, "CLI error: {}", msg),
+            Self::Pending(msg) => write!(f, "SIMULATED pending workflow error: {}", msg),
         }
     }
 }

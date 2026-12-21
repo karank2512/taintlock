@@ -59,6 +59,9 @@ cargo run -- check-repo --path .
 # Wrap an unmodified command inside kernel confinement + TLS vault + PTY redactor
 cargo run -- run --config taintlock.yaml -- sh -c 'git status'
 
+# Check the policy and host prerequisites without launching an agent
+cargo run -- doctor --config taintlock.yaml
+
 # Ergonomic agent wrappers (use --dry-run to inspect the launch plan)
 cargo run -- wrap claude --config profiles/claude-code-apikey.yaml --dry-run
 cargo run -- wrap codex --config profiles/codex-cli.yaml --dry-run
@@ -71,10 +74,68 @@ cargo run -- mcp-wrap --file .mcp.json --rollback
 cargo run -- audit verify .taintlock/audit.jsonl
 ```
 
+`doctor` and `wrap --dry-run` report prerequisites, not active protection.
+On macOS they check whether the system sandbox launcher exists. On Linux the
+existing launcher checks Landlock before starting the target, after supervisor
+setup. Support may be partial. A host prerequisite check cannot confirm that
+confinement will activate.
+The preview does not print forwarded arguments or configured secret names.
+Policy errors here are deliberately generic. Inspect the policy or run
+`validate` privately when you need the detailed configuration error.
+
 Starter profiles are included under [profiles/](profiles/):
 * [profiles/claude-code-apikey.yaml](profiles/claude-code-apikey.yaml)
 * [profiles/claude-code-oauth.yaml](profiles/claude-code-oauth.yaml)
 * [profiles/codex-cli.yaml](profiles/codex-cli.yaml)
+
+## Holding an Outbound Action for Later Review (Simulated Sink)
+
+`--non-interactive deny` refuses a tainted Tier 1 shell action in-session; the shim
+exits `126` and nothing is kept. `--non-interactive hold` refuses it in exactly the
+same way (the real tool never runs), but the shim exits `75` and TaintLock keeps an
+inspectable pending record so a person can decide later.
+
+This workflow is **SIMULATED**. Nothing ever runs `gh`, `git`, `ssh` or any other
+tool and nothing is sent. `approve` records a decision only. `resume` appends exactly
+one JSON line labelled `SIMULATED` to `mock-sink-ledger.jsonl` in the local mock sink
+directory that was bound when the action was held.
+
+```bash
+taintlock run --config taintlock.yaml --non-interactive hold \
+  --pending-dir ../pending --mock-sink-dir ../mock-sink \
+  [--pending-ttl-ms 4000] [--job-key status-42] \
+  --enable-shims -- <command>                                  # shim exit 75 = held
+taintlock pending list --pending-dir ../pending
+taintlock pending show <ID> --pending-dir ../pending            # exact argv, deadline, bindings, edits
+taintlock pending approve <ID> --pending-dir ../pending \
+  --proposal-sha256 <hash from show> --mock-sink-dir ../mock-sink  # decision only, 0 sink calls
+taintlock pending resume <ID> --pending-dir ../pending --mock-sink-dir ../mock-sink  # 1 ledger line
+taintlock pending refuse <ID> --pending-dir ../pending          # or: cancel
+taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger line, never deduplicated
+```
+
+* The pending and mock sink directories must be outside the policy workspace, outside
+  the temporary directory, and separate from each other. This is checked at `run` and
+  on every `pending` subcommand. The canonical sink root is bound into the record at
+  hold; `approve` and `resume` refuse any other `--mock-sink-dir`. Decisions are also
+  refused inside a supervised session.
+* States: `pending`, `approved`, `completed`, `refused`, `cancelled`, `expired`
+  (deadline passed; `--pending-ttl-ms`, 1000 to 86400000, default 24 h, measured from the
+  first submission and never renewed), `changed` (workspace drift, record tampering, or a
+  later hold of a different proposal under the same `--job-key`, recorded with
+  `superseded_by`). `staged` (hold never committed) and `applying` (effect claimed,
+  receipt pending) are internal.
+* `resume` re-validates the decision, the proposal, the workspace digest, the deadline,
+  replacement and the sink root, then claims the single effect before calling the mock
+  sink. Repeating `approve` while approved changes nothing (exit 0); repeating `approve`
+  or `resume` after completion reports `already-completed` (exit 3) and appends nothing.
+  `refuse` or `cancel` may revoke an approval that has not been applied.
+* Exit codes: `0` done or inert repeat, `3` already-completed, `4` not approved or
+  refused/cancelled/staged, `5` proposal hash mismatch, `6` expired, `7` changed,
+  `8` effect outcome unknown (never retried automatically), `1` error.
+* Limits: The macOS checks validate the paths for the pending store and mock sink.
+  They do not verify that Seatbelt blocks writes to either directory. Linux is
+  not verified. Durability uses `fsync`, not `F_FULLFSYNC`. Local filesystems only.
 
 ## Run the Deterministic Three-Scenario Harness Locally
 

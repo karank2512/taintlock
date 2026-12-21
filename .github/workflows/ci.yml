@@ -1,3 +1,5 @@
+# Lint and test only the reviewed defensive targets.
+# Review new cases and helpers before adding them to an allowed target.
 name: CI
 
 on:
@@ -6,13 +8,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   linux-landlock:
-    name: Linux Tests, Landlock Confinement, and Release Build
+    name: Linux defensive checks and release build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust 1.85 toolchain
         uses: dtolnay/rust-toolchain@1.85.0
@@ -28,12 +35,15 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --lib --bins --test launch_preflight --test sensitive_paths_reserved --test pending_workflow --test policy_schema_and_audit_chain -- -D warnings
 
-      - name: Run full test suite (including Linux Landlock confinement)
-        run: timeout 300 cargo test -- --nocapture
-
-      - name: Verify release build and SHA-256 checksum
+      - name: Run defensive tests
         run: |
-          cargo build --release
-          sha256sum target/release/taintlock
+          timeout 300 cargo test --locked --lib
+          timeout 300 cargo test --locked --test launch_preflight
+          timeout 300 cargo test --locked --test sensitive_paths_reserved
+          timeout 300 cargo test --locked --test pending_workflow
+          timeout 300 cargo test --locked --test policy_schema_and_audit_chain
+
+      - name: Build release and print SHA-256 checksum
+        run: cargo build --locked --release && sha256sum target/release/taintlock

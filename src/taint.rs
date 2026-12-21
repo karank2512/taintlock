@@ -111,6 +111,9 @@ pub enum ApprovalDecision {
     AllowOnce,
     Deny,
     ClearTaintAndAllow,
+    /// Refuse in-session and ask the IPC layer to persist a SIMULATED pending record
+    /// (`--non-interactive hold`). Never allows the action in-session.
+    Hold,
 }
 
 /// Final enforcement outcome after evaluating policy and (if required) invoking the approval gate.
@@ -125,6 +128,12 @@ pub enum SinkEnforcementOutcome {
         action_sha256: String,
         reason: String,
     },
+    /// Refused in-session; the caller may persist a pending record. Any surface that cannot
+    /// persist one must treat this exactly like `Denied`.
+    Held {
+        action_sha256: String,
+        reason: String,
+    },
 }
 
 /// Out-of-band approval gate invoked when a tainted Tier 1 sink policy is `prompt`.
@@ -135,6 +144,11 @@ pub trait ApprovalGate: Send + Sync {
         action_sha256: &str,
         snapshot: &TaintSnapshot,
     ) -> ApprovalDecision;
+
+    /// Pending store used when this gate returns `ApprovalDecision::Hold`.
+    fn pending_hold(&self) -> Option<&crate::pending::PendingHoldGate> {
+        None
+    }
 }
 
 /// Fail-closed gate for CI and `--non-interactive=deny` execution.
@@ -175,6 +189,31 @@ impl ApprovalGate for TtyApprovalGate {
     }
 }
 
+pub(crate) fn approval_display_text(source: &str) -> Option<String> {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    for (i, c) in source.chars().enumerate() {
+        if i >= MAX_CHARS {
+            return None;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            out.push_str(&c.escape_unicode().to_string());
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 /// Format an out-of-band human confirmation prompt displaying the exact action diff
 /// and SHA-256 action hash, and parse `[a]llow once`, `[d]eny`, or `[c]lear taint`.
 /// Fails closed to `ApprovalDecision::Deny` on EOF, I/O error, or unrecognized input.
@@ -204,6 +243,25 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
         .map(|s| s.source.as_str())
         .unwrap_or("unknown");
 
+    let Some(fields) = [
+        last_source,
+        &action.method,
+        &action.target,
+        &action.path,
+        &action.summary,
+        action_sha256,
+    ]
+    .into_iter()
+    .map(approval_display_text)
+    .collect::<Option<Vec<_>>>() else {
+        let _ = writer.write_all(b"Approval denied: a field is too long to present for review.\n");
+        return ApprovalDecision::Deny;
+    };
+
+    let [last_source, method, target, path, summary, digest] = fields.as_slice() else {
+        return ApprovalDecision::Deny;
+    };
+
     let prompt = format!(
         "\n[TAINTLOCK APPROVAL REQUIRED]\n\
          taint_state:   {}\n\
@@ -212,13 +270,7 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
          summary:       {}\n\
          action_sha256: {}\n\
          decision ([a]llow once / [d]eny / [c]lear taint): ",
-        label_str,
-        last_source,
-        action.method,
-        action.target,
-        action.path,
-        action.summary,
-        action_sha256
+        label_str, last_source, method, target, path, summary, digest
     );
 
     if writer.write_all(prompt.as_bytes()).is_err() || writer.flush().is_err() {
@@ -425,6 +477,10 @@ impl TaintEngine {
                         action_sha256,
                         reason,
                     },
+                    ApprovalDecision::Hold => SinkEnforcementOutcome::Held {
+                        action_sha256,
+                        reason,
+                    },
                 }
             }
         }
@@ -455,4 +511,67 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod approval_display_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn control_characters_do_not_change_prompt_lines() {
+        let example = format!("one{}two{}three", char::from(10), char::from(13));
+        let result = approval_display_text(&example).unwrap();
+        assert_eq!(result.lines().count(), 1);
+        assert!(result.contains("one") && result.contains("two") && result.contains("three"));
+        assert_eq!(
+            approval_display_text("plain text").as_deref(),
+            Some("plain text")
+        );
+    }
+
+    #[test]
+    fn terminal_escape_and_direction_controls_are_rendered_as_text() {
+        for codepoint in [0x1b, 0x202e, 0x2066, 0x2069] {
+            let control = char::from_u32(codepoint).unwrap();
+            let input = format!("left{control}right");
+            let rendered = approval_display_text(&input).unwrap();
+            assert!(!rendered.contains(control));
+            assert_eq!(rendered, format!("left{}right", control.escape_unicode()));
+            assert!(rendered.is_ascii());
+        }
+    }
+
+    #[test]
+    fn oversized_field_is_not_presented_for_approval() {
+        let action = SinkAction {
+            surface: AuditSurface::Supervisor,
+            kind: SinkKind::Local,
+            target: "fictional target".into(),
+            method: "WRITE".into(),
+            path: "local fixture".into(),
+            summary: "private-marker".repeat(75),
+            payload_sha256: None,
+        };
+        let snapshot = TaintSnapshot {
+            clean: false,
+            untrusted_read: true,
+            sensitive_read: false,
+            sources: Vec::new(),
+        };
+        let mut input = Cursor::new(b"allow\n");
+        let mut output = Vec::new();
+        let decision = prompt_approval_on_streams(
+            &mut input,
+            &mut output,
+            &action,
+            &action.action_sha256(),
+            &snapshot,
+        );
+        assert_eq!(decision, ApprovalDecision::Deny);
+        assert_eq!(input.position(), 0);
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("private-marker"));
+        assert!(output.contains("too long to present"));
+    }
 }
