@@ -1,0 +1,715 @@
+# TaintLock Unsigned Release Validation Workflow (R2e — Unsigned Validation Only, SECURITY.md Excluded from Artifacts)
+# Anchored Product Source: karank2512/taintlock main 509afc1aa8335fff3b1f19cdd35fbce945141521 (frozen, unchanged)
+# Source Separation: Complete 88-file frozen source is verified strictly in memory (never uploaded);
+#   explicitly filtered 87-file derivative (taintlock-v5.1-src-filtered.tar.gz, omitting ONLY SECURITY.md)
+#   is uploaded and consumed by build jobs, with mandatory --verify-upload-stage screening before EVERY upload.
+# Control Revision Separation: Workflow + scripts/release_unsigned/*.py are checked out separately from product/
+#   and every helper script is positively SHA-256 verified before execution.
+# Capability Boundary: Strictly UNSIGNED VALIDATION ONLY — no cryptographic signing, no OIDC minting,
+#   no GitHub Release/draft creation, no repository write scope, no third-party actions, no untrusted inputs.
+
+name: "Release Validation R2 (Unsigned Only / No Sign / No Publish)"
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: "taintlock-unsigned-validate-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  # Trusted repository and control-workflow binding
+  PINNED_REPO: "karank2512/taintlock"
+  CONTROL_WORKFLOW_PATH: ".github/workflows/release-validate-unsigned-r2.yml"
+  ALLOWED_CONTROL_REF: "refs/heads/main"
+  PINNED_RELEASE_VERSION: "v5.1.0-unsigned-rc"
+
+  # Authoritative complete frozen product source pins (509afc1a..., 88 files — verified in memory ONLY, NEVER uploaded)
+  PINNED_PRODUCT_COMMIT: "509afc1aa8335fff3b1f19cdd35fbce945141521"
+  PINNED_PRODUCT_TREE: "6af641d1824473266a4641b601d6b23c1f0e8ebc"
+  PINNED_COMPLETE_SOURCE_TREE_SHA256: "b6e84e6f68e5e4648dc7989c0dfd62ba0b5b7fd614604feccd3ec656230f3aa8"
+  PINNED_COMPLETE_SOURCE_TARBALL_BYTES: "214898"
+  PINNED_COMPLETE_SOURCE_TARBALL_SHA256: "034955a2da7af9b16fb4e6517f9c0370d52e3a1997945e12e6e93f806c696042"
+  PINNED_SOURCE_DATE_EPOCH: "1797905041"
+  PINNED_CARGO_LOCK_SHA256: "fbe8fb465fcab6b801f9e75b3cc5e82bb8bc5f703ba8e6603890e40f00230c40"
+
+  # Filtered derivative downloadable source artifact pins (87 files — omits ONLY SECURITY.md, preserves LICENSE & Rust tree)
+  PINNED_FILTERED_SOURCE_TARBALL_NAME: "taintlock-v5.1-src-filtered.tar.gz"
+  PINNED_FILTERED_SOURCE_TARBALL_BYTES: "214579"
+  PINNED_FILTERED_SOURCE_TARBALL_SHA256: "5b64e0bee51b947ed25046149ff19f821ae880961a9acbee4b9711e08f628c4f"
+  PINNED_FILTERED_SOURCE_TREE_SHA256: "257599317e5ef1ca9599c581e59544b8c2431a87112782b62f9336c6fb43e296"
+
+  # Exact verified SHA-256 digests of the reviewed helper scripts in scripts/release_unsigned/
+  HELPER_VERIFY_SOURCE_SHA256: "64d4e058c8138b33ea6c6a8eae18792760a37e3e2dd3704fcdb16967724a3a83"
+  HELPER_BUILD_REPRO_SHA256: "29443ee5fc252ce550c361a830a1814feb08544682e4f6cb15f3f53c8ec63ce4"
+  HELPER_ASSEMBLE_MANIFEST_SHA256: "9fe23e945b50f2ccf52f089585d1e0cb801664fccf7bb1eb2f72687dd45fd60b"
+  HELPER_VERIFY_BUNDLE_SHA256: "2f53e25cd915a102e4615786834757587adecb5008d6ce2754ba8fc8b598ba05"
+
+  # Pinned toolchain & ABI policy
+  PINNED_RUST_VERSION: "1.85.0"
+  PINNED_RUSTC_COMMIT: "4d91de4e48198da2e33413efdcd9cd2cc0c46688"
+  LINUX_MAX_GLIBC: "2.39"
+
+  # Local single-host macOS ARM64 baseline (Homebrew rustc 1.85.0 — compared ONLY if OS/SDK/toolchain match)
+  LOCAL_MAC_BASELINE_BINARY_SHA256: "8711757f6a085151f782801f6c50cac826fc564bee8de78a186fb3a88e994737"
+  LOCAL_MAC_BASELINE_TOOLCHAIN_ID: "rustc 1.85.0 (4d91de4e4 2025-02-17) (Homebrew)|Darwin 27.2.0 arm64|SDK 27.2|ld-27106.1"
+
+jobs:
+  verify-source-and-sbom:
+    name: "Verify Frozen Product Source & Filtered Source + Lockfile SBOM (Unsigned)"
+    runs-on: ubuntu-24.04
+    environment: release-validate
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      control_workflow_sha: ${{ steps.gate.outputs.control_workflow_sha }}
+      filtered_source_tarball_name: ${{ steps.build_src.outputs.filtered_source_tarball_name }}
+      filtered_source_tarball_sha256: ${{ steps.build_src.outputs.filtered_source_tarball_sha256 }}
+      filtered_source_tarball_bytes: ${{ steps.build_src.outputs.filtered_source_tarball_bytes }}
+      filtered_source_tree_sha256: ${{ steps.build_src.outputs.filtered_source_tree_sha256 }}
+      lockfile_sbom_name: ${{ steps.build_src.outputs.lockfile_sbom_name }}
+      lockfile_sbom_sha256: ${{ steps.build_src.outputs.lockfile_sbom_sha256 }}
+      lockfile_sbom_bytes: ${{ steps.build_src.outputs.lockfile_sbom_bytes }}
+    steps:
+      - name: "Fail-closed dispatch, ref, workflow-ref, attempt & arch gate"
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REPOSITORY}" = "${PINNED_REPO}"
+          test "${GITHUB_EVENT_NAME}" = "workflow_dispatch"
+          test "${GITHUB_REF}" = "${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_WORKFLOW_REF}" = "${PINNED_REPO}/${CONTROL_WORKFLOW_PATH}@${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_RUN_ATTEMPT}" = "1"
+          test "$(uname -s)/$(uname -m)" = "Linux/x86_64"
+          printf 'control_workflow_sha=%s\n' "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: "Checkout reviewed control helpers at dispatched control SHA (separate from product)"
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: "Checkout frozen product source at pinned 509afc1a commit (separate path)"
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PINNED_PRODUCT_COMMIT }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "Verify helper pin, complete 88-file source in memory & emit 87-file filtered archive + lockfile SBOM"
+        id: build_src
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          HELPER="control/scripts/release_unsigned/verify_source_and_sbom.py"
+          test -f "${HELPER}" && test ! -L "${HELPER}"
+          printf '%s  %s\n' "${HELPER_VERIFY_SOURCE_SHA256}" "${HELPER}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/out-src"
+          python3 -I -B "${HELPER}" \
+            --repo "${GITHUB_WORKSPACE}/product" \
+            --expected-commit "${PINNED_PRODUCT_COMMIT}" \
+            --expected-tree "${PINNED_PRODUCT_TREE}" \
+            --expected-complete-source-tree-sha256 "${PINNED_COMPLETE_SOURCE_TREE_SHA256}" \
+            --expected-complete-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}" \
+            --expected-complete-tarball-bytes "${PINNED_COMPLETE_SOURCE_TARBALL_BYTES}" \
+            --expected-filtered-source-tree-sha256 "${PINNED_FILTERED_SOURCE_TREE_SHA256}" \
+            --expected-filtered-tarball-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-tarball-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-cargo-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --filtered-tarball-name "${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --out-dir "${RUNNER_TEMP}/out-src" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: "Verify complete source upload stage (exact 2-file allowlist, zero SECURITY.md)"
+        shell: bash
+        env:
+          LOCK_SBOM_NAME: ${{ steps.build_src.outputs.lockfile_sbom_name }}
+        run: |
+          set -euo pipefail
+          HELPER="control/scripts/release_unsigned/verify_source_and_sbom.py"
+          printf '%s  %s\n' "${HELPER_VERIFY_SOURCE_SHA256}" "${HELPER}" | sha256sum -c -
+          python3 -I -B "${HELPER}" \
+            --verify-upload-stage \
+            --stage-dir "${RUNNER_TEMP}/out-src" \
+            --stage-role source_stage \
+            --expect-file "${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --expect-file "${LOCK_SBOM_NAME}" \
+            --expected-filtered-tarball-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-tarball-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-complete-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}"
+
+      - name: "Upload raw filtered derivative source archive (87 files, SECURITY.md omitted)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/out-src/taintlock-v5.1-src-filtered.tar.gz
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload deterministic lockfile CycloneDX SBOM (raw file)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/out-src/${{ steps.build_src.outputs.lockfile_sbom_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  build-verify-macos-arm64:
+    name: "Build, Cross-Dir Repro & Smoke (macos-26 arm64, Unsigned)"
+    runs-on: macos-26
+    needs: [verify-source-and-sbom]
+    environment: release-validate
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      prebuilt_archive_name: ${{ steps.pkg_mac.outputs.prebuilt_archive_name }}
+      prebuilt_archive_sha256: ${{ steps.pkg_mac.outputs.prebuilt_archive_sha256 }}
+      prebuilt_archive_bytes: ${{ steps.pkg_mac.outputs.prebuilt_archive_bytes }}
+      binary_sha256: ${{ steps.pkg_mac.outputs.binary_sha256 }}
+      binary_bytes: ${{ steps.pkg_mac.outputs.binary_bytes }}
+      target_sbom_name: ${{ steps.pkg_mac.outputs.target_sbom_name }}
+      target_sbom_sha256: ${{ steps.pkg_mac.outputs.target_sbom_sha256 }}
+      env_receipt_sha256: ${{ steps.pkg_mac.outputs.env_receipt_sha256 }}
+      repro_report_sha256: ${{ steps.pkg_mac.outputs.repro_report_sha256 }}
+      repro_verdict: ${{ steps.repro_mac.outputs.repro_verdict }}
+      local_baseline_status: ${{ steps.repro_mac.outputs.local_baseline_status }}
+    steps:
+      - name: "Fail-closed dispatch, ref, workflow-ref, attempt & Darwin/arm64 gate"
+        shell: bash
+        env:
+          UPSTREAM_CTRL_SHA: ${{ needs.verify-source-and-sbom.outputs.control_workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REPOSITORY}" = "${PINNED_REPO}"
+          test "${GITHUB_EVENT_NAME}" = "workflow_dispatch"
+          test "${GITHUB_REF}" = "${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_WORKFLOW_REF}" = "${PINNED_REPO}/${CONTROL_WORKFLOW_PATH}@${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_SHA}" = "${UPSTREAM_CTRL_SHA}"
+          test "${GITHUB_RUN_ATTEMPT}" = "1"
+          test "$(uname -s)/$(uname -m)" = "Darwin/arm64"
+
+      - name: "Checkout reviewed control helpers at verified control SHA"
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: "Download filtered derivative source archive into dedicated directory (fail on digest mismatch)"
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: taintlock-v5.1-src-filtered.tar.gz
+          path: ${{ runner.temp }}/in-src
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: "Verify helper pins & positive SHA-256 of filtered source archive BEFORE extraction"
+        shell: bash
+        env:
+          UPSTREAM_SRC_SHA256: ${{ needs.verify-source-and-sbom.outputs.filtered_source_tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find "${RUNNER_TEMP}/in-src" -mindepth 1 -maxdepth 2 | wc -l | tr -d ' ')" = "1"
+          SRC_FILE="${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}"
+          test -f "${SRC_FILE}" && test ! -L "${SRC_FILE}"
+          test "${UPSTREAM_SRC_SHA256}" = "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}"
+          printf '%s  %s\n' "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" "${SRC_FILE}" | shasum -a 256 -c -
+          test "$(wc -c < "${SRC_FILE}" | tr -d ' ')" = "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}"
+          for pair in \
+            "${HELPER_BUILD_REPRO_SHA256}  control/scripts/release_unsigned/build_repro_and_smoke.py" \
+            "${HELPER_VERIFY_SOURCE_SHA256}  control/scripts/release_unsigned/verify_source_and_sbom.py"; do
+            printf '%s\n' "${pair}" | shasum -a 256 -c -
+          done
+
+      - name: "Install pinned Rust 1.85.0 via preinstalled rustup (zero third-party actions)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null
+          rustup toolchain install "${PINNED_RUST_VERSION}" --profile minimal --no-self-update
+
+      - name: "Governed env -i cross-dir repro builds from 87-file filtered source, offline metadata & M5 smoke"
+        id: repro_mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/out-mac"
+          python3 -I -B control/scripts/release_unsigned/build_repro_and_smoke.py \
+            --platform macos-arm64 \
+            --target-triple aarch64-apple-darwin \
+            --rust-version "${PINNED_RUST_VERSION}" \
+            --expected-rustc-commit "${PINNED_RUSTC_COMMIT}" \
+            --source-tarball "${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --expected-source-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-source-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --local-baseline-sha256 "${LOCAL_MAC_BASELINE_BINARY_SHA256}" \
+            --local-baseline-toolchain-id "${LOCAL_MAC_BASELINE_TOOLCHAIN_ID}" \
+            --out-dir "${RUNNER_TEMP}/out-mac" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: "Package optional unsigned macOS ARM64 prebuilt archive & target-filtered SBOM"
+        id: pkg_mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B control/scripts/release_unsigned/verify_source_and_sbom.py \
+            --package-prebuilt \
+            --platform macos-arm64 \
+            --target-triple aarch64-apple-darwin \
+            --binary-path "${RUNNER_TEMP}/out-mac/taintlock" \
+            --source-tarball "${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --expected-filtered-source-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-source-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-complete-source-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}" \
+            --env-receipt "${RUNNER_TEMP}/out-mac/env-receipt-macos-arm64.json" \
+            --repro-report "${RUNNER_TEMP}/out-mac/repro-report-macos-arm64.json" \
+            --target-metadata-json "${RUNNER_TEMP}/out-mac/target-metadata-macos-arm64.json" \
+            --release-version "${PINNED_RELEASE_VERSION}" \
+            --expected-commit "${PINNED_PRODUCT_COMMIT}" \
+            --expected-tree "${PINNED_PRODUCT_TREE}" \
+            --expected-cargo-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --out-dir "${RUNNER_TEMP}/out-mac" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: "Stage & verify clean 4-file macOS upload directory (keeps raw binary & metadata out)"
+        shell: bash
+        env:
+          MAC_ARCH_NAME: ${{ steps.pkg_mac.outputs.prebuilt_archive_name }}
+          MAC_SBOM_NAME: ${{ steps.pkg_mac.outputs.target_sbom_name }}
+        run: |
+          set -euo pipefail
+          umask 077
+          HELPER="control/scripts/release_unsigned/verify_source_and_sbom.py"
+          printf '%s  %s\n' "${HELPER_VERIFY_SOURCE_SHA256}" "${HELPER}" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/upload-mac"
+          cp "${RUNNER_TEMP}/out-mac/${MAC_ARCH_NAME}" "${RUNNER_TEMP}/upload-mac/${MAC_ARCH_NAME}"
+          cp "${RUNNER_TEMP}/out-mac/${MAC_SBOM_NAME}" "${RUNNER_TEMP}/upload-mac/${MAC_SBOM_NAME}"
+          cp "${RUNNER_TEMP}/out-mac/env-receipt-macos-arm64.json" "${RUNNER_TEMP}/upload-mac/env-receipt-macos-arm64.json"
+          cp "${RUNNER_TEMP}/out-mac/repro-report-macos-arm64.json" "${RUNNER_TEMP}/upload-mac/repro-report-macos-arm64.json"
+          chmod 0600 "${RUNNER_TEMP}/upload-mac"/*
+          python3 -I -B "${HELPER}" \
+            --verify-upload-stage \
+            --stage-dir "${RUNNER_TEMP}/upload-mac" \
+            --stage-role macos_prebuilt \
+            --expect-file "${MAC_ARCH_NAME}" \
+            --expect-file "${MAC_SBOM_NAME}" \
+            --expect-file "env-receipt-macos-arm64.json" \
+            --expect-file "repro-report-macos-arm64.json" \
+            --expected-complete-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}"
+
+      - name: "Upload hygiene-screened macOS ARM64 prebuilt archive (raw file)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-mac/${{ steps.pkg_mac.outputs.prebuilt_archive_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened macOS ARM64 target SBOM (raw file)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-mac/${{ steps.pkg_mac.outputs.target_sbom_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened macOS ARM64 env receipt (bound in manifest)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-mac/env-receipt-macos-arm64.json
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened macOS ARM64 repro report (bound in manifest)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-mac/repro-report-macos-arm64.json
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  build-verify-linux-x64:
+    name: "Build, Cross-Dir Repro, GLIBC Floor & Smoke (ubuntu-24.04 x64, Unsigned)"
+    runs-on: ubuntu-24.04
+    needs: [verify-source-and-sbom]
+    environment: release-validate
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      prebuilt_archive_name: ${{ steps.pkg_linux.outputs.prebuilt_archive_name }}
+      prebuilt_archive_sha256: ${{ steps.pkg_linux.outputs.prebuilt_archive_sha256 }}
+      prebuilt_archive_bytes: ${{ steps.pkg_linux.outputs.prebuilt_archive_bytes }}
+      binary_sha256: ${{ steps.pkg_linux.outputs.binary_sha256 }}
+      binary_bytes: ${{ steps.pkg_linux.outputs.binary_bytes }}
+      target_sbom_name: ${{ steps.pkg_linux.outputs.target_sbom_name }}
+      target_sbom_sha256: ${{ steps.pkg_linux.outputs.target_sbom_sha256 }}
+      env_receipt_sha256: ${{ steps.pkg_linux.outputs.env_receipt_sha256 }}
+      repro_report_sha256: ${{ steps.pkg_linux.outputs.repro_report_sha256 }}
+      glibc_max_version: ${{ steps.repro_linux.outputs.glibc_max_version }}
+      repro_verdict: ${{ steps.repro_linux.outputs.repro_verdict }}
+    steps:
+      - name: "Fail-closed dispatch, ref, workflow-ref, attempt & Linux/x86_64 gate"
+        shell: bash
+        env:
+          UPSTREAM_CTRL_SHA: ${{ needs.verify-source-and-sbom.outputs.control_workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REPOSITORY}" = "${PINNED_REPO}"
+          test "${GITHUB_EVENT_NAME}" = "workflow_dispatch"
+          test "${GITHUB_REF}" = "${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_WORKFLOW_REF}" = "${PINNED_REPO}/${CONTROL_WORKFLOW_PATH}@${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_SHA}" = "${UPSTREAM_CTRL_SHA}"
+          test "${GITHUB_RUN_ATTEMPT}" = "1"
+          test "$(uname -s)/$(uname -m)" = "Linux/x86_64"
+
+      - name: "Checkout reviewed control helpers at verified control SHA"
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: "Download filtered derivative source archive into dedicated directory (fail on digest mismatch)"
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: taintlock-v5.1-src-filtered.tar.gz
+          path: ${{ runner.temp }}/in-src
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: "Verify helper pins & positive SHA-256 of filtered source archive BEFORE extraction"
+        shell: bash
+        env:
+          UPSTREAM_SRC_SHA256: ${{ needs.verify-source-and-sbom.outputs.filtered_source_tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(find "${RUNNER_TEMP}/in-src" -mindepth 1 -maxdepth 2 | wc -l | tr -d ' ')" = "1"
+          SRC_FILE="${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}"
+          test -f "${SRC_FILE}" && test ! -L "${SRC_FILE}"
+          test "${UPSTREAM_SRC_SHA256}" = "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}"
+          printf '%s  %s\n' "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" "${SRC_FILE}" | sha256sum -c -
+          test "$(wc -c < "${SRC_FILE}" | tr -d ' ')" = "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}"
+          {
+            printf '%s  control/scripts/release_unsigned/build_repro_and_smoke.py\n' "${HELPER_BUILD_REPRO_SHA256}"
+            printf '%s  control/scripts/release_unsigned/verify_source_and_sbom.py\n' "${HELPER_VERIFY_SOURCE_SHA256}"
+          } | sha256sum -c -
+
+      - name: "Install pinned Rust 1.85.0 via preinstalled rustup (zero third-party actions)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null
+          rustup toolchain install "${PINNED_RUST_VERSION}" --profile minimal --no-self-update
+
+      - name: "Governed env -i Linux C/ASM probes, cross-dir repro builds from 87-file filtered source & GLIBC audit"
+        id: repro_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/out-linux"
+          python3 -I -B control/scripts/release_unsigned/build_repro_and_smoke.py \
+            --platform linux-x86_64 \
+            --target-triple x86_64-unknown-linux-gnu \
+            --rust-version "${PINNED_RUST_VERSION}" \
+            --expected-rustc-commit "${PINNED_RUSTC_COMMIT}" \
+            --source-tarball "${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --expected-source-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-source-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --max-glibc-version "${LINUX_MAX_GLIBC}" \
+            --out-dir "${RUNNER_TEMP}/out-linux" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: "Package optional unsigned Linux x86_64 prebuilt archive & target-filtered SBOM"
+        id: pkg_linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B control/scripts/release_unsigned/verify_source_and_sbom.py \
+            --package-prebuilt \
+            --platform linux-x86_64 \
+            --target-triple x86_64-unknown-linux-gnu \
+            --binary-path "${RUNNER_TEMP}/out-linux/taintlock" \
+            --source-tarball "${RUNNER_TEMP}/in-src/${PINNED_FILTERED_SOURCE_TARBALL_NAME}" \
+            --expected-filtered-source-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-source-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-complete-source-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}" \
+            --env-receipt "${RUNNER_TEMP}/out-linux/env-receipt-linux-x86_64.json" \
+            --repro-report "${RUNNER_TEMP}/out-linux/repro-report-linux-x86_64.json" \
+            --target-metadata-json "${RUNNER_TEMP}/out-linux/target-metadata-linux-x86_64.json" \
+            --release-version "${PINNED_RELEASE_VERSION}" \
+            --max-glibc-version "${LINUX_MAX_GLIBC}" \
+            --expected-commit "${PINNED_PRODUCT_COMMIT}" \
+            --expected-tree "${PINNED_PRODUCT_TREE}" \
+            --expected-cargo-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --out-dir "${RUNNER_TEMP}/out-linux" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: "Stage & verify clean 4-file Linux upload directory (keeps raw binary & metadata out)"
+        shell: bash
+        env:
+          LINUX_ARCH_NAME: ${{ steps.pkg_linux.outputs.prebuilt_archive_name }}
+          LINUX_SBOM_NAME: ${{ steps.pkg_linux.outputs.target_sbom_name }}
+        run: |
+          set -euo pipefail
+          umask 077
+          HELPER="control/scripts/release_unsigned/verify_source_and_sbom.py"
+          printf '%s  %s\n' "${HELPER_VERIFY_SOURCE_SHA256}" "${HELPER}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/upload-linux"
+          cp "${RUNNER_TEMP}/out-linux/${LINUX_ARCH_NAME}" "${RUNNER_TEMP}/upload-linux/${LINUX_ARCH_NAME}"
+          cp "${RUNNER_TEMP}/out-linux/${LINUX_SBOM_NAME}" "${RUNNER_TEMP}/upload-linux/${LINUX_SBOM_NAME}"
+          cp "${RUNNER_TEMP}/out-linux/env-receipt-linux-x86_64.json" "${RUNNER_TEMP}/upload-linux/env-receipt-linux-x86_64.json"
+          cp "${RUNNER_TEMP}/out-linux/repro-report-linux-x86_64.json" "${RUNNER_TEMP}/upload-linux/repro-report-linux-x86_64.json"
+          chmod 0600 "${RUNNER_TEMP}/upload-linux"/*
+          python3 -I -B "${HELPER}" \
+            --verify-upload-stage \
+            --stage-dir "${RUNNER_TEMP}/upload-linux" \
+            --stage-role linux_prebuilt \
+            --expect-file "${LINUX_ARCH_NAME}" \
+            --expect-file "${LINUX_SBOM_NAME}" \
+            --expect-file "env-receipt-linux-x86_64.json" \
+            --expect-file "repro-report-linux-x86_64.json" \
+            --expected-complete-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}"
+
+      - name: "Upload hygiene-screened Linux x86_64 prebuilt archive (raw file)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-linux/${{ steps.pkg_linux.outputs.prebuilt_archive_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened Linux x86_64 target SBOM (raw file)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-linux/${{ steps.pkg_linux.outputs.target_sbom_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened Linux x86_64 env receipt (bound in manifest)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-linux/env-receipt-linux-x86_64.json
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload hygiene-screened Linux x86_64 repro report (bound in manifest)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/upload-linux/repro-report-linux-x86_64.json
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  assemble-unsigned-manifest:
+    name: "Reconcile Inventory, Assemble, Verify Downloaded Bundle & Stage Final Unsigned Manifest"
+    runs-on: ubuntu-24.04
+    needs: [verify-source-and-sbom, build-verify-macos-arm64, build-verify-linux-x64]
+    environment: release-validate
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      manifest_name: ${{ steps.assemble.outputs.manifest_name }}
+      manifest_sha256: ${{ steps.assemble.outputs.manifest_sha256 }}
+      provenance_name: ${{ steps.assemble.outputs.provenance_name }}
+      provenance_sha256: ${{ steps.assemble.outputs.provenance_sha256 }}
+    steps:
+      - name: "Fail-closed dispatch, ref, workflow-ref, attempt & arch gate BEFORE checkout"
+        shell: bash
+        env:
+          UPSTREAM_CTRL_SHA: ${{ needs.verify-source-and-sbom.outputs.control_workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REPOSITORY}" = "${PINNED_REPO}"
+          test "${GITHUB_EVENT_NAME}" = "workflow_dispatch"
+          test "${GITHUB_REF}" = "${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_WORKFLOW_REF}" = "${PINNED_REPO}/${CONTROL_WORKFLOW_PATH}@${ALLOWED_CONTROL_REF}"
+          test "${GITHUB_SHA}" = "${UPSTREAM_CTRL_SHA}"
+          test "${GITHUB_RUN_ATTEMPT}" = "1"
+          test "$(uname -s)/$(uname -m)" = "Linux/x86_64"
+
+      - name: "Checkout reviewed control helpers at verified control SHA"
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+
+      - name: "Download all run artifacts (raw files, fail on digest mismatch; reconciled strictly below)"
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: ${{ runner.temp }}/in-all
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: "Verify helper pins, reconcile exact 10-file inventory, assemble & verify downloaded bundle"
+        id: assemble
+        shell: bash
+        env:
+          SRC_SHA256: ${{ needs.verify-source-and-sbom.outputs.filtered_source_tarball_sha256 }}
+          LOCK_SBOM_NAME: ${{ needs.verify-source-and-sbom.outputs.lockfile_sbom_name }}
+          LOCK_SBOM_SHA256: ${{ needs.verify-source-and-sbom.outputs.lockfile_sbom_sha256 }}
+          MAC_ARCH_NAME: ${{ needs.build-verify-macos-arm64.outputs.prebuilt_archive_name }}
+          MAC_ARCH_SHA256: ${{ needs.build-verify-macos-arm64.outputs.prebuilt_archive_sha256 }}
+          MAC_BIN_SHA256: ${{ needs.build-verify-macos-arm64.outputs.binary_sha256 }}
+          MAC_SBOM_NAME: ${{ needs.build-verify-macos-arm64.outputs.target_sbom_name }}
+          MAC_SBOM_SHA256: ${{ needs.build-verify-macos-arm64.outputs.target_sbom_sha256 }}
+          MAC_ENV_SHA256: ${{ needs.build-verify-macos-arm64.outputs.env_receipt_sha256 }}
+          MAC_REP_SHA256: ${{ needs.build-verify-macos-arm64.outputs.repro_report_sha256 }}
+          LINUX_ARCH_NAME: ${{ needs.build-verify-linux-x64.outputs.prebuilt_archive_name }}
+          LINUX_ARCH_SHA256: ${{ needs.build-verify-linux-x64.outputs.prebuilt_archive_sha256 }}
+          LINUX_BIN_SHA256: ${{ needs.build-verify-linux-x64.outputs.binary_sha256 }}
+          LINUX_SBOM_NAME: ${{ needs.build-verify-linux-x64.outputs.target_sbom_name }}
+          LINUX_SBOM_SHA256: ${{ needs.build-verify-linux-x64.outputs.target_sbom_sha256 }}
+          LINUX_ENV_SHA256: ${{ needs.build-verify-linux-x64.outputs.env_receipt_sha256 }}
+          LINUX_REP_SHA256: ${{ needs.build-verify-linux-x64.outputs.repro_report_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          {
+            printf '%s  control/scripts/release_unsigned/assemble_unsigned_manifest.py\n' "${HELPER_ASSEMBLE_MANIFEST_SHA256}"
+            printf '%s  control/scripts/release_unsigned/verify_unsigned_bundle.py\n' "${HELPER_VERIFY_BUNDLE_SHA256}"
+            printf '%s  control/scripts/release_unsigned/verify_source_and_sbom.py\n' "${HELPER_VERIFY_SOURCE_SHA256}"
+          } | sha256sum -c -
+
+          mkdir -p "${RUNNER_TEMP}/out-manifest"
+          python3 -I -B control/scripts/release_unsigned/assemble_unsigned_manifest.py \
+            --artifacts-dir "${RUNNER_TEMP}/in-all" \
+            --release-version "${PINNED_RELEASE_VERSION}" \
+            --control-workflow-path "${CONTROL_WORKFLOW_PATH}" \
+            --control-workflow-ref "${ALLOWED_CONTROL_REF}" \
+            --control-workflow-sha "${GITHUB_SHA}" \
+            --product-git-commit "${PINNED_PRODUCT_COMMIT}" \
+            --product-git-tree-oid "${PINNED_PRODUCT_TREE}" \
+            --complete-source-tree-sha256 "${PINNED_COMPLETE_SOURCE_TREE_SHA256}" \
+            --complete-source-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}" \
+            --complete-source-tarball-bytes "${PINNED_COMPLETE_SOURCE_TARBALL_BYTES}" \
+            --source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --cargo-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --expected-filtered-source-tarball-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-source-tarball-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-filtered-source-tree-sha256 "${PINNED_FILTERED_SOURCE_TREE_SHA256}" \
+            --filtered-source-tarball "${PINNED_FILTERED_SOURCE_TARBALL_NAME}=${SRC_SHA256}" \
+            --lockfile-sbom "${LOCK_SBOM_NAME}=${LOCK_SBOM_SHA256}" \
+            --mac-archive "${MAC_ARCH_NAME}=${MAC_ARCH_SHA256}" \
+            --mac-binary-sha256 "${MAC_BIN_SHA256}" \
+            --mac-sbom "${MAC_SBOM_NAME}=${MAC_SBOM_SHA256}" \
+            --mac-env-receipt "env-receipt-macos-arm64.json=${MAC_ENV_SHA256}" \
+            --mac-repro-report "repro-report-macos-arm64.json=${MAC_REP_SHA256}" \
+            --linux-archive "${LINUX_ARCH_NAME}=${LINUX_ARCH_SHA256}" \
+            --linux-binary-sha256 "${LINUX_BIN_SHA256}" \
+            --linux-sbom "${LINUX_SBOM_NAME}=${LINUX_SBOM_SHA256}" \
+            --linux-env-receipt "env-receipt-linux-x86_64.json=${LINUX_ENV_SHA256}" \
+            --linux-repro-report "repro-report-linux-x86_64.json=${LINUX_REP_SHA256}" \
+            --max-glibc-version "${LINUX_MAX_GLIBC}" \
+            --out-dir "${RUNNER_TEMP}/out-manifest" \
+            --github-output "${GITHUB_OUTPUT}"
+
+          python3 -I -B control/scripts/release_unsigned/verify_unsigned_bundle.py \
+            --manifest "${RUNNER_TEMP}/out-manifest/taintlock-v5.1-unsigned-validation-manifest.json" \
+            --artifacts-dir "${RUNNER_TEMP}/in-all" \
+            --provenance-dir "${RUNNER_TEMP}/out-manifest" \
+            --expected-release-version "${PINNED_RELEASE_VERSION}" \
+            --expected-control-workflow-path "${CONTROL_WORKFLOW_PATH}" \
+            --expected-control-workflow-ref "${ALLOWED_CONTROL_REF}" \
+            --expected-control-workflow-sha "${GITHUB_SHA}" \
+            --expected-product-commit "${PINNED_PRODUCT_COMMIT}" \
+            --expected-product-tree "${PINNED_PRODUCT_TREE}" \
+            --expected-complete-source-tree-sha256 "${PINNED_COMPLETE_SOURCE_TREE_SHA256}" \
+            --expected-complete-source-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}" \
+            --expected-complete-source-tarball-bytes "${PINNED_COMPLETE_SOURCE_TARBALL_BYTES}" \
+            --expected-source-date-epoch "${PINNED_SOURCE_DATE_EPOCH}" \
+            --expected-cargo-lock-sha256 "${PINNED_CARGO_LOCK_SHA256}" \
+            --expected-filtered-source-tarball-sha256 "${PINNED_FILTERED_SOURCE_TARBALL_SHA256}" \
+            --expected-filtered-source-tarball-bytes "${PINNED_FILTERED_SOURCE_TARBALL_BYTES}" \
+            --expected-filtered-source-tree-sha256 "${PINNED_FILTERED_SOURCE_TREE_SHA256}" \
+            --max-glibc-version "${LINUX_MAX_GLIBC}"
+
+      - name: "Verify final manifest upload stage (exact 2-file allowlist, zero SECURITY.md)"
+        shell: bash
+        env:
+          PROV_NAME: ${{ steps.assemble.outputs.provenance_name }}
+          MANIFEST_NAME: ${{ steps.assemble.outputs.manifest_name }}
+        run: |
+          set -euo pipefail
+          HELPER="control/scripts/release_unsigned/verify_source_and_sbom.py"
+          printf '%s  %s\n' "${HELPER_VERIFY_SOURCE_SHA256}" "${HELPER}" | sha256sum -c -
+          python3 -I -B "${HELPER}" \
+            --verify-upload-stage \
+            --stage-dir "${RUNNER_TEMP}/out-manifest" \
+            --stage-role final_manifest \
+            --expect-file "${PROV_NAME}" \
+            --expect-file "${MANIFEST_NAME}" \
+            --expected-complete-tarball-sha256 "${PINNED_COMPLETE_SOURCE_TARBALL_SHA256}"
+
+      - name: "Upload unsigned validation provenance record (raw file, NOT signed)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/out-manifest/${{ steps.assemble.outputs.provenance_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+      - name: "Upload canonical unsigned validation manifest (raw file, NO sign, NO publish)"
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/out-manifest/${{ steps.assemble.outputs.manifest_name }}
+          archive: false
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14

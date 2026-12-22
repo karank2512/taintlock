@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/karank2512/taintlock/schemas/unsigned-validation-manifest-v2.schema.json",
+  "title": "TaintLock Unsigned Validation Manifest (v2 — Track A Unsigned-Only)",
+  "description": "Canonical deterministic unsigned validation manifest separating authoritative complete frozen product source pins (not uploaded) from the filtered derivative source artifact (omitting SECURITY.md), bound with control workflow revision, qualified target prebuilts, SBOMs, env/repro receipts, and an explicitly unsigned validation record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project",
+    "release_version",
+    "mode",
+    "control",
+    "source",
+    "filtered_source_archive",
+    "release_archives",
+    "sboms",
+    "receipts",
+    "provenance",
+    "explicit_non_claims"
+  ],
+  "properties": {
+    "schema_version": { "const": "taintlock-unsigned-validation-manifest/v2" },
+    "project": { "const": "taintlock" },
+    "release_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "mode": { "const": "unsigned_validation_only" },
+    "control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow_path", "workflow_ref", "workflow_git_sha"],
+      "properties": {
+        "workflow_path": { "type": "string", "pattern": "^\\.github/workflows/[A-Za-z0-9._-]+\\.yml$" },
+        "workflow_ref": { "type": "string", "pattern": "^refs/(heads|tags)/[A-Za-z0-9._/-]+$" },
+        "workflow_git_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "product_git_commit",
+        "product_git_tree_oid",
+        "complete_source_tree_sha256",
+        "complete_source_tarball_sha256",
+        "complete_source_tarball_bytes",
+        "complete_source_file_count",
+        "complete_source_uploaded",
+        "source_date_epoch",
+        "cargo_lock_sha256"
+      ],
+      "properties": {
+        "repository": { "const": "karank2512/taintlock" },
+        "product_git_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "product_git_tree_oid": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "complete_source_tree_sha256": { "$ref": "#/$defs/sha256_hex" },
+        "complete_source_tarball_sha256": { "$ref": "#/$defs/sha256_hex" },
+        "complete_source_tarball_bytes": { "type": "integer", "minimum": 1 },
+        "complete_source_file_count": { "type": "integer", "minimum": 1 },
+        "complete_source_uploaded": { "const": false },
+        "source_date_epoch": { "type": "integer", "minimum": 0 },
+        "cargo_lock_sha256": { "$ref": "#/$defs/sha256_hex" }
+      }
+    },
+    "filtered_source_archive": { "$ref": "#/$defs/filtered_source_binding" },
+    "release_archives": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/release_archive_binding" },
+      "allOf": [
+        { "contains": { "properties": { "platform": { "const": "macos-arm64" } }, "required": ["platform"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "platform": { "const": "linux-x86_64" } }, "required": ["platform"] }, "minContains": 1, "maxContains": 1 }
+      ]
+    },
+    "sboms": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "$ref": "#/$defs/sbom_binding" },
+      "allOf": [
+        { "contains": { "properties": { "scope": { "const": "lockfile_full_graph" } }, "required": ["scope"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "scope": { "const": "macos_arm64_target_filtered" } }, "required": ["scope"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "scope": { "const": "linux_x86_64_target_filtered" } }, "required": ["scope"] }, "minContains": 1, "maxContains": 1 }
+      ]
+    },
+    "receipts": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "$ref": "#/$defs/receipt_binding" },
+      "allOf": [
+        { "contains": { "properties": { "kind": { "const": "env_receipt" }, "platform": { "const": "macos-arm64" } }, "required": ["kind", "platform"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "kind": { "const": "repro_report" }, "platform": { "const": "macos-arm64" } }, "required": ["kind", "platform"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "kind": { "const": "env_receipt" }, "platform": { "const": "linux-x86_64" } }, "required": ["kind", "platform"] }, "minContains": 1, "maxContains": 1 },
+        { "contains": { "properties": { "kind": { "const": "repro_report" }, "platform": { "const": "linux-x86_64" } }, "required": ["kind", "platform"] }, "minContains": 1, "maxContains": 1 }
+      ]
+    },
+    "provenance": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": { "$ref": "#/$defs/unsigned_provenance_binding" }
+    },
+    "explicit_non_claims": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "signed",
+        "slsa_certified",
+        "apple_developer_id_signed",
+        "apple_notarized",
+        "cross_host_raw_binary_repro_claimed",
+        "windows_supported",
+        "security_md_redistributed_in_artifacts"
+      ],
+      "properties": {
+        "signed": { "const": false },
+        "slsa_certified": { "const": false },
+        "apple_developer_id_signed": { "const": false },
+        "apple_notarized": { "const": false },
+        "cross_host_raw_binary_repro_claimed": { "const": false },
+        "windows_supported": { "const": false },
+        "security_md_redistributed_in_artifacts": { "const": false }
+      }
+    }
+  },
+  "$defs": {
+    "safe_basename": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "not": {
+        "anyOf": [
+          { "enum": [".", ".."] },
+          { "pattern": "^[Ss][Ee][Cc][Uu][Rr][Ii][Tt][Yy]\\.[Mm][Dd]$" }
+        ]
+      }
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "filtered_source_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "bytes",
+        "sha256",
+        "filtered_source_tree_sha256",
+        "included_file_count",
+        "omitted_paths",
+        "legal_notices_preserved",
+        "kind"
+      ],
+      "properties": {
+        "filename": { "$ref": "#/$defs/safe_basename" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "$ref": "#/$defs/sha256_hex" },
+        "filtered_source_tree_sha256": { "$ref": "#/$defs/sha256_hex" },
+        "included_file_count": { "type": "integer", "minimum": 1 },
+        "omitted_paths": { "const": ["SECURITY.md"] },
+        "legal_notices_preserved": { "const": true },
+        "kind": { "const": "filtered_derivative_source_tarball" }
+      }
+    },
+    "release_archive_binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "filename", "bytes", "sha256", "kind", "platform", "target_triple",
+            "binary_sha256", "reproducibility_verdict", "local_baseline_comparison", "artifact_scope"
+          ],
+          "properties": {
+            "filename": { "$ref": "#/$defs/safe_basename" },
+            "bytes": { "type": "integer", "minimum": 1 },
+            "sha256": { "$ref": "#/$defs/sha256_hex" },
+            "kind": { "const": "optional_prebuilt_archive" },
+            "platform": { "const": "macos-arm64" },
+            "target_triple": { "const": "aarch64-apple-darwin" },
+            "binary_sha256": { "$ref": "#/$defs/sha256_hex" },
+            "reproducibility_verdict": { "const": "PASS_CROSS_DIR_BIT_IDENTICAL_ON_RUNNER" },
+            "local_baseline_comparison": {
+              "enum": [
+                "TOOLCHAINS_DIFFER_NOT_CROSS_HOST_MATCH",
+                "MATCHED_TOOLCHAIN_CROSS_HOST_BIT_IDENTICAL",
+                "NO_LOCAL_BASELINE_CONFIGURED"
+              ]
+            },
+            "artifact_scope": { "const": "optional_prebuilt_unsigned_default_adhoc_only_no_apple_developer_id_no_notarization" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "filename", "bytes", "sha256", "kind", "platform", "target_triple",
+            "binary_sha256", "reproducibility_verdict", "glibc_max_version", "artifact_scope"
+          ],
+          "properties": {
+            "filename": { "$ref": "#/$defs/safe_basename" },
+            "bytes": { "type": "integer", "minimum": 1 },
+            "sha256": { "$ref": "#/$defs/sha256_hex" },
+            "kind": { "const": "optional_prebuilt_archive" },
+            "platform": { "const": "linux-x86_64" },
+            "target_triple": { "const": "x86_64-unknown-linux-gnu" },
+            "binary_sha256": { "$ref": "#/$defs/sha256_hex" },
+            "reproducibility_verdict": { "const": "PASS_CROSS_DIR_BIT_IDENTICAL_ON_RUNNER" },
+            "glibc_max_version": { "type": "string", "pattern": "^\\d+\\.\\d+(?:\\.\\d+)?$" },
+            "artifact_scope": { "const": "optional_prebuilt_unsigned_dynamic_elf_glibc_audited" }
+          }
+        }
+      ]
+    },
+    "sbom_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "bytes", "sha256", "format", "scope"],
+      "properties": {
+        "filename": { "$ref": "#/$defs/safe_basename" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "$ref": "#/$defs/sha256_hex" },
+        "format": { "const": "CycloneDX-1.5-JSON" },
+        "scope": { "enum": ["lockfile_full_graph", "macos_arm64_target_filtered", "linux_x86_64_target_filtered"] }
+      }
+    },
+    "receipt_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "bytes", "sha256", "kind", "platform"],
+      "properties": {
+        "filename": { "$ref": "#/$defs/safe_basename" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "$ref": "#/$defs/sha256_hex" },
+        "kind": { "enum": ["env_receipt", "repro_report"] },
+        "platform": { "enum": ["macos-arm64", "linux-x86_64"] }
+      }
+    },
+    "unsigned_provenance_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "bytes", "sha256", "format", "signed_status"],
+      "properties": {
+        "filename": { "$ref": "#/$defs/safe_basename" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "sha256": { "$ref": "#/$defs/sha256_hex" },
+        "format": { "const": "taintlock-unsigned-validation-record/v1" },
+        "signed_status": { "const": "unsigned_validation_only_not_signed" }
+      }
+    }
+  }
+}
