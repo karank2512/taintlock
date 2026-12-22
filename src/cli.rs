@@ -342,12 +342,20 @@ pub enum PendingSubcommand {
         /// Verify the chain and look for the matching hold.
         #[arg(long)]
         audit: Option<PathBuf>,
-        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        /// Shorthand for --format json.
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
+        #[arg(
+            long,
+            default_value = "text",
+            default_value_if("json", "true", "json"),
+            value_parser = ["text", "json"]
+        )]
         format: String,
     },
     /// List SIMULATED pending records and their states (read-only).
     List {
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// Optional; when given it must equal the mock sink bound at hold.
         #[arg(long, alias = "sink-dir")]
@@ -360,7 +368,7 @@ pub enum PendingSubcommand {
     /// (read-only).
     Show {
         id: String,
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// Optional; when given it must equal the mock sink bound at hold.
         #[arg(long, alias = "sink-dir")]
@@ -372,7 +380,7 @@ pub enum PendingSubcommand {
     /// Record approval only (pending -> approved). Never invokes the SIMULATED mock sink.
     Approve {
         id: String,
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// The proposal_sha256 printed by `pending show`; binds approval to what was reviewed.
         #[arg(long)]
@@ -384,7 +392,7 @@ pub enum PendingSubcommand {
     /// Refuse a record (also revokes an unapplied approval). No SIMULATED effect, ever.
     Refuse {
         id: String,
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// Optional; when given it must equal the mock sink bound at hold.
         #[arg(long, alias = "sink-dir")]
@@ -393,7 +401,7 @@ pub enum PendingSubcommand {
     /// Cancel a record (also revokes an unapplied approval). No SIMULATED effect, ever.
     Cancel {
         id: String,
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// Optional; when given it must equal the mock sink bound at hold.
         #[arg(long, alias = "sink-dir")]
@@ -403,7 +411,7 @@ pub enum PendingSubcommand {
     /// bound mock sink ledger (approved -> completed). Never approves.
     Resume {
         id: String,
-        #[arg(long)]
+        #[arg(long, alias = "pending-store")]
         pending_dir: PathBuf,
         /// Must equal the mock sink directory bound at hold.
         #[arg(long, alias = "sink-dir")]
@@ -1003,6 +1011,73 @@ fn handle_pending_inner(args: PendingArgs) -> Result<u8> {
                 }
             }
             Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> PendingSubcommand {
+        let argv = ["taintlock", "pending"]
+            .into_iter()
+            .chain(args.iter().copied());
+        let Commands::Pending(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected pending command");
+        };
+        args.action
+    }
+
+    #[test]
+    fn pending_directory_aliases_select_the_same_store() {
+        for flag in ["--pending-dir", "--pending-store"] {
+            for command in ["list", "show", "approve", "refuse", "cancel", "resume"] {
+                let mut args = vec![command, flag, "records"];
+                if command != "list" {
+                    args.push("pend_example");
+                }
+                if matches!(command, "approve" | "resume") {
+                    args.extend(["--mock-sink-dir", "sink"]);
+                }
+                if command == "approve" {
+                    args.extend(["--proposal-sha256", "example"]);
+                }
+                let path = match parse(&args) {
+                    PendingSubcommand::List { pending_dir, .. }
+                    | PendingSubcommand::Show { pending_dir, .. }
+                    | PendingSubcommand::Approve { pending_dir, .. }
+                    | PendingSubcommand::Refuse { pending_dir, .. }
+                    | PendingSubcommand::Cancel { pending_dir, .. }
+                    | PendingSubcommand::Resume { pending_dir, .. } => pending_dir,
+                    other => panic!("unexpected command {other:?}"),
+                };
+                assert_eq!(path, Path::new("records"));
+            }
+        }
+    }
+
+    #[test]
+    fn review_aliases_preserve_store_and_output_format() {
+        for flag in ["--pending-dir", "--pending-store"] {
+            for (options, expected) in [
+                (&[][..], "text"),
+                (&["--json"][..], "json"),
+                (&["--format", "json"][..], "json"),
+            ] {
+                let mut args = vec!["review", flag, "records"];
+                args.extend_from_slice(options);
+                let PendingSubcommand::Review {
+                    pending_store,
+                    format,
+                    ..
+                } = parse(&args)
+                else {
+                    panic!("expected review");
+                };
+                assert_eq!(pending_store, Path::new("records"));
+                assert_eq!(format, expected);
+            }
         }
     }
 }
