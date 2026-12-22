@@ -1,5 +1,6 @@
 //! Report prerequisites without starting or claiming active confinement.
 
+use crate::config::AuthMode;
 use crate::error::{Result, TaintLockError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,16 @@ fn host_report() -> Report {
     Report::for_platform(os, seatbelt_present)
 }
 
+pub(crate) fn auth_warning(mode: AuthMode) -> Option<&'static str> {
+    (mode == AuthMode::OauthCompat).then_some(
+        "warning: oauth-compat does not verify live first-party subscription OAuth.\n\
+         A cached session may work, but local sign-in does not prove it works under confinement.\n\
+         The full auth lifecycle (fresh login and token renewal) is unsupported under read-only confinement with a minimal host allowlist.\n\
+         No credentials or accounts checked.\n\
+         Supported offline: policy validation, read-only pending review and audit verify.",
+    )
+}
+
 pub(crate) fn report_host() -> (String, Result<()>) {
     let report = host_report();
     (report.describe(), report.require_prerequisite())
@@ -69,6 +80,14 @@ pub(crate) fn require_host_prerequisite() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_oauth_compat_warns_about_unverified_auth() {
+        assert_eq!(auth_warning(AuthMode::ApiKey), None);
+        let warning = auth_warning(AuthMode::OauthCompat).unwrap();
+        assert!(warning.starts_with("warning: oauth-compat"));
+        assert!(warning.contains("No credentials or accounts checked"));
+    }
 
     #[test]
     fn missing_seatbelt_or_unsupported_platform_refuses() {
