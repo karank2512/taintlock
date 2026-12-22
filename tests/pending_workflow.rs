@@ -1627,3 +1627,142 @@ fn cli_refuses_decisions_inside_a_session_labels_output_and_validates_hold_flags
     assert!(!fresh_pending.exists() && !fresh_sink.exists());
     assert!(!fx.audit.exists());
 }
+
+// Include directory mtimes to detect even a transient lock file, plus every file's bytes.
+fn review_snapshot(fx: &Fixture) -> std::collections::BTreeMap<PathBuf, (SystemTime, String)> {
+    let mut snapshot = std::collections::BTreeMap::new();
+    let mut paths = vec![
+        fx.pending.clone(),
+        fx.ws.clone(),
+        fx.sink.clone(),
+        fx.audit.clone(),
+    ];
+    while let Some(path) = paths.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let digest = if meta.is_dir() {
+            paths.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            "directory".to_owned()
+        } else {
+            sha256_hex(&fs::read(&path).unwrap())
+        };
+        snapshot.insert(path, (meta.modified().unwrap(), digest));
+    }
+    snapshot
+}
+
+fn review(fx: &Fixture, args: &[&str]) -> Value {
+    let before = review_snapshot(fx);
+    let mut cmd = vec![
+        "pending",
+        "review",
+        "--pending-store",
+        p(&fx.pending),
+        "--format",
+        "json",
+    ];
+    cmd.extend_from_slice(args);
+    let out = cli(fx, &cmd);
+    assert_eq!(before, review_snapshot(fx));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_review_readonly_linked_hold_approval_and_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let gate = Arc::new(gate(&fx, SystemClock.now_unix_ms()));
+    let (handle, client) = start_ipc(&fx, gate).await;
+    fs::write(fx.ws.join("fictional-repo/README.md"), README_AFTER).unwrap();
+    let id = client
+        .check_shell_sink(shell_action(&argv()), argv())
+        .await
+        .unwrap()
+        .pending_id
+        .unwrap();
+    handle.shutdown().await;
+    let args = [
+        "--id",
+        &id,
+        "--workspace",
+        p(&fx.ws),
+        "--audit",
+        p(&fx.audit),
+    ];
+    let held = review(&fx, &args);
+    assert_eq!(held["state"], "pending");
+    assert_eq!(held["drift"], "unchanged");
+    assert_eq!(held["edits"][0]["path"], "fictional-repo/README.md");
+    assert_eq!(held["audit"], "VERIFIED chain + linked hold only");
+    assert_eq!(held["ledger_lines_for_effect"], 0);
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let operator = op(&fx, &SystemClock);
+    let hash = held["proposal_sha256"].as_str().unwrap();
+    assert_eq!(
+        pending::approve(&store, &id, hash, &operator)
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    let approved = review(&fx, &args);
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["ledger_lines_for_effect"], 0);
+    assert_eq!(
+        pending::resume(&store, &id, &operator).unwrap().exit_code(),
+        0
+    );
+    let original = fs::metadata(&fx.pending).unwrap().permissions();
+    fs::set_permissions(&fx.pending, fs::Permissions::from_mode(0o500)).unwrap();
+    let done = review(&fx, &args);
+    fs::set_permissions(&fx.pending, original).unwrap();
+    assert_eq!(done["state"], "applied");
+    assert_eq!(done["ledger_lines_for_effect"], 1);
+    assert_eq!(done["next"], "none (terminal)");
+    // Missing ledger must stay missing. The completion receipt alone proves no write.
+    fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
+    let missing = review(&fx, &args);
+    assert_eq!(missing["state"], "unknown");
+    assert_eq!(missing["outcome"], "UNKNOWN (ledger unavailable)");
+}
+
+#[test]
+fn pending_review_filters_and_lazy_states_never_persist() {
+    let fx = fixture();
+    fs::write(&fx.audit, "").unwrap();
+    let now = SystemClock.now_unix_ms();
+    let (old, _, _) = hold_body(&gate(&fx, now - TTL - 1), "older", BODY);
+    let (new, _, _) = hold_body(&gate(&fx, now), "newer", BODY2);
+    let expired = review(&fx, &["--session", "older", "--audit", p(&fx.audit)]);
+    assert_eq!(expired["pending_id"], old);
+    assert_eq!(expired["state"], "expired");
+    assert_eq!(expired["recorded_state"], "pending");
+    assert!(expired["audit"].as_str().unwrap().starts_with("UNVERIFIED"));
+    let latest = review(&fx, &["--latest", "--window-minutes", "1"]);
+    assert_eq!(latest["pending_id"], new);
+    assert_eq!(latest["audit"], "UNKNOWN (audit not supplied)");
+    fs::write(fx.ws.join("fictional-repo/README.md"), README_AFTER).unwrap();
+    let stale = review(&fx, &["--workspace", p(&fx.ws)]);
+    assert_eq!(stale["drift"], "changed");
+    assert_eq!(stale["state"], "stale");
+    assert_eq!(stale["recorded_state"], "pending");
+    let before = review_snapshot(&fx);
+    let out = cli(
+        &fx,
+        &[
+            "pending",
+            "review",
+            "--pending-store",
+            p(&fx.pending),
+            "--id",
+            &old,
+            "--window-minutes",
+            "1",
+        ],
+    );
+    assert!(!out.status.success());
+    assert_eq!(before, review_snapshot(&fx));
+}

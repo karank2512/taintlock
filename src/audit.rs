@@ -239,7 +239,7 @@ pub fn verify_audit_reader<R: BufRead>(reader: R) -> Result<AuditVerificationRep
     scan_audit_reader(reader, |_| {})
 }
 
-fn scan_audit_reader<R, F>(reader: R, mut observer: F) -> Result<AuditVerificationReport>
+pub(crate) fn scan_audit_reader<R, F>(reader: R, mut observer: F) -> Result<AuditVerificationReport>
 where
     R: BufRead,
     F: FnMut(&AuditRecord),
