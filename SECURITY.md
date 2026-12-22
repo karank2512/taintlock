@@ -12,10 +12,9 @@ TaintLock is currently in v0.1.x development. Security fixes are applied to the 
 
 Please do not open a public GitHub issue for security vulnerabilities.
 
-Instead, report vulnerabilities privately to the maintainer:
+To report a vulnerability privately, open [Security advisories](https://github.com/karank2512/taintlock/security/advisories) and select **Report a vulnerability**.
 
-* Email: `kkapur5@wisc.edu`
-* Include a clear description of the issue, reproduction steps or a minimal proof of concept, and the affected platform (macOS version or Linux kernel version).
+Include a clear description of the issue, reproduction steps or a minimal proof of concept, and the affected platform (macOS version or Linux kernel version).
 
 You can expect an acknowledgment within 72 hours and a coordinated disclosure timeline once a fix is verified.
 
