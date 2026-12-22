@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tempfile::{tempdir, TempDir};
@@ -1085,18 +1085,16 @@ fn real_4000_ms_expiry_holds_across_process_reopen() {
         fs::write(fx.ws.join("fictional-repo/README.md"), README_AFTER).unwrap();
         held_items.push(hold_body(&gate, "sess_fictional0009", BODY));
     }
-    let store_e = PendingStore::open(&fx_e.pending).unwrap();
-    let proposal = store_e
-        .load(&held_items[0].0)
-        .unwrap()
-        .verified_proposal()
-        .unwrap();
-    let created = proposal["created_unix_ms"].as_u64().unwrap();
-    assert_eq!(
-        proposal["expires_unix_ms"].as_u64().unwrap() - created,
-        4_000
-    );
-    assert_eq!(proposal["ttl_ms"].as_u64().unwrap(), 4_000);
+    let mut deadlines = Vec::new();
+    for (fx, (id, _, _)) in [(&fx_e, &held_items[0]), (&fx_s, &held_items[1])] {
+        let store = PendingStore::open(&fx.pending).unwrap();
+        let proposal = store.load(id).unwrap().verified_proposal().unwrap();
+        let created = proposal["created_unix_ms"].as_u64().unwrap();
+        let expires = proposal["expires_unix_ms"].as_u64().unwrap();
+        assert_eq!(expires - created, 4_000);
+        assert_eq!(proposal["ttl_ms"].as_u64().unwrap(), 4_000);
+        deadlines.push(expires);
+    }
 
     // Fresh processes before the deadline: E is still pending; S is approved (0 calls).
     let shown = cli(
@@ -1136,20 +1134,16 @@ fn real_4000_ms_expiry_holds_across_process_reopen() {
     );
     let now = SystemClock.now_unix_ms();
     assert!(
-        now < created + 4_000,
-        "pre-deadline checks ran within the window"
+        deadlines.iter().all(|deadline| now < *deadline),
+        "pre-deadline checks ran within both windows"
     );
 
-    // Wait past the real deadline (measured from the first submission).
-    let wait = (created + 4_000 + 150).saturating_sub(SystemClock.now_unix_ms());
+    // Each submission has its own deadline. Wait past the later one.
+    let last_deadline = *deadlines.iter().max().unwrap();
+    let wait = (last_deadline + 150).saturating_sub(SystemClock.now_unix_ms());
     std::thread::sleep(Duration::from_millis(wait));
-    assert!(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            >= created + 4_000
-    );
+    let now = SystemClock.now_unix_ms();
+    assert!(deadlines.iter().all(|deadline| now >= *deadline));
 
     let shown = cli(
         &fx_e,
