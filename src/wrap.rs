@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Result, TaintLockError};
 
-/// Supported coding-agent targets for `taintlock wrap <agent>`.
+/// Coding-agent launch targets recognized by `taintlock wrap <agent>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTarget {
     Claude,
@@ -44,10 +44,10 @@ pub fn backup_path_for(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Non-destructively wrap every `mcpServers` entry in `mcp_json_path` so it launches
-/// through `taintlock mcp-proxy --name <server> --config <cfg> --lock <lock> -- <orig...>`.
+/// Wrap command-based `mcpServers` entries through `taintlock mcp-proxy`.
+/// Skip entries without a string command, including URL-only servers.
 ///
-/// Creates `<file>.taintlock.bak` before writing the modified file. If a server entry is
+/// Create `<file>.taintlock.bak` before writing if absent. If a server entry is
 /// already wrapped by TaintLock, it is left untouched (idempotent). Fails closed on
 /// malformed JSON or missing `mcpServers` object.
 pub fn wrap_mcp_config_file(

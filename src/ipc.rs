@@ -127,7 +127,7 @@ impl IpcHandle {
         ]
     }
 
-    /// Stop accepting new IPC connections and unlink the socket file.
+    /// Request shutdown, await the listener task and attempt to unlink the socket.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
@@ -249,7 +249,7 @@ impl IpcState {
                 "label": crate::pending::SIMULATED
             }),
         );
-        // The hold becomes actionable only after its audit record is appended (commit).
+        // Require audit success when configured. Only new holds need a commit.
         let committed =
             audited.is_ok() && (receipt.duplicate || hold.commit(&receipt.pending_id).is_ok());
         if !committed {

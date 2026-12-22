@@ -46,8 +46,7 @@ pub struct SupervisorRunOptions {
     pub upstream_extra_roots: Vec<CertificateDer<'static>>,
 }
 
-/// RAII cleanup guard ensuring temporary session directories (CA PEM, Seatbelt/Landlock spec,
-/// IPC socket, ephemeral TMPDIR) are always removed when a session ends.
+/// Return the supervisor socket path inside the temporary session directory.
 fn session_ipc_socket_path(root: &Path) -> PathBuf {
     root.join("tmp").join("taintlock.sock")
 }

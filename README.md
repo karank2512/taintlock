@@ -5,7 +5,7 @@ TaintLock is an experimental, local-only runtime supervisor written in Rust. It 
 > **Current Verification Scope:**
 > * **No live vendor subscription or authenticated model completion is shipped or verified.** Named vendor profiles (`claude`, `codex`) and `wrap --dry-run` previews are offline policy/launch examples, not verified live integrations.
 > * **Simulated pending workflow only:** `taintlock pending` records local decision and state files in the pending store; the only simulated delivery is a local **SIMULATED** JSONL append to the mock sink ledger on successful first `resume` (no external tool execution, live network mutations, or real destination delivery).
-> * **Confinement and audit hardening limits:** Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is **not verified**, standalone Linux host confinement verification remains incomplete, and cross-process audit-file serialization and runtime audit-error propagation hardening are tracked separately.
+> * **Confinement and audit limits:** Seatbelt/Landlock write confinement of the pending store and simulated mock sink is **unverified**. Standalone Linux host verification remains incomplete. Cooperating audit writers serialize appends with `flock`. See [audit failure handling](THREAT_MODEL.md#3-audit-integrity-model).
 
 ## Why TaintLock Exists
 
@@ -166,7 +166,7 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
   failure can be reported or recorded before placement is checked. `sink-list` reads
   the specified mock sink ledger directly without workspace or pending-store inputs. The canonical sink root is bound
   into the record at hold; `approve` and `resume` refuse any other `--mock-sink-dir`.
-  Decisions are also refused inside a supervised session.
+  Mutating pending commands refuse to proceed when supervised-session environment markers are present.
 * States: `pending`, `approved`, `completed`, `refused`, `cancelled`, `expired`
   (deadline passed; `--pending-ttl-ms`, 1000 to 86400000, default 24 h, measured from the
   first submission and never renewed), `changed` (workspace drift, record tampering, or a
@@ -185,9 +185,8 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
   **Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is
   NOT verified**, and no broader arbitrary sandbox confinement is claimed beyond what is
   specifically verified in local offline tests. Standalone Linux host confinement is not
-  verified. Cross-process audit-file serialization and runtime audit-error propagation
-  hardening are tracked separately. Durability uses `fsync`, not `F_FULLFSYNC`. Local
-  filesystems only.
+  verified. See [audit locking and error handling](THREAT_MODEL.md#3-audit-integrity-model).
+  Pending storage uses `fsync` on local filesystems only, without `F_FULLFSYNC`.
 
 ## Run the Deterministic Three-Scenario Harness Locally
 
@@ -267,11 +266,11 @@ The harness has its own tests ([tests/bench_selftest.rs](tests/bench_selftest.rs
 ## Threat Model and Honest Boundaries
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:
-* **Linux kernel & verification boundary:** Landlock filesystem rules target Linux 5.15+, while TCP connect port restriction targets Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, TaintLock prints an explicit startup warning noting that raw TCP socket blocking requires Linux 6.7+ (Landlock ABI v4) or a network namespace. Hosted `ubuntu-latest` CI runs defensive unit and policy/schema tests, while standalone Linux package and live host Landlock confinement verification remain incomplete/unverified.
+* **Linux kernel & verification boundary:** Landlock filesystem rules target Linux 5.15+ and TCP connect restrictions target ABI v4 (Linux 6.7+). The launcher warns on partial enforcement and rejects an unenforced ruleset. Hosted Linux CI covers unit and policy/schema tests. Standalone package and live host confinement remain unverified.
 * **Reserved policy field:** `taint.sensitive_paths` is accepted and validated but not enforced: listing a path there does not block reads of it or taint the session. Use `sandbox.deny_read` to block reads of a file. On Linux, the Landlock rules grant the whole workspace and do not carve denied files out of it, so workspace files such as `.env` are kernel-denied on macOS only. See [THREAT_MODEL.md](THREAT_MODEL.md).
 * **Auth modes & live vendor limits:** No live vendor subscription or authenticated model completion is shipped or verified. `api-key` mode vaults configured API keys as opaque handles in local offline fixtures. `oauth-compat` mode is experimental and **unsupported for live fresh login and token renewal** inside TaintLock's current read-only confinement and minimal host allowlist; local signed-in status alone does not establish live wrapped compatibility, and `doctor` / `wrap --dry-run` emit an explicit warning without checking credentials or accounts.
 * **Native vendor hook/approval interfaces:** Documented native interfaces (e.g., Codex CLI, Antigravity CLI) have fail-open failure modes, do not by themselves prove vendor-side enforcement via local hooks alone, and no live vendor adapter ships in this repository.
-* **Pending-store confinement & audit hardening:** Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is **not verified**. Cross-process audit-file serialization (when multiple processes share one audit log path) and runtime audit-error propagation hardening are tracked separately.
+* **Pending-store confinement & audit hardening:** Seatbelt/Landlock write confinement of the pending store and simulated mock sink is **unverified**. Audit write failures can interrupt an operation or cause a denial. See [audit limits](THREAT_MODEL.md#3-audit-integrity-model).
 * **WebSocket / pinned TLS hosts:** HTTP/1.1 `Upgrade` requests return `501 Not Implemented` on `intercept_hosts`; hosts that require opaque TLS tunneling (such as certificate-pinned registries) belong in `tunnel_hosts` and can never receive injected secrets.
 
 ## Security and License

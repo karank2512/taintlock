@@ -65,7 +65,7 @@ pub enum Commands {
     /// Strictly validate taintlock.yaml (and optionally taintlock.lock) and exit non-zero on error.
     Validate(ValidateArgs),
     /// Inspect and decide SIMULATED pending actions held by `run --non-interactive hold`.
-    /// `approve` records the decision only; `resume` appends one SIMULATED mock sink ledger line.
+    /// `approve` records a decision. A successful first `resume` appends one local SIMULATED line.
     /// No external tool is executed.
     Pending(PendingArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
@@ -80,8 +80,8 @@ pub enum Commands {
 pub enum NonInteractiveMode {
     Deny,
     Prompt,
-    /// Refuse in-session (shim exit 75) and persist a SIMULATED pending record for later
-    /// operator review. Only for `taintlock run`; requires --pending-dir.
+    /// Refuse in-session (shim exit 75) and persist a SIMULATED record for review.
+    /// Only for `taintlock run`. Requires --pending-dir and --mock-sink-dir.
     Hold,
 }
 
@@ -120,15 +120,14 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub enable_shims: bool,
 
-    /// Directory for SIMULATED pending records (`--non-interactive hold` only). Must be outside
-    /// the policy workspace and the temporary directory so the confined command cannot write
-    /// decisions.
+    /// Directory for SIMULATED records (`--non-interactive hold` only). Must be outside
+    /// the policy workspace and temporary directory. Kernel write confinement is unverified.
     #[arg(long)]
     pub pending_dir: Option<PathBuf>,
 
     /// Local SIMULATED mock sink directory bound to every held record (`--non-interactive
     /// hold` only). Must be outside the workspace, the temporary directory and the pending
-    /// directory. `resume` appends one line to `mock-sink-ledger.jsonl` inside it.
+    /// directory. A successful first `resume` appends one line to `mock-sink-ledger.jsonl`.
     #[arg(long, alias = "sink-dir")]
     pub mock_sink_dir: Option<PathBuf>,
 
@@ -407,8 +406,8 @@ pub enum PendingSubcommand {
         #[arg(long, alias = "sink-dir")]
         mock_sink_dir: Option<PathBuf>,
     },
-    /// Apply an approved record: re-validate, then append exactly one SIMULATED line to the
-    /// bound mock sink ledger (approved -> completed). Never approves.
+    /// Revalidate an approved record for local SIMULATED delivery. A successful first
+    /// application appends one line to the bound mock sink ledger. Never approves.
     Resume {
         id: String,
         #[arg(long, alias = "pending-store")]

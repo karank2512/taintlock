@@ -284,7 +284,8 @@ pub(crate) fn append_shared(
     Ok(())
 }
 
-/// Verify an entire JSONL audit log file on disk. Fails closed on any tamper, gap, or corruption.
+/// Check internal consistency of the supplied JSONL chain. Without an independent
+/// head or count, a valid prefix can also pass verification.
 pub fn verify_audit_log(path: &Path) -> Result<AuditVerificationReport> {
     let file = File::open(path).map_err(|err| TaintLockError::io(path, err))?;
     let reader = BufReader::new(file);
