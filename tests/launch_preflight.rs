@@ -40,16 +40,85 @@ fn previews_do_not_start_an_agent_or_disclose_forwarded_arguments() {
     assert!(doctor_out.starts_with("policy: valid; "));
     assert!(preview_out.starts_with("wrap dry-run: agent=claude"));
     assert!(preview_out.ends_with(&doctor_out));
+    assert_eq!(doctor_out.lines().count(), 1);
+    assert_eq!(preview_out.lines().count(), 2);
+    assert!(!preview_out.contains("oauth-compat"));
     assert!(!preview_out.contains(ARGUMENT));
     let preview_stderr = String::from_utf8(preview.stderr).unwrap();
     let doctor_stderr = String::from_utf8(doctor.stderr).unwrap();
     for stderr in [preview_stderr, doctor_stderr] {
         assert!(!stderr.contains(ARGUMENT));
+        assert!(!stderr.contains("oauth-compat"));
         assert!(!stderr.contains("fictional-private-name"));
         assert_eq!(stderr.matches("reserved and not enforced").count(), 1);
     }
     assert!(!preview_out.contains("ANTHROPIC_API_KEY"));
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn oauth_previews_warn_without_starting_claude_or_needing_a_writable_home() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempdir().unwrap();
+    let home = folder.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let policy = folder.path().join("policy.yaml");
+    let yaml = include_str!("../profiles/claude-code-oauth.yaml")
+        .replace("claude-code-oauth", "fictional-preview")
+        .replace("~/.claude", "~/fictional-session");
+    fs::write(&policy, yaml).unwrap();
+    let agent = folder.path().join("claude");
+    fs::write(&agent, "#!/bin/sh\nprintf started > child-started\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let preview = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_taintlock"))
+            .args(args)
+            .current_dir(folder.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", folder.path())
+            .output()
+            .unwrap()
+    };
+    let doctor = &["doctor", "--config", "policy.yaml"];
+    let wrap = &[
+        "wrap",
+        "claude",
+        "--config",
+        "policy.yaml",
+        "--dry-run",
+        "--",
+        ARGUMENT,
+    ];
+    let report = preview(doctor);
+    let dry_run = preview(wrap);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(preview(doctor), report);
+    assert_eq!(preview(wrap), dry_run);
+    assert_eq!(report.status, dry_run.status);
+    let text = String::from_utf8(report.stdout).unwrap();
+    let output = String::from_utf8(dry_run.stdout).unwrap();
+    assert!(text.starts_with("policy: valid (YAML/schema only); "));
+    assert!(
+        text.contains("warning: oauth-compat does not verify live first-party subscription OAuth")
+    );
+    assert!(text.contains("A cached session may work, but local sign-in does not prove"));
+    assert!(text.contains("full auth lifecycle (fresh login and token renewal) is unsupported"));
+    assert!(text.contains("No credentials or accounts checked"));
+    assert!(text.contains(
+        "Supported offline: policy validation, read-only pending review and audit verify"
+    ));
+    assert!(output.starts_with("wrap dry-run: agent=claude"));
+    assert!(output.ends_with(&text));
+    assert!(!output.contains(ARGUMENT));
+    assert!(!String::from_utf8(dry_run.stderr)
+        .unwrap()
+        .contains(ARGUMENT));
+    assert!(!folder.path().join("child-started").exists());
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
 }
 
 #[test]
