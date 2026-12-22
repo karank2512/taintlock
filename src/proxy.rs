@@ -1447,7 +1447,7 @@ fn parse_http_proxy_url(target: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 
-// Audit each new redaction before releasing the associated header or chunk.
+// When configured, audit newly seen secret names before releasing the header or chunk.
 struct ResponseAudit<'a> {
     audit: Option<(&'a ProxyState, &'a str)>,
     names: Vec<String>,

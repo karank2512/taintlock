@@ -1,23 +1,22 @@
 //! Local pending-approval workflow for `taintlock run --non-interactive hold`.
 //!
-//! SIMULATED / MOCK ONLY. A held Tier 1 shell action is refused in-session exactly like a
-//! denial (the confined child never runs the real tool), and an inspectable record is
-//! persisted in a pending directory OUTSIDE the policy workspace and the session temporary
-//! root, where the confined child cannot write. After the session, a local operator may
-//! inspect the record and then decide:
+//! SIMULATED / MOCK ONLY. A held Tier 1 shell action is refused by the shim. The pending
+//! store and mock sink must be separate from each other, the workspace and the temporary
+//! root. These placement checks do not establish kernel write confinement. After the
+//! session, a local operator can inspect the record and decide how to proceed.
 //!
 //! * `approve` validates the exact proposal hash and records the decision only
 //!   (`pending -> approved`). It never invokes the mock sink.
-//! * `resume` requires `approved`, re-validates the decision, proposal integrity, current
-//!   workspace digest, deadline, replacement status and the bound mock sink root, claims the
-//!   single effect with an exclusive file, appends exactly one canonical JSONL line labelled
-//!   `SIMULATED` to `<mock-sink-dir>/mock-sink-ledger.jsonl`, then records `completed`.
+//! * On first application, `resume` checks approval, proposal integrity, workspace
+//!   digest, deadline, replacement status and sink binding before claiming the effect.
+//!   Success writes one `SIMULATED` line to `<mock-sink-dir>/mock-sink-ledger.jsonl`
+//!   and records completion. Later calls can reconcile an existing claim.
 //! * `refuse` and `cancel` close the record with no effect, ever.
 //!
-//! Deduplication happens before the sink is invoked: the effect claim (`effect.json`) is
-//! published with an exclusive hard link, which fails if it already exists, so at most one
-//! process ever appends. The ledger itself is never deduplicated, so an independent checker
-//! can count every line to prove exactly one call. No tool is executed and nothing is sent.
+//! An exclusive effect claim coordinates concurrent resumes for a record. A failed open
+//! can release the claim. An ambiguous append leaves the outcome unknown. The ledger
+//! retains every line. Review checks the matching line and receipts for local completion.
+//! The mock sink executes no tool and sends nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -116,7 +115,7 @@ fn rfc3339_ms(ms: u64) -> String {
 /// Record states. Derived only from which files exist in the record directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingState {
-    /// Proposal written but the hold was never committed (audit not confirmed). Never actionable.
+    /// Proposal without a commit marker. It cannot be approved while staged.
     Staged,
     Pending,
     Approved,
@@ -251,9 +250,9 @@ impl PendingOutcome {
     }
 }
 
-/// Refuse pending decisions when called from inside a supervised session.
-/// Defense in depth only; the boundary is that the pending store and mock sink sit outside
-/// every path the confined child may write (workspace and session temporary root).
+/// Refuse pending decisions when session environment markers are present.
+/// This is a defense-in-depth check. Directory placement does not establish
+/// kernel write confinement of the pending store or mock sink.
 pub fn refuse_inside_session<F: Fn(&str) -> Option<OsString>>(lookup: F) -> Result<()> {
     if IN_SESSION_ENV_VARS
         .iter()
@@ -304,8 +303,8 @@ pub fn ensure_outside_workspace(dir: &Path, workspace: &Path, what: &str) -> Res
     Ok(dir)
 }
 
-/// Enforce that the pending store and mock sink are disjoint from the workspace, from every
-/// temporary root the confined child could write under, and from each other.
+/// Check that store and sink are disjoint from each other, the workspace and
+/// each supplied temporary root.
 pub fn validate_roots(
     store_root: &Path,
     sink_root: &Path,
@@ -2148,8 +2147,8 @@ impl PendingHoldGate {
     }
 
     /// Stage a held shell action (or return the active record for an identical hold).
-    /// A staged record is not actionable until [`PendingHoldGate::commit`] runs after the
-    /// audit append succeeds.
+    /// A staged record needs a successful [`PendingHoldGate::commit`] to become actionable.
+    /// The IPC caller checks the audit result first when logging is configured.
     pub fn create_held(
         &self,
         session_id: &str,
@@ -2343,8 +2342,8 @@ impl PendingHoldGate {
         })
     }
 
-    /// Make a staged hold actionable after its audit record was appended, then close the
-    /// record it replaces (if any) as `changed` with `superseded_by`.
+    /// Publish the commit for a staged hold after the caller checks auditing.
+    /// Marking a superseded record as changed is best effort.
     pub fn commit(&self, pending_id: &str) -> Result<()> {
         let record = self.store.load(pending_id)?;
         let proposal = record
@@ -2384,8 +2383,7 @@ impl PendingHoldGate {
         Ok(())
     }
 
-    /// Fail-closed cleanup when the hold could not be audited or committed: the staged record
-    /// becomes `cancelled` so it can never be approved.
+    /// Attempt to cancel a staged hold after an audit or commit failure.
     pub fn void_unaudited(&self, pending_id: &str) -> Result<()> {
         let record = self.store.load(pending_id)?;
         let now = self.clock.now_unix_ms();

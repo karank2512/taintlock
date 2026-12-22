@@ -55,7 +55,7 @@ impl SandboxSpec {
                 deny_read.push(resolved);
             }
         }
-        // Vaulted .env files must never be readable by the confined child.
+        // Seatbelt uses this deny list. Landlock grants the whole workspace.
         for secret in &cfg.secrets {
             if let SecretSource::EnvFile { path, .. } = &secret.source {
                 let expanded = expand_path(path, base_dir, &home_canon);
@@ -100,18 +100,16 @@ impl SandboxSpec {
     }
 }
 
-/// Generate a macOS Seatbelt (SBPL v1) profile enforcing:
-/// * Outbound network denied except `localhost:<proxy_port>` and the supervisor IPC Unix socket.
-/// * File writes denied outside `$WORKSPACE`, `$TMPDIR`, and standard TTY/null devices.
-/// * Explicit credential read denials (`~/.ssh`, `~/.aws`, vaulted `.env`, etc.) and
-///   persistence write denials (`.git/hooks`, shell profiles, `LaunchAgents`) placed last
-///   so Seatbelt's last-match-wins precedence always denies them.
+/// Generate macOS Seatbelt rules for outbound connections and file access.
+/// Allow the local proxy and IPC socket for outbound connections. Emit write
+/// allows for the workspace, temporary directory and selected devices, then
+/// apply configured write denials and credential read/write denials.
 pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> String {
     let mut sb = String::new();
     sb.push_str("(version 1)\n");
     sb.push_str("(allow default)\n");
 
-    // Network confinement: force all egress through the local proxy + supervisor UDS.
+    // Allow outbound connections to the proxy endpoint and supervisor socket.
     sb.push_str("(deny network-outbound)\n");
     sb.push_str(&format!(
         "(allow network-outbound (remote ip \"localhost:{}\"))\n",
@@ -231,8 +229,8 @@ pub fn prepare_sandboxed_command(
     }
 }
 
-/// Apply Linux Landlock filesystem (ABI v1+) and TCP port (ABI v4, Linux 6.7+) rules to the
-/// current process, then `exec` the target command in 100% safe Rust.
+/// Request Landlock ABI v4 filesystem and network rights, then exec the command
+/// after full or partial enforcement. Reject an unenforced ruleset.
 #[cfg(target_os = "linux")]
 pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -324,7 +322,7 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
         }
     }
 
-    // Narrow OAuth compatibility read paths (only populated in oauth-compat mode).
+    // Request read access to configured paths in oauth-compat mode.
     for oauth_path in &spec.allow_oauth_paths {
         if oauth_path.exists() {
             if let Ok(fd) = PathFd::new(oauth_path) {
@@ -341,7 +339,8 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
         }
     }
 
-    // Read/write access strictly for $WORKSPACE and ephemeral $TMPDIR (which also hosts IPC UDS).
+    // Grant workspace and session tmpdir access without per-path deny exceptions.
+    // Selected devices receive separate write grants above.
     for rw_dir in [&spec.workspace, &spec.tmpdir] {
         let fd = PathFd::new(rw_dir).map_err(|err| {
             TaintLockError::Sandbox(format!(
@@ -361,7 +360,7 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
             })?;
     }
 
-    // Landlock ABI v4 TCP connect allowlist: local supervisor proxy port only.
+    // Request TCP connect access by proxy port number, without an address filter.
     ruleset = ruleset
         .add_rule(NetPort::new(spec.proxy_port, AccessNet::ConnectTcp))
         .map_err(|err| {

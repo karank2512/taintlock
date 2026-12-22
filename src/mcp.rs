@@ -149,9 +149,9 @@ enum PendingCall {
     Other,
 }
 
-/// Universal transparent JSON-RPC 2.0 `stdio` MCP proxy enforcing canonical SHA-256
-/// `tools/list` pinning, immediate process-group `SIGKILL` on rug-pull drift, and
-/// cross-surface taint propagation over the supervisor's Unix domain socket IPC.
+/// JSON-RPC stdio proxy with canonical `tools/list` pinning. On detected rug pulls,
+/// attempt process-group termination. Shared taint tracking uses supervisor IPC
+/// when configured.
 pub struct McpProxy;
 
 impl McpProxy {
@@ -401,7 +401,7 @@ impl McpProxy {
             }
         }
 
-        // Ensure child is cleanly reaped when streams close.
+        // Wait briefly for the child and attempt termination on timeout.
         let wait_res = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
         if wait_res.is_err() {
             let _ = kill_child_process_group(&mut child, child_pid).await;
@@ -887,8 +887,7 @@ fn spawn_mcp_child(cmd_vec: &[String]) -> Result<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
-    // Place the child and any grandchildren in their own dedicated process group
-    // so SIGKILL terminates the entire process group deterministically.
+    // On Unix, start the child in a new group for group-directed signals.
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -902,8 +901,8 @@ fn spawn_mcp_child(cmd_vec: &[String]) -> Result<Child> {
     })
 }
 
-/// Immediately terminate the child MCP server and its entire process group using SIGKILL,
-/// returning elapsed termination latency in milliseconds.
+/// Attempt to kill the Unix process group and direct child, then wait with a timeout.
+/// Return elapsed milliseconds for the attempt.
 async fn kill_child_process_group(child: &mut Child, child_pid: Option<u32>) -> u64 {
     let start = Instant::now();
 
@@ -923,7 +922,7 @@ async fn kill_child_process_group(child: &mut Child, child_pid: Option<u32>) -> 
             .status();
     }
 
-    // Also send SIGKILL directly to the child handle and reap it immediately.
+    // Request direct child termination and wait up to the reap timeout.
     let _ = child.start_kill();
     let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
 
