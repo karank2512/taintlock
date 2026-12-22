@@ -42,6 +42,8 @@ use crate::taint::{
 };
 use crate::timeutil::format_unix_rfc3339;
 
+pub(crate) mod review;
+
 pub const PENDING_SCHEMA: &str = "taintlock.pending.v2";
 pub const COMMIT_SCHEMA: &str = "taintlock.pending-commit.v2";
 pub const DECISION_SCHEMA: &str = "taintlock.pending-decision.v2";

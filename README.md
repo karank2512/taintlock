@@ -107,6 +107,7 @@ taintlock run --config taintlock.yaml --non-interactive hold \
   --enable-shims -- <command>                                  # shim exit 75 = held
 taintlock pending list --pending-dir ../pending
 taintlock pending show <ID> --pending-dir ../pending            # exact argv, deadline, bindings, edits
+taintlock pending review --pending-store ../pending --latest --workspace . --audit audit.jsonl
 taintlock pending approve <ID> --pending-dir ../pending \
   --proposal-sha256 <hash from show> --mock-sink-dir ../mock-sink  # decision only, 0 sink calls
 taintlock pending resume <ID> --pending-dir ../pending --mock-sink-dir ../mock-sink  # 1 ledger line
@@ -114,6 +115,14 @@ taintlock pending refuse <ID> --pending-dir ../pending          # or: cancel
 taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger line, never deduplicated
 ```
 
+* Read-only `review` selects the newest creation time (ties by largest ID), or
+  `--id <ID>`. Filter by `--session <SESSION>` and/or `--window-minutes <N>`.
+  Use `--format json` for structured output. The recorded edit summary covers
+  session start through hold. Optional `--workspace` checks the whole scoped digest
+  for later drift. Optional `--audit` verifies the bound chain and links the hold
+  only. An applied result requires a matching local ledger line and receipt.
+  Unknown evidence never proves delivery. Review takes no locks and is a snapshot
+  of local records that may change concurrently.
 * The pending and mock sink directories must be outside the policy workspace, outside
   the temporary directory, and separate from each other. This is checked at `run` and
   on every `pending` subcommand. The canonical sink root is bound into the record at

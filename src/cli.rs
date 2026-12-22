@@ -321,6 +321,30 @@ pub struct PendingArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PendingSubcommand {
+    /// Review one SIMULATED hold and its evidence without changing any records.
+    Review {
+        #[arg(long, alias = "pending-dir")]
+        pending_store: PathBuf,
+        #[arg(long, conflicts_with = "latest")]
+        id: Option<String>,
+        /// Newest matching hold by creation time (default).
+        #[arg(long)]
+        latest: bool,
+        /// Restrict selection to this session.
+        #[arg(long, alias = "session-id")]
+        session: Option<String>,
+        /// Restrict selection to holds created in the last N minutes.
+        #[arg(long)]
+        window_minutes: Option<u64>,
+        /// Check current drift only at the recorded workspace root.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Verify the chain and look for the matching hold.
+        #[arg(long)]
+        audit: Option<PathBuf>,
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
     /// List SIMULATED pending records and their states (read-only).
     List {
         #[arg(long)]
@@ -826,6 +850,33 @@ fn handle_pending_inner(args: PendingArgs) -> Result<u8> {
         }
     }
     match args.action {
+        PendingSubcommand::Review {
+            pending_store,
+            id,
+            session,
+            window_minutes,
+            workspace,
+            audit,
+            format,
+            ..
+        } => {
+            let store = PendingStore::open(&pending_store)?;
+            let review = pending_flow::review::read(
+                &store,
+                id.as_deref(),
+                session.as_deref(),
+                window_minutes,
+                workspace.as_deref(),
+                audit.as_deref(),
+                &operator(&clock, &tmp_root, None),
+            )?;
+            if format == "json" {
+                print_json(&review)?;
+            } else {
+                pending_flow::review::print_text(&review);
+            }
+            Ok(0)
+        }
         PendingSubcommand::List {
             pending_dir,
             mock_sink_dir,
