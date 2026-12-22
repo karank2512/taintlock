@@ -1,5 +1,10 @@
+use nix::fcntl::{flock, FlockArg};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawFd,
+};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -88,7 +93,9 @@ pub struct AuditVerificationReport {
 /// On open, any existing file is fully verified before new records may be appended.
 pub struct AuditLogger {
     path: PathBuf,
-    file: File,
+    identity: (u64, u64),
+    verified_len: u64,
+    failed: bool,
     next_seq: u64,
     last_hash: String,
 }
@@ -102,28 +109,67 @@ impl AuditLogger {
             }
         }
 
-        let (next_seq, last_hash) = if path.exists() {
-            let report = verify_audit_log(&path)?;
-            let tail = report
-                .head_hash
-                .unwrap_or_else(|| GENESIS_PREV_HASH.to_string());
-            (report.record_count, tail)
-        } else {
-            (0, GENESIS_PREV_HASH.to_string())
-        };
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|err| TaintLockError::io(&path, err))?;
-
-        Ok(Self {
+        let mut file = locked_file(&path, true)?;
+        let meta = file.metadata().map_err(|e| TaintLockError::io(&path, e))?;
+        let mut logger = Self {
             path,
-            file,
-            next_seq,
-            last_hash,
-        })
+            identity: (meta.dev(), meta.ino()),
+            verified_len: 0,
+            failed: false,
+            next_seq: 0,
+            last_hash: GENESIS_PREV_HASH.into(),
+        };
+        logger.refresh(&mut file)?;
+        Ok(logger)
+    }
+
+    fn check_identity(&self) -> Result<()> {
+        let meta =
+            fs::symlink_metadata(&self.path).map_err(|e| TaintLockError::io(&self.path, e))?;
+        if !meta.is_file() || (meta.dev(), meta.ino()) != self.identity {
+            return Err(self.chain_error("audit path changed"));
+        }
+        Ok(())
+    }
+
+    fn chain_error(&self, reason: &str) -> TaintLockError {
+        TaintLockError::AuditChainBroken {
+            line: self.next_seq as usize + 1,
+            reason: reason.into(),
+        }
+    }
+
+    // Verify the prefix too: length alone cannot detect same-size edits.
+    fn refresh(&mut self, file: &mut File) -> Result<()> {
+        self.check_identity()?;
+        let meta = file.metadata().map_err(TaintLockError::io_no_path)?;
+        if (meta.dev(), meta.ino()) != self.identity || meta.len() < self.verified_len {
+            return Err(self.chain_error("audit file replaced or truncated"));
+        }
+        if meta.len() > 0 {
+            file.seek(SeekFrom::End(-1))
+                .map_err(TaintLockError::io_no_path)?;
+            let mut end = [0];
+            file.read_exact(&mut end)
+                .map_err(TaintLockError::io_no_path)?;
+            if end != [b'\n'] {
+                return Err(self.chain_error("incomplete audit line"));
+            }
+            file.rewind().map_err(TaintLockError::io_no_path)?;
+        }
+        let mut anchored = self.next_seq == 0;
+        let report = scan_audit_reader(BufReader::new(file), |r| {
+            if r.seq + 1 == self.next_seq {
+                anchored = r.entry_hash == self.last_hash;
+            }
+        })?;
+        if !anchored {
+            return Err(self.chain_error("verified audit prefix changed"));
+        }
+        self.next_seq = report.record_count;
+        self.last_hash = report.head_hash.unwrap_or_else(|| GENESIS_PREV_HASH.into());
+        self.verified_len = meta.len();
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -140,6 +186,17 @@ impl AuditLogger {
 
     /// Append a single audit event as one canonical JSONL line and sync to disk.
     pub fn append(&mut self, event: AuditEvent) -> Result<AuditRecord> {
+        if self.failed {
+            return Err(self.chain_error("previous audit write failed"));
+        }
+        let result = self.append_locked(event);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn append_locked(&mut self, event: AuditEvent) -> Result<AuditRecord> {
+        let mut file = locked_file(&self.path, false)?;
+        self.refresh(&mut file)?;
         if event.session_id.trim().is_empty() {
             return Err(TaintLockError::AuditFormat {
                 line: (self.next_seq as usize) + 1,
@@ -183,18 +240,48 @@ impl AuditLogger {
             })?;
         let line = canonical_json_string(&serialized_value)?;
 
-        writeln!(self.file, "{}", line).map_err(|err| TaintLockError::io(&self.path, err))?;
-        self.file
-            .flush()
-            .map_err(|err| TaintLockError::io(&self.path, err))?;
-        self.file
-            .sync_data()
-            .map_err(|err| TaintLockError::io(&self.path, err))?;
-
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| TaintLockError::io(&self.path, e))?;
+        self.check_identity()?;
+        self.verified_len += bytes.len() as u64;
         self.next_seq += 1;
         self.last_hash = record.entry_hash.clone();
         Ok(record)
     }
+}
+
+// Each operation owns a distinct open file description. Closing it releases
+// flock on every return path, including errors, and on process exit.
+fn locked_file(path: &Path, create: bool) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| TaintLockError::io(path, e))?;
+    loop {
+        match flock(file.as_raw_fd(), FlockArg::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(TaintLockError::io(path, e.into())),
+        }
+    }
+}
+
+pub(crate) fn append_shared(
+    audit: &std::sync::Mutex<AuditLogger>,
+    event: AuditEvent,
+) -> Result<()> {
+    audit
+        .lock()
+        .map_err(|_| TaintLockError::io_no_path(std::io::Error::other("audit lock poisoned")))?
+        .append(event)?;
+    Ok(())
 }
 
 /// Verify an entire JSONL audit log file on disk. Fails closed on any tamper, gap, or corruption.

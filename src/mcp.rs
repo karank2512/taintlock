@@ -261,7 +261,7 @@ impl McpProxy {
                         continue;
                     }
                     if let Some(stdin) = child_stdin.as_mut() {
-                        handle_client_message(
+                        if let Err(err) = handle_client_message(
                             trimmed,
                             &server_cfg,
                             &options,
@@ -269,7 +269,10 @@ impl McpProxy {
                             stdin,
                             &mut client_out,
                         )
-                        .await?;
+                        .await {
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(err);
+                        }
                     }
                 }
 
@@ -295,7 +298,7 @@ impl McpProxy {
                             OwaspTag::Asi04,
                             AuditDecision::Kill,
                             json!({"server": options.server_name, "kill_ms": kill_ms}),
-                        );
+                        )?;
                         return Err(TaintLockError::Mcp(
                             "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
                         ));
@@ -332,7 +335,7 @@ impl McpProxy {
                                     "actual_sha256": actual,
                                     "kill_ms": kill_ms
                                 }),
-                            );
+                            )?;
                             let err_data = json!({
                                 "owasp": "ASI04",
                                 "server": options.server_name,
@@ -379,7 +382,7 @@ impl McpProxy {
                                     "reason": reason,
                                     "kill_ms": kill_ms
                                 }),
-                            );
+                            )?;
                             let _ = write_jsonrpc_error(
                                 &mut client_out,
                                 raw_id,
@@ -538,7 +541,7 @@ where
                                 "tool": tool_name,
                                 "reason": reason
                             }),
-                        );
+                        )?;
                         if let Some(id) = raw_id {
                             write_jsonrpc_error(
                                 client_out,
@@ -617,7 +620,7 @@ where
             return Ok(());
         }
 
-        let outbound = maybe_scrub_line(raw_line, options);
+        let outbound = maybe_scrub_line(raw_line, options)?;
         write_raw_line(client_out, &outbound).await?;
         return Ok(());
     }
@@ -680,7 +683,7 @@ where
                         "tool": tool_name,
                         "source": source_desc
                     }),
-                );
+                )?;
                 if let Some(ipc) = &options.ipc_client {
                     let resp = ipc
                         .mark_untrusted(AuditSurface::Mcp, source_desc)
@@ -699,11 +702,11 @@ where
                     }
                 }
             }
-            let outbound = maybe_scrub_line(raw_line, options);
+            let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
         Some(PendingCall::Other) | None => {
-            let outbound = maybe_scrub_line(raw_line, options);
+            let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
     }
@@ -747,7 +750,7 @@ async fn verify_tools_list_response_or_violate(
                         "tool_count": tools.len(),
                         "trigger": trigger
                     }),
-                );
+                )?;
                 Ok(())
             }
             Err(TaintLockError::LockfileMismatch {
@@ -817,7 +820,7 @@ async fn verify_tools_list_response_or_violate(
                 "tool_count": tools.len(),
                 "tools_sha256": digest
             }),
-        );
+        )?;
         Ok(())
     } else {
         Err(ChildViolation::RugPull {
@@ -927,7 +930,7 @@ async fn kill_child_process_group(child: &mut Child, child_pid: Option<u32>) -> 
     start.elapsed().as_millis() as u64
 }
 
-fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> String {
+fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> Result<String> {
     if let Some(scrubber) = &options.scrubber {
         let (scrubbed, hits) = scrubber.scrub_str(raw_line);
         if !hits.is_empty() {
@@ -937,11 +940,11 @@ fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> String {
                 OwaspTag::Asi02,
                 AuditDecision::Allow,
                 json!({"server": options.server_name, "redacted_secrets": hits}),
-            );
+            )?;
         }
-        scrubbed
+        Ok(scrubbed)
     } else {
-        raw_line.to_string()
+        Ok(raw_line.to_string())
     }
 }
 
@@ -997,10 +1000,11 @@ fn record_audit(
     owasp_tag: OwaspTag,
     decision: AuditDecision,
     details: Value,
-) {
+) -> Result<()> {
     if let Some(audit) = &options.audit {
-        if let Ok(mut guard) = audit.lock() {
-            let _ = guard.append(AuditEvent {
+        crate::audit::append_shared(
+            audit,
+            AuditEvent {
                 session_id: options.session_id.clone(),
                 surface: AuditSurface::Mcp,
                 event_type: event_type.to_string(),
@@ -1008,7 +1012,8 @@ fn record_audit(
                 decision,
                 details,
                 timestamp: None,
-            });
-        }
+            },
+        )?;
     }
+    Ok(())
 }

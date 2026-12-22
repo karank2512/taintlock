@@ -151,10 +151,11 @@ impl IpcState {
         owasp_tag: OwaspTag,
         decision: AuditDecision,
         details: serde_json::Value,
-    ) {
+    ) -> Result<()> {
         if let Some(audit) = &self.audit {
-            if let Ok(mut guard) = audit.lock() {
-                let _ = guard.append(AuditEvent {
+            crate::audit::append_shared(
+                audit,
+                AuditEvent {
                     session_id: self.session_id.clone(),
                     surface,
                     event_type: event_type.to_string(),
@@ -162,37 +163,10 @@ impl IpcState {
                     decision,
                     details,
                     timestamp: None,
-                });
-            }
+                },
+            )?;
         }
-    }
-
-    /// Append an audit record and report whether it was written (true when no log is configured).
-    fn try_record_audit(
-        &self,
-        surface: AuditSurface,
-        event_type: &str,
-        owasp_tag: OwaspTag,
-        decision: AuditDecision,
-        details: serde_json::Value,
-    ) -> bool {
-        let Some(audit) = &self.audit else {
-            return true;
-        };
-        let Ok(mut guard) = audit.lock() else {
-            return false;
-        };
-        guard
-            .append(AuditEvent {
-                session_id: self.session_id.clone(),
-                surface,
-                event_type: event_type.to_string(),
-                owasp_tag,
-                decision,
-                details,
-                timestamp: None,
-            })
-            .is_ok()
+        Ok(())
     }
 
     fn deny_response(
@@ -201,19 +175,24 @@ impl IpcState {
         action_sha256: String,
         reason: String,
     ) -> IpcResponse {
-        self.record_audit(
-            action.surface,
-            "taint_sink_denied",
-            OwaspTag::Asi01,
-            AuditDecision::Deny,
-            json!({
-                "target": action.target,
-                "method": action.method,
-                "path": action.path,
-                "action_sha256": action_sha256,
-                "reason": reason
-            }),
-        );
+        if self
+            .record_audit(
+                action.surface,
+                "taint_sink_denied",
+                OwaspTag::Asi01,
+                AuditDecision::Deny,
+                json!({
+                    "target": action.target,
+                    "method": action.method,
+                    "path": action.path,
+                    "action_sha256": action_sha256,
+                    "reason": reason
+                }),
+            )
+            .is_err()
+        {
+            return IpcResponse::err(503, "audit unavailable");
+        }
         IpcResponse {
             status: 403,
             allowed: Some(false),
@@ -253,7 +232,7 @@ impl IpcState {
                     )
                 }
             };
-        let audited = self.try_record_audit(
+        let audited = self.record_audit(
             action.surface,
             crate::pending::HELD_EVENT_TYPE,
             OwaspTag::Asi01,
@@ -271,7 +250,8 @@ impl IpcState {
             }),
         );
         // The hold becomes actionable only after its audit record is appended (commit).
-        let committed = audited && (receipt.duplicate || hold.commit(&receipt.pending_id).is_ok());
+        let committed =
+            audited.is_ok() && (receipt.duplicate || hold.commit(&receipt.pending_id).is_ok());
         if !committed {
             if !receipt.duplicate {
                 let _ = hold.void_unaudited(&receipt.pending_id);
@@ -410,13 +390,18 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
     if req.token.is_empty()
         || !constant_time_eq(req.token.as_bytes(), state.client_token.as_bytes())
     {
-        state.record_audit(
-            AuditSurface::Supervisor,
-            "ipc_auth_denied",
-            OwaspTag::Asi01,
-            AuditDecision::Deny,
-            json!({"reason": "invalid or missing IPC session token"}),
-        );
+        if state
+            .record_audit(
+                AuditSurface::Supervisor,
+                "ipc_auth_denied",
+                OwaspTag::Asi01,
+                AuditDecision::Deny,
+                json!({"reason": "invalid or missing IPC session token"}),
+            )
+            .is_err()
+        {
+            return IpcResponse::err(503, "audit unavailable");
+        }
         return IpcResponse::err(403, "invalid or missing IPC session token");
     }
 
@@ -427,13 +412,18 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                 return IpcResponse::err(400, "source must not be empty");
             }
             state.taint.mark_untrusted_read(surface, source.clone());
-            state.record_audit(
-                surface,
-                "taint_marked_untrusted",
-                OwaspTag::None,
-                AuditDecision::Info,
-                json!({"source": source}),
-            );
+            if state
+                .record_audit(
+                    surface,
+                    "taint_marked_untrusted",
+                    OwaspTag::None,
+                    AuditDecision::Info,
+                    json!({"source": source}),
+                )
+                .is_err()
+            {
+                return IpcResponse::err(503, "audit unavailable");
+            }
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
         IpcOp::MarkSensitive { surface, source } => {
@@ -441,13 +431,18 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                 return IpcResponse::err(400, "source must not be empty");
             }
             state.taint.mark_sensitive_read(surface, source.clone());
-            state.record_audit(
-                surface,
-                "taint_marked_sensitive",
-                OwaspTag::None,
-                AuditDecision::Info,
-                json!({"source": source}),
-            );
+            if state
+                .record_audit(
+                    surface,
+                    "taint_marked_sensitive",
+                    OwaspTag::None,
+                    AuditDecision::Info,
+                    json!({"source": source}),
+                )
+                .is_err()
+            {
+                return IpcResponse::err(503, "audit unavailable");
+            }
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
         IpcOp::CheckSink { action, argv } => {
@@ -465,31 +460,40 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                     cleared_taint,
                     action_sha256,
                 }) => {
-                    if cleared_taint {
-                        state.record_audit(
-                            AuditSurface::Supervisor,
-                            "taint_cleared_by_human",
+                    if cleared_taint
+                        && state
+                            .record_audit(
+                                AuditSurface::Supervisor,
+                                "taint_cleared_by_human",
+                                OwaspTag::None,
+                                AuditDecision::Allow,
+                                json!({"action_sha256": action_sha256}),
+                            )
+                            .is_err()
+                    {
+                        return IpcResponse::err(503, "audit unavailable");
+                    }
+                    if state
+                        .record_audit(
+                            action.surface,
+                            if via_approval {
+                                "taint_sink_approved_once"
+                            } else {
+                                "taint_sink_allowed"
+                            },
                             OwaspTag::None,
                             AuditDecision::Allow,
-                            json!({"action_sha256": action_sha256}),
-                        );
+                            json!({
+                                "target": action.target,
+                                "method": action.method,
+                                "path": action.path,
+                                "action_sha256": action_sha256
+                            }),
+                        )
+                        .is_err()
+                    {
+                        return IpcResponse::err(503, "audit unavailable");
                     }
-                    state.record_audit(
-                        action.surface,
-                        if via_approval {
-                            "taint_sink_approved_once"
-                        } else {
-                            "taint_sink_allowed"
-                        },
-                        OwaspTag::None,
-                        AuditDecision::Allow,
-                        json!({
-                            "target": action.target,
-                            "method": action.method,
-                            "path": action.path,
-                            "action_sha256": action_sha256
-                        }),
-                    );
                     IpcResponse {
                         status: 200,
                         allowed: Some(true),
@@ -523,23 +527,33 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
                 Ok(()) => {
-                    state.record_audit(
-                        AuditSurface::Supervisor,
-                        "taint_cleared_by_admin",
-                        OwaspTag::None,
-                        AuditDecision::Allow,
-                        json!({"via": "ipc_admin_nonce"}),
-                    );
+                    if state
+                        .record_audit(
+                            AuditSurface::Supervisor,
+                            "taint_cleared_by_admin",
+                            OwaspTag::None,
+                            AuditDecision::Allow,
+                            json!({"via": "ipc_admin_nonce"}),
+                        )
+                        .is_err()
+                    {
+                        return IpcResponse::err(503, "audit unavailable");
+                    }
                     IpcResponse::ok_snapshot(state.taint.snapshot())
                 }
                 Err(reason) => {
-                    state.record_audit(
-                        AuditSurface::Supervisor,
-                        "taint_clear_denied",
-                        OwaspTag::Asi01,
-                        AuditDecision::Deny,
-                        json!({"reason": reason}),
-                    );
+                    if state
+                        .record_audit(
+                            AuditSurface::Supervisor,
+                            "taint_clear_denied",
+                            OwaspTag::Asi01,
+                            AuditDecision::Deny,
+                            json!({"reason": reason}),
+                        )
+                        .is_err()
+                    {
+                        return IpcResponse::err(503, "audit unavailable");
+                    }
                     IpcResponse::err(403, reason)
                 }
             }
@@ -644,5 +658,49 @@ impl IpcClient {
 
         serde_json::from_str::<IpcResponse>(&resp_line)
             .map_err(|err| TaintLockError::Ipc(format!("invalid IPC response JSON: {}", err)))
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::config::{AuthMode, Config};
+    use crate::taint::{NonInteractiveDenyGate, SinkKind};
+
+    #[tokio::test]
+    async fn missing_log_denies_clean_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let state = Arc::new(IpcState {
+            client_token: Zeroizing::new("fixture".into()),
+            taint: Arc::new(TaintEngine::new(&cfg).unwrap()),
+            approval_gate: Arc::new(NonInteractiveDenyGate),
+            audit: Some(Arc::new(Mutex::new(AuditLogger::open(&path).unwrap()))),
+            session_id: "fixture".into(),
+        });
+        let req = IpcRequest {
+            token: "fixture".into(),
+            op: IpcOp::CheckSink {
+                action: SinkAction {
+                    surface: AuditSurface::Shell,
+                    kind: SinkKind::ShellNetworkWrite,
+                    target: "fixture.invalid".into(),
+                    method: "fixture".into(),
+                    path: "/".into(),
+                    summary: "fixture".into(),
+                    payload_sha256: None,
+                },
+                argv: None,
+            },
+        };
+        assert_eq!(
+            process_ipc_request(req.clone(), &state).await.allowed,
+            Some(true)
+        );
+        fs::remove_file(path).unwrap();
+        let denied = process_ipc_request(req, &state).await;
+        assert_eq!(denied.status, 503);
+        assert_eq!(denied.allowed, Some(false));
     }
 }

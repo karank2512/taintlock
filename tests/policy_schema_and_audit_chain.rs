@@ -441,3 +441,112 @@ fn audit_logger_writes_verifiable_hash_chain_and_resumes_across_reopen() {
     assert_eq!(report.record_count, 3);
     assert_eq!(report.head_hash, Some(r2.entry_hash));
 }
+
+fn dummy_batch(mut logger: AuditLogger) {
+    for _ in 0..8 {
+        logger
+            .append(sample_event("fixture", OwaspTag::None, AuditDecision::Info))
+            .unwrap();
+    }
+}
+
+fn assert_batch(path: &std::path::Path) {
+    assert_eq!(verify_audit_log(path).unwrap().record_count, 32);
+    for (seq, line) in std::fs::read_to_string(path).unwrap().lines().enumerate() {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"],
+            seq
+        );
+    }
+}
+
+#[test]
+fn concurrent_thread_writers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let logger = AuditLogger::open(&path).unwrap();
+                barrier.wait();
+                dummy_batch(logger);
+            });
+        }
+    });
+    assert_batch(&path);
+}
+
+#[test]
+fn concurrent_process_writers() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "TAINTLOCK_TEST_BATCH_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let logger = AuditLogger::open("shared.jsonl").unwrap();
+        println!("writer ready");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        dummy_batch(logger);
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let mut children: Vec<_> = (0..4)
+        .map(|_| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "concurrent_process_writers",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    // All four processes must observe the same empty chain before any append.
+    for child in &mut children {
+        assert!(BufReader::new(child.stdout.as_mut().unwrap())
+            .lines()
+            .any(|line| line.unwrap().ends_with("writer ready")));
+    }
+    for child in &mut children {
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_batch(&dir.path().join("shared.jsonl"));
+}
+
+#[test]
+fn changed_audit_file_fails_closed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempdir().unwrap();
+    for change in ["truncate", "corrupt", "replace", "partial"] {
+        let path = dir.path().join(change);
+        let mut logger = AuditLogger::open(&path).unwrap();
+        let event = sample_event("fixture", OwaspTag::None, AuditDecision::Info);
+        logger.append(event.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut bytes = std::fs::read(&path).unwrap();
+        match change {
+            "truncate" => bytes.clear(),
+            "corrupt" => bytes[0] = b'!',
+            "replace" => std::fs::rename(&path, dir.path().join("previous")).unwrap(),
+            _ => bytes.extend_from_slice(b"{"),
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(logger.append(event).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    symlink(dir.path().join("truncate"), dir.path().join("alias")).unwrap();
+    assert!(AuditLogger::open(dir.path().join("alias")).is_err());
+}
