@@ -20,7 +20,7 @@ use crate::ca::SessionCa;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::lockfile::sha256_hex;
-use crate::scrubber::SlidingWindowScrubber;
+use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::taint::{
     ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome, SinkKind, TaintEngine,
 };
@@ -28,6 +28,7 @@ use crate::vault::SecretVault;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
+const MAX_INTERIM_RESPONSES: usize = 8;
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_READ_BUF_SIZE: usize = 8 * 1024;
 
@@ -454,18 +455,23 @@ async fn handle_intercepted_https(
     )
     .await?;
 
-    let (status_code, redacted_secrets) =
-        relay_and_scrub_response(upstream_tls, &mut client_stream, &req.method, &state.vault)
-            .await?;
-
-    record_http_taint_effects(
-        &state,
-        "https",
-        host,
+    let (status_code, redacted_secrets) = relay_and_scrub_response(
+        upstream_tls,
+        &mut client_stream,
         &req.method,
-        &req.target,
-        !authorized.injected_secrets.is_empty(),
-    );
+        state.vault.scrub_rules(),
+        || {
+            record_http_taint_effects(
+                &state,
+                "https",
+                host,
+                &req.method,
+                &req.target,
+                !authorized.injected_secrets.is_empty(),
+            )
+        },
+    )
+    .await?;
 
     let owasp_tag = if redacted_secrets.is_empty() {
         OwaspTag::None
@@ -637,8 +643,14 @@ async fn handle_plain_http(
     )
     .await?;
 
-    let _ = relay_and_scrub_response(upstream, &mut client, &req.method, &state.vault).await?;
-    record_http_taint_effects(&state, "http", &host, &req.method, &origin_target, false);
+    relay_and_scrub_response(
+        upstream,
+        &mut client,
+        &req.method,
+        state.vault.scrub_rules(),
+        || record_http_taint_effects(&state, "http", &host, &req.method, &origin_target, false),
+    )
+    .await?;
     Ok(())
 }
 
@@ -754,15 +766,33 @@ fn record_http_taint_effects(
     let Some(taint) = state.taint.as_ref() else {
         return;
     };
+    mark_http_reads(
+        taint,
+        scheme,
+        host,
+        method,
+        target,
+        used_vaulted_secret,
+        |event, details| state.record_audit(event, OwaspTag::None, AuditDecision::Info, details),
+    );
+}
+
+fn mark_http_reads(
+    taint: &TaintEngine,
+    scheme: &str,
+    host: &str,
+    method: &str,
+    target: &str,
+    used_vaulted_secret: bool,
+    audit: impl Fn(&str, serde_json::Value),
+) {
     let path_only = target.split('?').next().unwrap_or(target);
 
     if method == "GET" && !taint.is_trusted_read_host(host) {
         let source = format!("GET {}://{}{}", scheme, host, path_only);
         taint.mark_untrusted_read(AuditSurface::Http, source.clone());
-        state.record_audit(
+        audit(
             "taint_marked_untrusted",
-            OwaspTag::None,
-            AuditDecision::Info,
             json!({"host": host, "method": method, "path": path_only, "source": source}),
         );
     }
@@ -770,10 +800,8 @@ fn record_http_taint_effects(
     if used_vaulted_secret && !taint.is_llm_host(host) {
         let source = format!("{} {}://{}{}", method, scheme, host, path_only);
         taint.mark_sensitive_read(AuditSurface::Http, source.clone());
-        state.record_audit(
+        audit(
             "taint_marked_sensitive",
-            OwaspTag::None,
-            AuditDecision::Info,
             json!({"host": host, "method": method, "path": path_only, "source": source}),
         );
     }
@@ -838,26 +866,26 @@ async fn send_upstream_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn relay_and_scrub_response<R, W>(
-    upstream: R,
+fn is_interim_hop_header(name: &str, headers: &[(String, String)]) -> bool {
+    ["proxy-connection", "te", "trailer", "upgrade"]
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+        || headers.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|field| name.eq_ignore_ascii_case(field.trim()))
+        })
+}
+
+async fn write_response_head<W: AsyncWrite + Unpin>(
     client: &mut W,
-    request_method: &str,
-    vault: &SecretVault,
-) -> Result<(u16, Vec<String>)>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut upstream_reader = BufReader::new(upstream);
-    let resp = read_http_response_head(&mut upstream_reader).await?;
-    let rules = vault.scrub_rules();
-    let mut redacted_secrets = Vec::new();
-
-    let no_body = request_method == "HEAD"
-        || (100..200).contains(&resp.status_code)
-        || resp.status_code == 204
-        || resp.status_code == 304;
-
+    resp: &HttpResponseHead,
+    no_body: bool,
+    rules: &Arc<ScrubRuleSet>,
+    redacted_secrets: &mut Vec<String>,
+) -> Result<(bool, Option<u64>)> {
+    let interim = resp.status_code < 200;
     let mut head_bytes = Vec::with_capacity(512);
     head_bytes
         .extend_from_slice(format!("HTTP/1.1 {} {}\r\n", resp.status_code, resp.reason).as_bytes());
@@ -880,15 +908,21 @@ where
             continue;
         }
 
+        if interim && is_interim_hop_header(name, &resp.headers) {
+            continue;
+        }
+
         let (scrubbed_val, hits) = rules.scrub_str(val);
-        merge_unique(&mut redacted_secrets, hits);
+        merge_unique(redacted_secrets, hits);
         head_bytes.extend_from_slice(name.as_bytes());
         head_bytes.extend_from_slice(b": ");
         head_bytes.extend_from_slice(scrubbed_val.as_bytes());
         head_bytes.extend_from_slice(b"\r\n");
     }
 
-    head_bytes.extend_from_slice(b"Connection: close\r\n");
+    if !interim {
+        head_bytes.extend_from_slice(b"Connection: close\r\n");
+    }
     if !no_body {
         head_bytes.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
@@ -900,9 +934,59 @@ where
         .map_err(TaintLockError::io_no_path)?;
     client.flush().await.map_err(TaintLockError::io_no_path)?;
 
-    if no_body {
-        return Ok((resp.status_code, redacted_secrets));
-    }
+    Ok((is_chunked, content_length))
+}
+
+async fn relay_and_scrub_response<R, W>(
+    upstream: R,
+    client: &mut W,
+    request_method: &str,
+    rules: Arc<ScrubRuleSet>,
+    before_forward: impl FnOnce(),
+) -> Result<(u16, Vec<String>)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut upstream_reader = BufReader::new(upstream);
+    let mut redacted_secrets = Vec::new();
+    let mut interim_count = 0;
+    let mut before_forward = Some(before_forward);
+    let (status_code, is_chunked, content_length) = loop {
+        let resp = read_http_response_head(&mut upstream_reader).await?;
+        let status = resp.status_code;
+        if status == 101 {
+            return Err(TaintLockError::Proxy(
+                "upstream protocol switch forbidden".to_string(),
+            ));
+        }
+        if status < 100 {
+            return Err(TaintLockError::Proxy("invalid upstream status".to_string()));
+        }
+        if status < 200 {
+            if interim_count == MAX_INTERIM_RESPONSES {
+                return Err(TaintLockError::Proxy(
+                    "too many interim responses".to_string(),
+                ));
+            }
+            interim_count += 1;
+        }
+
+        // A head alone can expose data, even if a later read or write fails.
+        if let Some(mark_reads) = before_forward.take() {
+            mark_reads();
+        }
+        let no_body = status < 200 || request_method == "HEAD" || matches!(status, 204 | 304);
+        let (chunked, length) =
+            write_response_head(client, &resp, no_body, &rules, &mut redacted_secrets).await?;
+        if status < 200 {
+            continue;
+        }
+        if no_body {
+            return Ok((status, redacted_secrets));
+        }
+        break (status, chunked, length);
+    };
 
     let mut scrubber = SlidingWindowScrubber::new(rules);
 
@@ -944,7 +1028,7 @@ where
         .map_err(TaintLockError::io_no_path)?;
     client.flush().await.map_err(TaintLockError::io_no_path)?;
 
-    Ok((resp.status_code, redacted_secrets))
+    Ok((status_code, redacted_secrets))
 }
 
 async fn stream_chunked_response<R, W>(
@@ -965,7 +1049,9 @@ where
             .await
             .map_err(TaintLockError::io_no_path)?;
         if n == 0 {
-            break;
+            return Err(TaintLockError::Proxy(
+                "unexpected EOF before upstream zero chunk".to_string(),
+            ));
         }
         let hex_str = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(hex_str, 16)
@@ -978,7 +1064,12 @@ where
                     .read_line(&mut trailer)
                     .await
                     .map_err(TaintLockError::io_no_path)?;
-                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                if tn == 0 {
+                    return Err(TaintLockError::Proxy(
+                        "unexpected EOF before upstream trailer end".to_string(),
+                    ));
+                }
+                if trailer == "\r\n" {
                     break;
                 }
             }
@@ -1034,7 +1125,9 @@ where
             .await
             .map_err(TaintLockError::io_no_path)?;
         if read_n == 0 {
-            break;
+            return Err(TaintLockError::Proxy(
+                "unexpected EOF before declared upstream body length".to_string(),
+            ));
         }
         remaining -= read_n as u64;
         let scrubbed = scrubber.push_chunk(&buf[..read_n]);
@@ -1334,6 +1427,152 @@ fn merge_unique(target: &mut Vec<String>, additions: Vec<String>) {
     for item in additions {
         if !target.contains(&item) {
             target.push(item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    async fn relay(
+        input: &str,
+        before_forward: impl FnOnce(),
+    ) -> (Result<(u16, Vec<String>)>, String) {
+        let (mut source, upstream) = duplex(input.len());
+        source.write_all(input.as_bytes()).await.unwrap();
+        drop(source);
+
+        let (mut client, mut sink) = duplex(1024);
+        let rules = ScrubRuleSet::from_secrets([("MARKER", "fixture-marker")]);
+        let mut output = String::new();
+        let (result, read) = tokio::join!(
+            async {
+                let result = relay_and_scrub_response(
+                    upstream,
+                    &mut client,
+                    "GET",
+                    Arc::new(rules),
+                    before_forward,
+                )
+                .await;
+                drop(client);
+                result
+            },
+            sink.read_to_string(&mut output)
+        );
+        read.unwrap();
+        (result, output)
+    }
+
+    #[tokio::test]
+    async fn interim_103_then_200_forwards_both_scrubs_heads_and_returns_final_status() {
+        let (result, output) = relay(
+            "HTTP/1.1 103 Early Hints\r\nX-Hint: fixture-marker\r\n\
+             Connection: keep-alive, X-Local\r\nKeep-Alive: timeout=5\r\nX-Local: local\r\n\r\n\
+             HTTP/1.1 200 OK\r\nX-Final: fixture-marker\r\nContent-Length: 2\r\n\r\nok",
+            || {},
+        )
+        .await;
+        assert_eq!(result.unwrap(), (200, vec!["MARKER".to_string()]));
+        assert_eq!(
+            output,
+            "HTTP/1.1 103 Early Hints\r\nX-Hint: [REDACTED:MARKER]\r\n\r\n\
+             HTTP/1.1 200 OK\r\nX-Final: [REDACTED:MARKER]\r\nConnection: close\r\n\
+             Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn interim_101_upgrade_is_rejected_fail_closed() {
+        let (result, output) = relay("HTTP/1.1 101 Switching Protocols\r\n\r\n", || {}).await;
+        assert!(matches!(result, Err(TaintLockError::Proxy(_))));
+        assert!(output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn excessive_interim_responses_fail_closed() {
+        let head = "HTTP/1.1 102 Processing\r\n\r\n";
+        let allowed = head.repeat(MAX_INTERIM_RESPONSES);
+        let end = "HTTP/1.1 204 No Content\r\n\r\n";
+        let (result, _) = relay(&format!("{allowed}{end}"), || {}).await;
+        assert_eq!(result.unwrap().0, 204);
+        let (result, output) = relay(&format!("{allowed}{head}{end}"), || {}).await;
+        assert!(matches!(result, Err(TaintLockError::Proxy(_))));
+        assert_eq!(output, allowed);
+    }
+
+    #[tokio::test]
+    async fn truncated_content_length_fails_without_terminal_zero_chunk() {
+        let (result, output) = relay("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", || {}).await;
+        assert!(matches!(result, Err(TaintLockError::Proxy(_))));
+        assert!(output.ends_with("2\r\nab\r\n"));
+        assert!(!output.ends_with("0\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn truncated_chunked_before_zero_chunk_or_trailer_end_fails_without_terminal_zero_chunk()
+    {
+        for body in ["2\r\nab\r\n", "2\r\nab\r\n0\r\n"] {
+            let input = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+            let (result, output) = relay(&input, || {}).await;
+            assert!(matches!(result, Err(TaintLockError::Proxy(_))));
+            assert!(output.ends_with("2\r\nab\r\n"));
+            assert!(!output.contains("0\r\n\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_chunked_and_close_delimited_responses_succeed_normally() {
+        for input in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nab",
+        ] {
+            let (result, output) = relay(input, || {}).await;
+            assert_eq!(result.unwrap().0, 200);
+            assert!(output.ends_with("\r\n\r\n2\r\nab\r\n0\r\n\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_untrusted_response_preserves_taint_accounting() {
+        let config = Config::from_yaml_str(
+            r#"
+version: 1
+profile: {name: fixture, auth_mode: api-key}
+egress: {intercept_hosts: [127.0.0.1]}
+taint:
+  on_untrusted_read:
+    external_write: deny
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: deny
+sandbox: {workspace: ./fixture, deny_read: [./private], deny_write: [./private]}
+audit: {path: ./unused, fail_closed: true}
+"#,
+        )
+        .unwrap();
+        let hints = "HTTP/1.1 103 Early Hints\r\n\r\n";
+        for (input, suffix) in [
+            (hints.to_string(), hints),
+            (
+                format!("{hints}HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"),
+                "2\r\nab\r\n",
+            ),
+        ] {
+            let taint = TaintEngine::new(&config).unwrap();
+            assert!(taint.snapshot().clean);
+            let (result, output) = relay(&input, || {
+                mark_http_reads(&taint, "http", "127.0.0.1", "GET", "/", false, |_, _| {})
+            })
+            .await;
+            assert!(matches!(result, Err(TaintLockError::Proxy(_))));
+            assert!(output.ends_with(suffix));
+            let snapshot = taint.snapshot();
+            assert!(snapshot.untrusted_read);
+            assert_eq!(snapshot.sources.len(), 1);
+            assert_eq!(snapshot.sources[0].source, "GET http://127.0.0.1/");
         }
     }
 }
