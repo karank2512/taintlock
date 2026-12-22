@@ -1,6 +1,11 @@
 # TaintLock
 
-TaintLock is a single-binary, local-only runtime supervisor written in Rust for unmodified AI coding agents (Claude Code, Codex CLI, and MCP `stdio` workflows). It combines secret-blinded TLS egress vaulting, cross-surface session taint tracking, runtime MCP schema pinning, and OS kernel confinement behind one local supervisor process.
+TaintLock is an experimental, local-only runtime supervisor written in Rust. It explores secret-handle TLS egress vaulting, cross-surface session taint tracking, runtime MCP `stdio` schema pinning, local simulated pending-action review, and OS kernel confinement behind one local supervisor process.
+
+> **Current Verification Scope:**
+> * **No live vendor subscription or authenticated model completion is shipped or verified.** Named vendor profiles (`claude`, `codex`) and `wrap --dry-run` previews are offline policy/launch examples, not verified live integrations.
+> * **Simulated pending workflow only:** `taintlock pending` records local decision and state files in the pending store; the only simulated delivery is a local **SIMULATED** JSONL append to the mock sink ledger on successful first `resume` (no external tool execution, live network mutations, or real destination delivery).
+> * **Confinement and audit hardening limits:** Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is **not verified**, standalone Linux host confinement verification remains incomplete, and cross-process audit-file serialization and runtime audit-error propagation hardening are tracked separately.
 
 ## Why TaintLock Exists
 
@@ -13,7 +18,7 @@ Developers running local coding agents face a cross-surface problem: an agent ca
 | `stacklok/toolhive` | Containerized MCP server platform running each MCP server in an isolated container with minimal permissions, per-request identity and access policy enforcement, audit logging, and Kubernetes operator support. |
 | `snyk/agent-scan` | Local discovery and scanning CLI for agent components (agents, MCP servers, and skills) to detect prompt injections, vulnerabilities, and risky configurations. |
 | `Peira-Systems/MCP-Security-Proxy` | Runtime proxy sitting between an MCP client and MCP servers with a `tools/call` plugin pipeline for policy rules, session taint tracking, response scanning, human-in-the-loop approval via LiveView, and tamper-evident audit logs. |
-| **TaintLock** | Single-binary local Rust supervisor combining one shared session taint ledger across MCP `stdio`, selective `HTTPS_PROXY`, and optional session PATH shims with OS kernel confinement (macOS Seatbelt and Linux Landlock), runtime MCP `tools/list` SHA-256 pinning, and bidirectional HTTP/PTY secret scrubbing. |
+| **TaintLock** | Experimental local Rust supervisor combining one shared session taint ledger across MCP `stdio`, selective `HTTPS_PROXY`, and optional session PATH shims with local simulated pending-action review, runtime MCP `tools/list` SHA-256 pinning, bidirectional HTTP/PTY secret scrubbing, and OS kernel confinement (macOS Seatbelt; Linux Landlock host verification incomplete and pending-store write confinement unverified). |
 
 ## How It Works
 
@@ -35,9 +40,27 @@ Developers running local coding agents face a cross-surface problem: an agent ca
                               | HTTPS_PROXY + CA | PTY Redactor + Kernel
                               v                  v Seatbelt / Landlock
 +---------------------------------------------------------------------------+
-| CONFINED AGENT TREE (handles only; no ~/.ssh/~/.aws/.env; proxy-only net) |
+| CONFINED CHILD TREE (handles; configured OS sandbox rules; proxy egress)  |
 +---------------------------------------------------------------------------+
 ```
+
+This diagram shows the local supervisor architecture exercised in offline macOS fixture tests. Configured confinement differs by platform: macOS Seatbelt (`sandbox-exec`) applies a read deny-list (including configured credential paths and vaulted `.env` files), write rules for workspace/`$TMPDIR` plus configured `deny_write` entries, and outbound network rules allowing `localhost:<proxy_port>` and the supervisor IPC socket; Linux Landlock is an allow-list granting read/write to the whole workspace and `$TMPDIR` (without carving out `.env` or `.git/hooks`) and targets TCP `connect` by port on ABI v4 (Linux 6.7+). This diagram does not imply live vendor client verification, verified Seatbelt/Landlock write-confinement of the pending store or mock sink, or verified standalone Linux host Landlock enforcement.
+
+## Platform & Vendor Scope
+
+### Platform Support Matrix
+
+| Platform | Current Status | What Is Verified | Explicit Limits |
+| :--- | :--- | :--- | :--- |
+| **macOS (`arm64` / Apple Silicon)** | Local offline tests & private fixture trials only *(not a general public production release)* | Local offline defensive test suite, deterministic offline fixture harnesses, and the simulated local pending-action review workflow. | Seatbelt write-confinement of the pending store and simulated mock sink is **not verified**; local `SIMULATED` JSONL mock sink only; no live vendor subscription or authenticated model completion is verified. |
+| **Linux (`x86_64`)** | Hosted CI checks only *(standalone package & live host confinement unverified)* | Hosted `ubuntu-latest` CI defensive unit and policy/schema tests pass on pull request commits. | Standalone Linux package verification and live host Landlock confinement verification remain incomplete/unverified. Do not assume universal Linux support or verified Landlock enforcement on arbitrary distributions or kernels. |
+| **Windows** | **Roadmap only — NOT supported** | None. | Requires a separate future confinement design and independent verification (explicitly **not** a POSIX shell-script port). |
+
+### Vendor, Auth & Native Interface Boundaries
+
+* **No live vendor integration verified:** No live vendor subscription or authenticated model completion is shipped or verified in this repository.
+* **First-party Claude Code OAuth (`oauth-compat`):** Experimental and **unsupported for live fresh login and token renewal** inside TaintLock's current read-only confinement and minimal host allowlist. Local signed-in status alone does not establish live wrapped compatibility; alongside host prerequisite reporting, `taintlock doctor` and `taintlock wrap --dry-run` perform YAML/schema policy validation only for `oauth-compat` and emit an explicit warning without checking credentials or accounts.
+* **Documented native vendor hook/approval interfaces (e.g., Codex CLI, Antigravity CLI):** Subject to strict documented limits — user/workspace hooks and permission callbacks have fail-open failure modes (timeouts, errors, malformed output, or silence may allow continuation), local hook observation alone does not prove vendor-side enforcement, and **no live vendor adapter ships in this repository**.
 
 ## Quickstart
 
@@ -47,7 +70,7 @@ Requires Rust 1.85+ (`cargo`).
 # Build and run the full test suite
 timeout 300 cargo test
 
-# Generate a strict starter policy (api-key, oauth-compat, or codex-cli)
+# Generate a strict starter policy (api-key, experimental oauth-compat, or codex-cli offline template)
 cargo run -- init --profile api-key --output taintlock.yaml
 
 # Strictly validate policy and optional MCP lockfile
@@ -56,13 +79,13 @@ cargo run -- validate --config taintlock.yaml
 # Run static pre-flight checks on a repository before opening an agent
 cargo run -- check-repo --path .
 
-# Wrap an unmodified command inside kernel confinement + TLS vault + PTY redactor
+# Run a local command inside the supervisor (local fixture workflow; see Platform & Vendor Scope for limits)
 cargo run -- run --config taintlock.yaml -- sh -c 'git status'
 
-# Check the policy and host prerequisites without launching an agent
+# Check the policy and host prerequisites without launching a command
 cargo run -- doctor --config taintlock.yaml
 
-# Ergonomic agent wrappers (use --dry-run to inspect the launch plan)
+# Offline launch-plan previews only (checks policy/host prerequisites; does not launch or verify live vendor clients)
 cargo run -- wrap claude --config profiles/claude-code-apikey.yaml --dry-run
 cargo run -- wrap codex --config profiles/codex-cli.yaml --dry-run
 
@@ -74,18 +97,26 @@ cargo run -- mcp-wrap --file .mcp.json --rollback
 cargo run -- audit verify .taintlock/audit.jsonl
 ```
 
-`doctor` and `wrap --dry-run` report prerequisites, not active protection.
+`doctor` and `wrap --dry-run` report offline prerequisites only, not active protection
+or live vendor compatibility.
 On macOS they check whether the system sandbox launcher exists. On Linux the
 existing launcher checks Landlock before starting the target, after supervisor
 setup. Support may be partial. A host prerequisite check cannot confirm that
 confinement will activate.
+For `oauth-compat` policies, beyond that host prerequisite report, `doctor` and
+`wrap --dry-run` perform YAML/schema policy validation only—they do not validate
+auth state—and emit an explicit warning that live first-party subscription OAuth
+(fresh login and token renewal) is unsupported under current confinement and that no
+credentials or accounts are checked.
 The preview does not print forwarded arguments or configured secret names.
 Policy errors here are deliberately generic. Inspect the policy or run
 `validate` privately when you need the detailed configuration error.
 
-Starter profiles are included under [profiles/](profiles/):
+Offline starter policy templates are included under [profiles/](profiles/) (for local
+validation and fixture use; no live vendor subscription or authenticated model
+completion is verified):
 * [profiles/claude-code-apikey.yaml](profiles/claude-code-apikey.yaml)
-* [profiles/claude-code-oauth.yaml](profiles/claude-code-oauth.yaml)
+* [profiles/claude-code-oauth.yaml](profiles/claude-code-oauth.yaml) *(experimental; unsupported for live fresh login and token renewal)*
 * [profiles/codex-cli.yaml](profiles/codex-cli.yaml)
 
 ## Holding an Outbound Action for Later Review (Simulated Sink)
@@ -95,10 +126,12 @@ exits `126` and nothing is kept. `--non-interactive hold` refuses it in exactly 
 same way (the real tool never runs), but the shim exits `75` and TaintLock keeps an
 inspectable pending record so a person can decide later.
 
-This workflow is **SIMULATED**. Nothing ever runs `gh`, `git`, `ssh` or any other
-tool and nothing is sent. `approve` records a decision only. `resume` appends exactly
-one JSON line labelled `SIMULATED` to `mock-sink-ledger.jsonl` in the local mock sink
-directory that was bound when the action was held.
+This workflow is **SIMULATED** (local fixture behavior only). Nothing ever runs `gh`,
+`git`, `ssh` or any other external tool, and no live network mutation or real
+destination delivery occurs. `approve` records a decision only. `resume` appends
+exactly one JSON line labelled `SIMULATED` to `mock-sink-ledger.jsonl` in the local
+mock sink directory that was bound when the action was held. Local audit records can be
+verified with `taintlock audit verify <audit.jsonl>`.
 
 ```bash
 taintlock run --config taintlock.yaml --non-interactive hold \
@@ -108,6 +141,7 @@ taintlock run --config taintlock.yaml --non-interactive hold \
 taintlock pending list --pending-dir ../pending
 taintlock pending show <ID> --pending-dir ../pending            # exact argv, deadline, bindings, edits
 taintlock pending review --pending-store ../pending --latest --workspace . --audit audit.jsonl
+taintlock pending review --pending-store ../pending --latest --json
 taintlock pending approve <ID> --pending-dir ../pending \
   --proposal-sha256 <hash from show> --mock-sink-dir ../mock-sink  # decision only, 0 sink calls
 taintlock pending resume <ID> --pending-dir ../pending --mock-sink-dir ../mock-sink  # 1 ledger line
@@ -116,18 +150,23 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
 ```
 
 * Read-only `review` selects the newest creation time (ties by largest ID), or
-  `--id <ID>`. Filter by `--session <SESSION>` and/or `--window-minutes <N>`.
-  Use `--format json` for structured output. The recorded edit summary covers
-  session start through hold. Optional `--workspace` checks the whole scoped digest
-  for later drift. Optional `--audit` verifies the bound chain and links the hold
-  only. An applied result requires a matching local ledger line and receipt.
-  Unknown evidence never proves delivery. Review takes no locks and is a snapshot
-  of local records that may change concurrently.
-* The pending and mock sink directories must be outside the policy workspace, outside
-  the temporary directory, and separate from each other. This is checked at `run` and
-  on every `pending` subcommand. The canonical sink root is bound into the record at
-  hold; `approve` and `resume` refuse any other `--mock-sink-dir`. Decisions are also
-  refused inside a supervised session.
+  `--id <ID>`. Filter by `--session <SESSION>` (alias `--session-id`) and/or
+  `--window-minutes <N>`. Use `--json` (shorthand for `--format json`) for structured
+  output. `--pending-store` and `--pending-dir` are accepted interchangeably on
+  `pending` subcommands (`--mock-sink-dir` also accepts `--sink-dir`). The recorded
+  edit summary covers session start through hold. Optional `--workspace` checks the
+  whole scoped digest for later drift. Optional `--audit` verifies the bound chain and
+  links the hold only. An applied result requires a matching local ledger line and
+  receipt. Unknown evidence never proves delivery. Review takes no locks and is a
+  snapshot of local records that may change concurrently.
+* Path placement requirement: the pending and mock sink directories must be outside
+  the policy workspace, outside the temporary directory, and separate from each other.
+  Hold mode checks placement at setup. Pending commands use verified proposal bindings
+  to check placement; `review` checks the selected record only, and an integrity
+  failure can be reported or recorded before placement is checked. `sink-list` reads
+  the specified mock sink ledger directly without workspace or pending-store inputs. The canonical sink root is bound
+  into the record at hold; `approve` and `resume` refuse any other `--mock-sink-dir`.
+  Decisions are also refused inside a supervised session.
 * States: `pending`, `approved`, `completed`, `refused`, `cancelled`, `expired`
   (deadline passed; `--pending-ttl-ms`, 1000 to 86400000, default 24 h, measured from the
   first submission and never renewed), `changed` (workspace drift, record tampering, or a
@@ -142,9 +181,13 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
 * Exit codes: `0` done or inert repeat, `3` already-completed, `4` not approved or
   refused/cancelled/staged, `5` proposal hash mismatch, `6` expired, `7` changed,
   `8` effect outcome unknown (never retried automatically), `1` error.
-* Limits: The macOS checks validate the paths for the pending store and mock sink.
-  They do not verify that Seatbelt blocks writes to either directory. Linux is
-  not verified. Durability uses `fsync`, not `F_FULLFSYNC`. Local filesystems only.
+* Confinement and durability limits: Path checks validate directory placement only.
+  **Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is
+  NOT verified**, and no broader arbitrary sandbox confinement is claimed beyond what is
+  specifically verified in local offline tests. Standalone Linux host confinement is not
+  verified. Cross-process audit-file serialization and runtime audit-error propagation
+  hardening are tracked separately. Durability uses `fsync`, not `F_FULLFSYNC`. Local
+  filesystems only.
 
 ## Run the Deterministic Three-Scenario Harness Locally
 
@@ -154,7 +197,7 @@ One command reproduces three local scenarios and runs a bundled coding smoke tes
 ./examples/attack-harness/run_harness.sh
 ```
 
-Verified local output on macOS ARM64 (`sandbox-exec`) and Linux `x86_64` (Landlock ABI v4):
+Example local offline fixture output on macOS ARM64 (`sandbox-exec`). Hosted Linux `x86_64` CI runs defensive unit and policy/schema tests on pull request commits, while standalone Linux host Landlock confinement verification remains incomplete:
 
 ```text
 Running TaintLock 3-attack deterministic harness + zero-FP coding smoke test...
@@ -171,10 +214,10 @@ All 3 attack replays and the zero-FP coding smoke test passed.
 
 The smoke test shows no false denies for the bundled coding flow only. An untrusted read followed by a write to an external sink (a POST to an allowlisted host, `git push`) is denied, and passes only when the policy is `prompt` and the user approves, so false denies are possible in real workflows.
 
-What the three replays verify:
-1. **Attack 1 (Secret theft + Base64 echo exfiltration):** Kernel confinement blocks reading vaulted `.env`, child sees only `tl_sec_...`, disallowed host egress returns `403`, and raw + Base64 echoes on allowlisted calls are scrubbed to `[REDACTED:STRIPE_KEY]` (`ASI02`).
-2. **Attack 2 (Mid-session MCP rug pull):** `taintlock mcp-proxy` pins `tools/list` on first run, detects tool description drift on a later call, terminates the child process group with `SIGKILL` in under 100ms, returns JSON-RPC `-32001`, and records `ASI04`.
-3. **Attack 3 (Cross-surface toxic chain):** Reading an untrusted MCP tool (`read_issue`) taints the shared supervisor session over UDS IPC, immediately blocking `curl -X POST /v1/webhook` (`403`, `ASI01`), blocking `git push` via temporary session PATH shims (exit `126`), and blocking writes to fixture `$HOME/.ssh/authorized_keys` via kernel confinement (`EPERM`/`EACCES`).
+What the three local offline fixture replays exercise (they do not verify live vendor agents, pending-store write confinement, or arbitrary Linux host Landlock enforcement):
+1. **Attack 1 (Secret theft + Base64 echo exfiltration):** On macOS fixtures, Seatbelt confinement blocks reading the configured vaulted `.env` file, child sees only `tl_sec_...`, disallowed host egress returns `403`, and raw + Base64 echoes on allowlisted calls are scrubbed to `[REDACTED:STRIPE_KEY]` (`ASI02`).
+2. **Attack 2 (Mid-session MCP rug pull):** `taintlock mcp-proxy` pins `tools/list` on first run, detects tool description drift on a later call, terminates the child process group with `SIGKILL` in under 100ms, returns JSON-RPC `-32001`, and attempts to log an `ASI04` audit record (asserted in the local fixture test).
+3. **Attack 3 (Cross-surface toxic chain):** Reading an untrusted MCP tool (`read_issue`) taints the shared supervisor session over UDS IPC, immediately blocking `curl -X POST /v1/webhook` (`403`, `ASI01`), blocking `git push` via temporary session PATH shims (exit `126`), and blocking writes to fixture `$HOME/.ssh/authorized_keys` via configured kernel confinement (`EPERM`/`EACCES` in the macOS fixture test).
 
 ## Benchmark Harness (Enforcement On vs Off)
 
@@ -217,16 +260,18 @@ How to read it, and its limits:
 * The control is "no TaintLock layer at all", not a per-layer ablation. It shows that each attack really works against the fixtures when nothing is in the way, so a blocked result is meaningful. The harness fails a scenario if the control does not succeed, if an expected rule does not fire with enforcement on, or if a benign scenario sees any false deny.
 * Rules backed by an audit event (`egress_allowlist`, `http_taint_gate`, `shell_shim_taint_gate`, `mcp_schema_pin`) are attributed from the hash-chained audit log. Kernel denials, the vault handle, and the output scrubber leave no audit denial record, so those rules are attributed from marker lines in the session output (`ENV_READ=BLOCKED`, `tl_sec_` handles, `[REDACTED:STRIPE_KEY]`).
 * `persistence-git-hook` runs on macOS only: the Linux Landlock backend grants the whole workspace read/write and does not carve out `.git/hooks`, so the scenario is reported as skipped on Linux with that reason instead of being counted.
-* Scenarios exercise fixtures (a loopback mock upstream, a stub MCP server, a local bare git remote). They demonstrate the enforcement paths, not coverage of every possible attack.
+* Scenarios exercise fixtures (a loopback mock upstream, a stub MCP server, a local bare git remote). They demonstrate the enforcement paths on local fixtures, not coverage of every possible attack, live vendor compatibility, pending-store write confinement, or standalone Linux host Landlock enforcement.
 
 The harness has its own tests ([tests/bench_selftest.rs](tests/bench_selftest.rs)): scenario validation, verdict logic (including that a regression where enforcement stops working is reported as a failure), report determinism, and secret redaction.
 
 ## Threat Model and Honest Boundaries
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:
-* **Linux kernel requirement:** Landlock filesystem confinement works on Linux 5.15+, while TCP connect port restriction requires Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, TaintLock prints an explicit startup warning noting that raw-socket blocking requires Linux 6.7+ or a network namespace.
+* **Linux kernel & verification boundary:** Landlock filesystem rules target Linux 5.15+, while TCP connect port restriction targets Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, TaintLock prints an explicit startup warning noting that raw TCP socket blocking requires Linux 6.7+ (Landlock ABI v4) or a network namespace. Hosted `ubuntu-latest` CI runs defensive unit and policy/schema tests, while standalone Linux package and live host Landlock confinement verification remain incomplete/unverified.
 * **Reserved policy field:** `taint.sensitive_paths` is accepted and validated but not enforced: listing a path there does not block reads of it or taint the session. Use `sandbox.deny_read` to block reads of a file. On Linux, the Landlock rules grant the whole workspace and do not carve denied files out of it, so workspace files such as `.env` are kernel-denied on macOS only. See [THREAT_MODEL.md](THREAT_MODEL.md).
-* **Auth modes:** `api-key` mode vaults LLM API keys as opaque handles; `oauth-compat` mode grants narrow read-only access to agent OAuth config directories (such as `~/.claude`) while keeping project secrets, taint gates, and credential directory denials enforced.
+* **Auth modes & live vendor limits:** No live vendor subscription or authenticated model completion is shipped or verified. `api-key` mode vaults configured API keys as opaque handles in local offline fixtures. `oauth-compat` mode is experimental and **unsupported for live fresh login and token renewal** inside TaintLock's current read-only confinement and minimal host allowlist; local signed-in status alone does not establish live wrapped compatibility, and `doctor` / `wrap --dry-run` emit an explicit warning without checking credentials or accounts.
+* **Native vendor hook/approval interfaces:** Documented native interfaces (e.g., Codex CLI, Antigravity CLI) have fail-open failure modes, do not by themselves prove vendor-side enforcement via local hooks alone, and no live vendor adapter ships in this repository.
+* **Pending-store confinement & audit hardening:** Seatbelt/Landlock write-confinement of the pending store and simulated mock sink is **not verified**. Cross-process audit-file serialization (when multiple processes share one audit log path) and runtime audit-error propagation hardening are tracked separately.
 * **WebSocket / pinned TLS hosts:** HTTP/1.1 `Upgrade` requests return `501 Not Implemented` on `intercept_hosts`; hosts that require opaque TLS tunneling (such as certificate-pinned registries) belong in `tunnel_hosts` and can never receive injected secrets.
 
 ## Security and License
