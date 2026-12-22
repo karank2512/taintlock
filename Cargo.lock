@@ -724,6 +724,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "landlock",
+ "nix",
  "portable-pty",
  "rcgen",
  "rustls",

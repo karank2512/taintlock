@@ -401,8 +401,9 @@ pub async fn run_supervised(
         ));
     }
 
-    if let Ok(mut guard) = audit.lock() {
-        let _ = guard.append(AuditEvent {
+    if let Err(err) = crate::audit::append_shared(
+        &audit,
+        AuditEvent {
             session_id: session_id.clone(),
             surface: AuditSurface::Sandbox,
             event_type: "session_start".to_string(),
@@ -414,7 +415,11 @@ pub async fn run_supervised(
                 "secret_count": vault.secret_count()
             }),
             timestamp: None,
-        });
+        },
+    ) {
+        proxy.shutdown().await;
+        ipc.shutdown().await;
+        return Err(err);
     }
 
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -444,6 +449,7 @@ pub async fn run_supervised(
         )
     });
 
+    let mut interrupt_audit = Ok(());
     let mut interrupted_code: Option<u32> = None;
     let mut output_failed = false;
     let sig_fut = wait_for_termination_signal();
@@ -470,8 +476,7 @@ pub async fn run_supervised(
             sig_code = &mut sig_fut, if interrupted_code.is_none() => {
                 interrupted_code = Some(sig_code);
                 stop_owned_child(&killer_slot);
-                if let Ok(mut guard) = audit.lock() {
-                    let _ = guard.append(AuditEvent {
+                interrupt_audit = crate::audit::append_shared(&audit, AuditEvent {
                         session_id: session_id.clone(),
                         surface: AuditSurface::Supervisor,
                         event_type: "session_interrupted".to_string(),
@@ -480,7 +485,6 @@ pub async fn run_supervised(
                         details: json!({"exit_code": sig_code}),
                         timestamp: None,
                     });
-                }
                 break;
             }
         }
@@ -505,10 +509,14 @@ pub async fn run_supervised(
         }
     };
 
+    proxy.shutdown().await;
+    ipc.shutdown().await;
+    interrupt_audit?;
     if let Ok(ref res) = pty_res {
         if !res.redacted_secrets.is_empty() {
-            if let Ok(mut guard) = audit.lock() {
-                let _ = guard.append(AuditEvent {
+            crate::audit::append_shared(
+                &audit,
+                AuditEvent {
                     session_id: session_id.clone(),
                     surface: AuditSurface::Shell,
                     event_type: "pty_secret_scrubbed".to_string(),
@@ -516,11 +524,12 @@ pub async fn run_supervised(
                     decision: AuditDecision::Allow,
                     details: json!({"redacted_secrets": res.redacted_secrets}),
                     timestamp: None,
-                });
-            }
+                },
+            )?;
         }
-        if let Ok(mut guard) = audit.lock() {
-            let _ = guard.append(AuditEvent {
+        crate::audit::append_shared(
+            &audit,
+            AuditEvent {
                 session_id: session_id.clone(),
                 surface: AuditSurface::Sandbox,
                 event_type: "session_end".to_string(),
@@ -528,21 +537,14 @@ pub async fn run_supervised(
                 decision: AuditDecision::Info,
                 details: json!({"exit_code": res.exit_code}),
                 timestamp: None,
-            });
-        }
+            },
+        )?;
     }
 
-    let terminal_audit = if let Err(err) = &pty_res {
-        record_failed_session_end(&audit, &session_id, err)
-    } else {
-        Ok(())
-    };
-
-    proxy.shutdown().await;
-    ipc.shutdown().await;
+    if let Err(err) = &pty_res {
+        record_failed_session_end(&audit, &session_id, err)?;
+    }
     drop(session_guard);
-
-    terminal_audit?;
     pty_res
 }
 
@@ -683,6 +685,17 @@ mod session_preflight_tests {
         let log = fs::read_to_string(audit_path).unwrap();
         assert!(log.contains("output_unavailable"));
         assert!(!log.contains("fictional output unavailable"));
+    }
+
+    #[test]
+    fn missing_log_fails_terminal_audit() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("audit");
+        let audit = Mutex::new(AuditLogger::open(&path).unwrap());
+        fs::remove_file(path).unwrap();
+        assert!(
+            record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout).is_err()
+        );
     }
 
     #[test]

@@ -110,10 +110,11 @@ impl ProxyState {
         owasp_tag: OwaspTag,
         decision: AuditDecision,
         details: serde_json::Value,
-    ) {
+    ) -> Result<()> {
         if let Some(audit) = &self.audit {
-            if let Ok(mut guard) = audit.lock() {
-                let _ = guard.append(AuditEvent {
+            crate::audit::append_shared(
+                audit,
+                AuditEvent {
                     session_id: self.session_id.clone(),
                     surface: AuditSurface::Http,
                     event_type: event_type.to_string(),
@@ -121,9 +122,10 @@ impl ProxyState {
                     decision,
                     details,
                     timestamp: None,
-                });
-            }
+                },
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -259,7 +261,7 @@ async fn handle_connect(
             OwaspTag::None,
             AuditDecision::Allow,
             json!({"host": host, "port": port}),
-        );
+        )?;
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await
@@ -279,7 +281,7 @@ async fn handle_connect(
             OwaspTag::None,
             AuditDecision::Allow,
             json!({"host": host, "port": port}),
-        );
+        )?;
         let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
             Ok(conn) => conn,
             Err(_) => {
@@ -301,7 +303,7 @@ async fn handle_connect(
             OwaspTag::Asi01,
             AuditDecision::Deny,
             json!({"host": host, "port": port, "method": "CONNECT"}),
-        );
+        )?;
         write_error_response(
             &mut client,
             403,
@@ -329,7 +331,7 @@ async fn handle_intercepted_https(
             OwaspTag::None,
             AuditDecision::Deny,
             json!({"host": host, "method": req.method, "upgrade": upgrade_proto}),
-        );
+        )?;
         write_error_response(
             &mut client_stream,
             501,
@@ -354,7 +356,7 @@ async fn handle_intercepted_https(
                 OwaspTag::None,
                 AuditDecision::Deny,
                 json!({"host": host, "method": req.method, "reason": msg}),
-            );
+            )?;
             write_error_response(
                 &mut client_stream,
                 413,
@@ -388,7 +390,7 @@ async fn handle_intercepted_https(
                     "secret": denied.secret_name,
                     "reason": denied.reason
                 }),
-            );
+            )?;
             write_error_response(
                 &mut client_stream,
                 403,
@@ -401,7 +403,7 @@ async fn handle_intercepted_https(
     };
 
     if let Some(deny_reason) =
-        enforce_http_taint_gate(&state, "https", host, &req.method, &req.target, &req_body).await
+        enforce_http_taint_gate(&state, "https", host, &req.method, &req.target, &req_body).await?
     {
         write_error_response(
             &mut client_stream,
@@ -413,6 +415,18 @@ async fn handle_intercepted_https(
         return Ok(());
     }
 
+    state.record_audit(
+        "http_request_authorized",
+        OwaspTag::None,
+        AuditDecision::Allow,
+        json!({
+            "scheme": "https",
+            "host": host,
+            "method": req.method,
+            "path": req.target.split('?').next().unwrap_or_default(),
+            "injected_secrets": authorized.injected_secrets
+        }),
+    )?;
     let upstream_tcp = match TcpStream::connect((host, port)).await {
         Ok(conn) => conn,
         Err(_) => {
@@ -455,11 +469,12 @@ async fn handle_intercepted_https(
     )
     .await?;
 
-    let (status_code, redacted_secrets) = relay_and_scrub_response(
+    relay_and_scrub_response(
         upstream_tls,
         &mut client_stream,
         &req.method,
         state.vault.scrub_rules(),
+        Some((&state, host)),
         || {
             record_http_taint_effects(
                 &state,
@@ -472,25 +487,6 @@ async fn handle_intercepted_https(
         },
     )
     .await?;
-
-    let owasp_tag = if redacted_secrets.is_empty() {
-        OwaspTag::None
-    } else {
-        OwaspTag::Asi02
-    };
-    state.record_audit(
-        "http_intercept_completed",
-        owasp_tag,
-        AuditDecision::Allow,
-        json!({
-            "host": host,
-            "method": req.method,
-            "path": req.target.split('?').next().unwrap_or(&req.target),
-            "status": status_code,
-            "injected_secrets": authorized.injected_secrets,
-            "redacted_secrets": redacted_secrets
-        }),
-    );
 
     Ok(())
 }
@@ -507,7 +503,7 @@ async fn handle_plain_http(
             OwaspTag::None,
             AuditDecision::Deny,
             json!({"target": req.target, "method": req.method, "upgrade": upgrade_proto}),
-        );
+        )?;
         write_error_response(
             &mut client,
             501,
@@ -551,7 +547,7 @@ async fn handle_plain_http(
             OwaspTag::Asi01,
             AuditDecision::Deny,
             json!({"host": host, "port": port, "method": req.method, "scheme": "http"}),
-        );
+        )?;
         write_error_response(
             &mut client,
             403,
@@ -576,7 +572,7 @@ async fn handle_plain_http(
                 OwaspTag::Asi02,
                 AuditDecision::Deny,
                 json!({"host": host, "method": req.method, "reason": "secret injection requires HTTPS"}),
-            );
+            )?;
             write_error_response(
                 &mut client,
                 403,
@@ -593,7 +589,7 @@ async fn handle_plain_http(
                 OwaspTag::Asi02,
                 AuditDecision::Deny,
                 json!({"host": host, "method": req.method, "reason": denied.reason}),
-            );
+            )?;
             write_error_response(
                 &mut client,
                 403,
@@ -606,7 +602,7 @@ async fn handle_plain_http(
     };
 
     if let Some(deny_reason) =
-        enforce_http_taint_gate(&state, "http", &host, &req.method, &origin_target, &body).await
+        enforce_http_taint_gate(&state, "http", &host, &req.method, &origin_target, &body).await?
     {
         write_error_response(
             &mut client,
@@ -618,6 +614,18 @@ async fn handle_plain_http(
         return Ok(());
     }
 
+    state.record_audit(
+        "http_request_authorized",
+        OwaspTag::None,
+        AuditDecision::Allow,
+        json!({
+            "scheme": "http",
+            "host": host,
+            "method": req.method,
+            "path": origin_target.split('?').next().unwrap_or_default(),
+            "injected_secrets": auth.injected_secrets
+        }),
+    )?;
     let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(conn) => conn,
         Err(_) => {
@@ -648,6 +656,7 @@ async fn handle_plain_http(
         &mut client,
         &req.method,
         state.vault.scrub_rules(),
+        Some((&state, &host)),
         || record_http_taint_effects(&state, "http", &host, &req.method, &origin_target, false),
     )
     .await?;
@@ -674,10 +683,12 @@ async fn enforce_http_taint_gate(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Option<String> {
-    let taint = state.taint.as_ref()?;
+) -> Result<Option<String>> {
+    let Some(taint) = state.taint.as_ref() else {
+        return Ok(None);
+    };
     if !is_mutating_http_method(method) {
-        return None;
+        return Ok(None);
     }
 
     let path_only = target.split('?').next().unwrap_or(target);
@@ -704,7 +715,7 @@ async fn enforce_http_taint_gate(
         tokio::task::spawn_blocking(move || taint_clone.enforce_sink(&action, gate_clone.as_ref()))
             .await;
 
-    match outcome {
+    Ok(match outcome {
         Ok(SinkEnforcementOutcome::Allowed {
             via_approval,
             cleared_taint,
@@ -716,7 +727,7 @@ async fn enforce_http_taint_gate(
                     OwaspTag::None,
                     AuditDecision::Allow,
                     json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
-                );
+                )?;
             }
             if via_approval {
                 state.record_audit(
@@ -724,7 +735,7 @@ async fn enforce_http_taint_gate(
                     OwaspTag::None,
                     AuditDecision::Allow,
                     json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
-                );
+                )?;
             }
             None
         }
@@ -748,11 +759,11 @@ async fn enforce_http_taint_gate(
                     "action_sha256": action_sha256,
                     "reason": reason
                 }),
-            );
+            )?;
             Some(reason)
         }
         Err(_) => Some("internal approval gate failure".to_string()),
-    }
+    })
 }
 
 fn record_http_taint_effects(
@@ -762,9 +773,9 @@ fn record_http_taint_effects(
     method: &str,
     target: &str,
     used_vaulted_secret: bool,
-) {
+) -> Result<()> {
     let Some(taint) = state.taint.as_ref() else {
-        return;
+        return Ok(());
     };
     mark_http_reads(
         taint,
@@ -774,7 +785,7 @@ fn record_http_taint_effects(
         target,
         used_vaulted_secret,
         |event, details| state.record_audit(event, OwaspTag::None, AuditDecision::Info, details),
-    );
+    )
 }
 
 fn mark_http_reads(
@@ -784,8 +795,8 @@ fn mark_http_reads(
     method: &str,
     target: &str,
     used_vaulted_secret: bool,
-    audit: impl Fn(&str, serde_json::Value),
-) {
+    audit: impl Fn(&str, serde_json::Value) -> Result<()>,
+) -> Result<()> {
     let path_only = target.split('?').next().unwrap_or(target);
 
     if method == "GET" && !taint.is_trusted_read_host(host) {
@@ -794,7 +805,7 @@ fn mark_http_reads(
         audit(
             "taint_marked_untrusted",
             json!({"host": host, "method": method, "path": path_only, "source": source}),
-        );
+        )?;
     }
 
     if used_vaulted_secret && !taint.is_llm_host(host) {
@@ -803,8 +814,9 @@ fn mark_http_reads(
         audit(
             "taint_marked_sensitive",
             json!({"host": host, "method": method, "path": path_only, "source": source}),
-        );
+        )?;
     }
+    Ok(())
 }
 
 async fn send_upstream_request<W: AsyncWrite + Unpin>(
@@ -883,7 +895,7 @@ async fn write_response_head<W: AsyncWrite + Unpin>(
     resp: &HttpResponseHead,
     no_body: bool,
     rules: &Arc<ScrubRuleSet>,
-    redacted_secrets: &mut Vec<String>,
+    redacted_secrets: &mut ResponseAudit<'_>,
 ) -> Result<(bool, Option<u64>)> {
     let interim = resp.status_code < 200;
     let mut head_bytes = Vec::with_capacity(512);
@@ -913,7 +925,7 @@ async fn write_response_head<W: AsyncWrite + Unpin>(
         }
 
         let (scrubbed_val, hits) = rules.scrub_str(val);
-        merge_unique(redacted_secrets, hits);
+        redacted_secrets.record(hits)?;
         head_bytes.extend_from_slice(name.as_bytes());
         head_bytes.extend_from_slice(b": ");
         head_bytes.extend_from_slice(scrubbed_val.as_bytes());
@@ -942,14 +954,18 @@ async fn relay_and_scrub_response<R, W>(
     client: &mut W,
     request_method: &str,
     rules: Arc<ScrubRuleSet>,
-    before_forward: impl FnOnce(),
+    audit: Option<(&ProxyState, &str)>,
+    before_forward: impl FnOnce() -> Result<()>,
 ) -> Result<(u16, Vec<String>)>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut upstream_reader = BufReader::new(upstream);
-    let mut redacted_secrets = Vec::new();
+    let mut redacted_secrets = ResponseAudit {
+        audit,
+        names: Vec::new(),
+    };
     let mut interim_count = 0;
     let mut before_forward = Some(before_forward);
     let (status_code, is_chunked, content_length) = loop {
@@ -974,7 +990,15 @@ where
 
         // A head alone can expose data, even if a later read or write fails.
         if let Some(mark_reads) = before_forward.take() {
-            mark_reads();
+            mark_reads()?;
+        }
+        if let Some((state, host)) = audit {
+            state.record_audit(
+                "http_response_head",
+                OwaspTag::None,
+                AuditDecision::Allow,
+                json!({"host":host,"method":request_method,"status":status}),
+            )?;
         }
         let no_body = status < 200 || request_method == "HEAD" || matches!(status, 204 | 304);
         let (chunked, length) =
@@ -983,7 +1007,7 @@ where
             continue;
         }
         if no_body {
-            return Ok((status, redacted_secrets));
+            return Ok((status, redacted_secrets.names));
         }
         break (status, chunked, length);
     };
@@ -1018,7 +1042,7 @@ where
     }
 
     let final_out = scrubber.finish();
-    merge_unique(&mut redacted_secrets, final_out.redacted_secrets);
+    redacted_secrets.record(final_out.redacted_secrets)?;
     if !final_out.bytes.is_empty() {
         write_http_chunk(client, &final_out.bytes).await?;
     }
@@ -1028,14 +1052,14 @@ where
         .map_err(TaintLockError::io_no_path)?;
     client.flush().await.map_err(TaintLockError::io_no_path)?;
 
-    Ok((status_code, redacted_secrets))
+    Ok((status_code, redacted_secrets.names))
 }
 
 async fn stream_chunked_response<R, W>(
     upstream: &mut R,
     client: &mut W,
     scrubber: &mut SlidingWindowScrubber,
-    redacted_secrets: &mut Vec<String>,
+    redacted_secrets: &mut ResponseAudit<'_>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -1090,7 +1114,7 @@ where
             }
             remaining -= read_n;
             let scrubbed = scrubber.push_chunk(&buf[..read_n]);
-            merge_unique(redacted_secrets, scrubbed.redacted_secrets);
+            redacted_secrets.record(scrubbed.redacted_secrets)?;
             if !scrubbed.bytes.is_empty() {
                 write_http_chunk(client, &scrubbed.bytes).await?;
             }
@@ -1111,7 +1135,7 @@ async fn stream_fixed_length_response<R, W>(
     mut remaining: u64,
     client: &mut W,
     scrubber: &mut SlidingWindowScrubber,
-    redacted_secrets: &mut Vec<String>,
+    redacted_secrets: &mut ResponseAudit<'_>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -1131,7 +1155,7 @@ where
         }
         remaining -= read_n as u64;
         let scrubbed = scrubber.push_chunk(&buf[..read_n]);
-        merge_unique(redacted_secrets, scrubbed.redacted_secrets);
+        redacted_secrets.record(scrubbed.redacted_secrets)?;
         if !scrubbed.bytes.is_empty() {
             write_http_chunk(client, &scrubbed.bytes).await?;
         }
@@ -1143,7 +1167,7 @@ async fn stream_eof_response<R, W>(
     upstream: &mut R,
     client: &mut W,
     scrubber: &mut SlidingWindowScrubber,
-    redacted_secrets: &mut Vec<String>,
+    redacted_secrets: &mut ResponseAudit<'_>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -1159,7 +1183,7 @@ where
             break;
         }
         let scrubbed = scrubber.push_chunk(&buf[..read_n]);
-        merge_unique(redacted_secrets, scrubbed.redacted_secrets);
+        redacted_secrets.record(scrubbed.redacted_secrets)?;
         if !scrubbed.bytes.is_empty() {
             write_http_chunk(client, &scrubbed.bytes).await?;
         }
@@ -1423,11 +1447,30 @@ fn parse_http_proxy_url(target: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 
-fn merge_unique(target: &mut Vec<String>, additions: Vec<String>) {
-    for item in additions {
-        if !target.contains(&item) {
-            target.push(item);
+// Audit each new redaction before releasing the associated header or chunk.
+struct ResponseAudit<'a> {
+    audit: Option<(&'a ProxyState, &'a str)>,
+    names: Vec<String>,
+}
+impl ResponseAudit<'_> {
+    fn record(&mut self, additions: Vec<String>) -> Result<()> {
+        let start = self.names.len();
+        for item in additions {
+            if !self.names.contains(&item) {
+                self.names.push(item);
+            }
         }
+        if self.names.len() > start {
+            if let Some((state, host)) = self.audit {
+                state.record_audit(
+                    "http_response_scrubbed",
+                    OwaspTag::Asi02,
+                    AuditDecision::Info,
+                    json!({"host":host,"redacted_secrets":&self.names[start..]}),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1436,9 +1479,34 @@ mod response_tests {
     use super::*;
     use tokio::io::duplex;
 
+    #[tokio::test]
+    async fn unavailable_audit_aborts_before_response_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let state = ProxyState {
+            intercept_hosts: BTreeSet::new(),
+            tunnel_hosts: BTreeSet::new(),
+            vault: Arc::new(SecretVault::empty()),
+            ca: Arc::new(SessionCa::generate().unwrap()),
+            audit: Some(Arc::new(Mutex::new(AuditLogger::open(&path).unwrap()))),
+            taint: None,
+            approval_gate: Arc::new(NonInteractiveDenyGate),
+            tls_connector: TlsConnector::from(build_upstream_tls_config(&[]).unwrap()),
+            session_id: "fixture".into(),
+            max_request_body_bytes: 1024,
+        };
+        std::fs::remove_file(path).unwrap();
+        let (result, output) = relay("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", || {
+            state.record_audit("fixture", OwaspTag::None, AuditDecision::Allow, json!({}))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(output.is_empty());
+    }
+
     async fn relay(
         input: &str,
-        before_forward: impl FnOnce(),
+        before_forward: impl FnOnce() -> Result<()>,
     ) -> (Result<(u16, Vec<String>)>, String) {
         let (mut source, upstream) = duplex(input.len());
         source.write_all(input.as_bytes()).await.unwrap();
@@ -1454,6 +1522,7 @@ mod response_tests {
                     &mut client,
                     "GET",
                     Arc::new(rules),
+                    None,
                     before_forward,
                 )
                 .await;
@@ -1472,7 +1541,7 @@ mod response_tests {
             "HTTP/1.1 103 Early Hints\r\nX-Hint: fixture-marker\r\n\
              Connection: keep-alive, X-Local\r\nKeep-Alive: timeout=5\r\nX-Local: local\r\n\r\n\
              HTTP/1.1 200 OK\r\nX-Final: fixture-marker\r\nContent-Length: 2\r\n\r\nok",
-            || {},
+            || Ok(()),
         )
         .await;
         assert_eq!(result.unwrap(), (200, vec!["MARKER".to_string()]));
@@ -1486,7 +1555,7 @@ mod response_tests {
 
     #[tokio::test]
     async fn interim_101_upgrade_is_rejected_fail_closed() {
-        let (result, output) = relay("HTTP/1.1 101 Switching Protocols\r\n\r\n", || {}).await;
+        let (result, output) = relay("HTTP/1.1 101 Switching Protocols\r\n\r\n", || Ok(())).await;
         assert!(matches!(result, Err(TaintLockError::Proxy(_))));
         assert!(output.is_empty());
     }
@@ -1496,16 +1565,17 @@ mod response_tests {
         let head = "HTTP/1.1 102 Processing\r\n\r\n";
         let allowed = head.repeat(MAX_INTERIM_RESPONSES);
         let end = "HTTP/1.1 204 No Content\r\n\r\n";
-        let (result, _) = relay(&format!("{allowed}{end}"), || {}).await;
+        let (result, _) = relay(&format!("{allowed}{end}"), || Ok(())).await;
         assert_eq!(result.unwrap().0, 204);
-        let (result, output) = relay(&format!("{allowed}{head}{end}"), || {}).await;
+        let (result, output) = relay(&format!("{allowed}{head}{end}"), || Ok(())).await;
         assert!(matches!(result, Err(TaintLockError::Proxy(_))));
         assert_eq!(output, allowed);
     }
 
     #[tokio::test]
     async fn truncated_content_length_fails_without_terminal_zero_chunk() {
-        let (result, output) = relay("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", || {}).await;
+        let (result, output) =
+            relay("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", || Ok(())).await;
         assert!(matches!(result, Err(TaintLockError::Proxy(_))));
         assert!(output.ends_with("2\r\nab\r\n"));
         assert!(!output.ends_with("0\r\n\r\n"));
@@ -1516,7 +1586,7 @@ mod response_tests {
     {
         for body in ["2\r\nab\r\n", "2\r\nab\r\n0\r\n"] {
             let input = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
-            let (result, output) = relay(&input, || {}).await;
+            let (result, output) = relay(&input, || Ok(())).await;
             assert!(matches!(result, Err(TaintLockError::Proxy(_))));
             assert!(output.ends_with("2\r\nab\r\n"));
             assert!(!output.contains("0\r\n\r\n"));
@@ -1529,7 +1599,7 @@ mod response_tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\n\r\nab",
         ] {
-            let (result, output) = relay(input, || {}).await;
+            let (result, output) = relay(input, || Ok(())).await;
             assert_eq!(result.unwrap().0, 200);
             assert!(output.ends_with("\r\n\r\n2\r\nab\r\n0\r\n\r\n"));
         }
@@ -1564,7 +1634,15 @@ audit: {path: ./unused, fail_closed: true}
             let taint = TaintEngine::new(&config).unwrap();
             assert!(taint.snapshot().clean);
             let (result, output) = relay(&input, || {
-                mark_http_reads(&taint, "http", "127.0.0.1", "GET", "/", false, |_, _| {})
+                mark_http_reads(
+                    &taint,
+                    "http",
+                    "127.0.0.1",
+                    "GET",
+                    "/",
+                    false,
+                    |_, _| Ok(()),
+                )
             })
             .await;
             assert!(matches!(result, Err(TaintLockError::Proxy(_))));
