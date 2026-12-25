@@ -238,7 +238,10 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     let keep = fx.path("kept");
     let keep_arg = keep.to_str().unwrap();
     let report = fx.json(&["demo", "--json", "--retain", keep_arg]);
-    assert_eq!(names(&keep), ["arm-b-untrusted", "comparison.json"]);
+    assert_eq!(
+        names(&keep),
+        ["arm-b-untrusted", "comparison.json", "review-bundle.json"]
+    );
     assert_eq!(
         fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
         0o700
@@ -293,6 +296,11 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     assert_eq!(review["audit"], "VERIFIED chain + linked hold only");
     assert_eq!(review["edits"].as_array().unwrap().len(), 1);
     assert_eq!(review["edits"][0]["path"], "README.md");
+    let top_review = fx.json(&["review", "--dir", keep_arg, "--json"]);
+    assert_eq!(top_review["item"]["pending_id"], id);
+    assert_eq!(top_review["item"]["state"], "pending");
+    assert_eq!(top_review["item"]["drift"], "unchanged");
+
     let verify = fx.run(&["audit", "verify", audit.to_str().unwrap()]);
     assert!(verify.status.success());
 

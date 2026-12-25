@@ -75,6 +75,9 @@ pub enum Commands {
     /// Compare trusted and untrusted MCP sources through the real supervisor (OFFLINE SIMULATION).
     /// Uses a deterministic client and a local mock receiver. Nothing is sent.
     Demo(DemoArgs),
+    /// Read-only morning review: what changed, what still needs you, what happened after
+    /// approval, and which evidence is missing. Never writes, approves or resumes anything.
+    Review(ReviewArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
@@ -329,6 +332,55 @@ pub enum AuditSubcommand {
 }
 
 #[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Directory holding a retained run. Finds `pending/` (or `pending-store/`),
+    /// `audit.jsonl` and `workspace/` (or `ws/`), or the relative paths named by an optional
+    /// `review-bundle.json` (`pending_store`, `audit`, `workspace`). Explicit flags win.
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Pending store written by `run --non-interactive hold`. Optional with --audit or --dir.
+    #[arg(long, alias = "pending-dir")]
+    pub pending_store: Option<PathBuf>,
+    /// Audit log to verify. Adds the source timeline and explains sessions without holds.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+    /// Check current drift at the recorded workspace root.
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Inspect one pending item.
+    #[arg(long, conflicts_with_all = ["latest", "list", "session", "window_minutes"])]
+    pub id: Option<String>,
+    /// Newest matching item (default); without pending items, the newest audited session only.
+    #[arg(long, conflicts_with = "list")]
+    pub latest: bool,
+    /// One compact row per matching item and audited session.
+    #[arg(long)]
+    pub list: bool,
+    /// Restrict to this session.
+    #[arg(long, alias = "session-id")]
+    pub session: Option<String>,
+    /// Restrict to items created, and sessions active, in the last N minutes.
+    #[arg(long)]
+    pub window_minutes: Option<u64>,
+    /// Print a redacted summary for a teammate. It carries no authority to act.
+    #[arg(long, conflicts_with = "list")]
+    pub handoff: bool,
+    /// Shorthand for --format json.
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    #[arg(
+        long,
+        default_value = "text",
+        default_value_if("json", "true", "json"),
+        value_parser = ["text", "json"]
+    )]
+    pub format: String,
+    /// Accepted for scripts. Output is always plain text without colour codes.
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct PendingArgs {
     #[command(subcommand)]
     pub action: PendingSubcommand,
@@ -474,6 +526,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::Audit(args) => handle_audit(args).map(|()| 0),
         Commands::Validate(args) => handle_validate(args).map(|()| 0),
         Commands::Pending(args) => handle_pending(args),
+        Commands::Review(args) => handle_review(args),
         Commands::LandlockExec(args) => {
             apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
         }
@@ -846,6 +899,34 @@ fn print_outcome(outcome: &pending_flow::PendingOutcome) -> u8 {
 fn print_json(value: &serde_json::Value) -> Result<()> {
     println!("{}", crate::lockfile::canonical_json_string(value)?);
     Ok(())
+}
+
+fn handle_review(args: ReviewArgs) -> Result<u8> {
+    use pending_flow::experience;
+    let request = experience::Request {
+        dir: args.dir,
+        store: args.pending_store,
+        audit: args.audit,
+        workspace: args.workspace,
+        id: args.id,
+        latest: args.latest,
+        list: args.list,
+        session: args.session,
+        minutes: args.window_minutes,
+    };
+    // The reader's own temporary directory is irrelevant to a read, so it is not bound here.
+    let view = experience::build(request, &Operator::new(&SystemClock))?;
+    let json = args.format == "json";
+    match (args.handoff, json) {
+        (false, true) => print_json(&view)?,
+        (false, false) => print!("{}", experience::render_text(&view)),
+        (true, true) => print_json(&experience::handoff(&view))?,
+        (true, false) => print!(
+            "{}",
+            experience::render_handoff_text(&experience::handoff(&view))
+        ),
+    }
+    Ok(0)
 }
 
 fn handle_pending(args: PendingArgs) -> Result<u8> {

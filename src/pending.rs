@@ -41,6 +41,8 @@ use crate::taint::{
 };
 use crate::timeutil::format_unix_rfc3339;
 
+pub(crate) mod experience;
+mod provenance;
 pub(crate) mod review;
 
 pub const PENDING_SCHEMA: &str = "taintlock.pending.v2";

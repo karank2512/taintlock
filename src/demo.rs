@@ -1042,6 +1042,20 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
             .open(dirs.root.join("comparison.json"))
             .and_then(|mut f| f.write_all(format!("{pretty}\n").as_bytes()))
             .map_err(TaintLockError::io_no_path)?;
+        let bundle = json!({
+            "pending_store": format!("{RETAINED_ARM}/pending"),
+            "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
+            "workspace": format!("{RETAINED_ARM}/workspace"),
+        });
+        let bundle_pretty = serde_json::to_string_pretty(&bundle)
+            .map_err(|_| derr("could not encode review-bundle.json"))?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dirs.root.join("review-bundle.json"))
+            .and_then(|mut f| f.write_all(format!("{bundle_pretty}\n").as_bytes()))
+            .map_err(TaintLockError::io_no_path)?;
     }
     let text = if args.json {
         format!("{pretty}\n")

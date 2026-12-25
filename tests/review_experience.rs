@@ -1,0 +1,661 @@
+//! Defensive functional tests for the read-only `taintlock review` command.
+//!
+//! Benign and offline only: fictional strings, temporary directories and an in-process IPC
+//! server on a temporary Unix socket. No test executes `gh`/`git`/`ssh`, contacts a network
+//! or uses a real credential.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use serde_json::{json, Value};
+use tempfile::{tempdir, TempDir};
+
+use taintlock::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use taintlock::config::Config;
+use taintlock::ipc::{IpcClient, IpcServer};
+use taintlock::lockfile::sha256_hex;
+use taintlock::pending::{
+    self, Clock, FixedClock, HoldConfig, Operator, PendingHoldGate, PendingStore, SystemClock,
+    LEDGER_FILE,
+};
+use taintlock::taint::{
+    ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkKind, TaintEngine, TaintEventRecord,
+    TaintSnapshot,
+};
+
+const TTL: u64 = 3_600_000;
+const SESSION: &str = "sess_fictional0001";
+const SOURCE: &str = "demo_notes.read_external_issue";
+const FILE_BODY: &str = "fictional-file-body-marker";
+// Assembled at run time from inert text; not a credential.
+const FAKE_TOKEN_TAIL: &str = "FICTIONALFICTIONAL0000";
+const NO_COMPLETION: &str = "approved — NO completion evidence (approval alone sends nothing)";
+
+struct Fixture {
+    root: TempDir,
+    ws: PathBuf,
+    pending: PathBuf,
+    sink: PathBuf,
+    audit: PathBuf,
+    tmp: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let root = tempdir().unwrap();
+    let base = root.path().join("home/fictional-person");
+    let ws = base.join("ws");
+    let tmp = base.join("session-tmp");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(ws.join("docs/README.md"), "before\n").unwrap();
+    Fixture {
+        pending: base.join("pending"),
+        sink: base.join("mock-sink"),
+        audit: base.join("audit.jsonl"),
+        ws,
+        tmp,
+        root,
+    }
+}
+
+fn p(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn argv(body: &str) -> Vec<String> {
+    ["issue", "comment", "42", "--body", body]
+        .map(str::to_string)
+        .to_vec()
+}
+
+fn action(argv: &[String]) -> SinkAction {
+    let joined = argv.join(" ");
+    SinkAction {
+        surface: AuditSurface::Shell,
+        kind: SinkKind::ShellNetworkWrite,
+        target: "gh".to_string(),
+        method: argv[0].clone(),
+        path: joined.clone(),
+        summary: format!("gh {joined}"),
+        payload_sha256: Some(sha256_hex(joined.as_bytes())),
+    }
+}
+
+fn gate(fx: &Fixture, now: u64) -> PendingHoldGate {
+    PendingHoldGate::new(
+        HoldConfig {
+            pending_dir: fx.pending.clone(),
+            mock_sink_dir: fx.sink.clone(),
+            workspace: fx.ws.clone(),
+            tmp_root: fx.tmp.clone(),
+            audit_path: Some(fx.audit.clone()),
+            ttl_ms: TTL,
+            job_key: None,
+        },
+        Box::new(FixedClock(now)),
+    )
+    .unwrap()
+}
+
+/// One committed hold written without an audit event.
+fn hold(gate: &PendingHoldGate, session: &str, body: &str) -> (String, String) {
+    let argv = argv(body);
+    let action = action(&argv);
+    let snapshot = TaintSnapshot {
+        clean: false,
+        untrusted_read: true,
+        sensitive_read: false,
+        sources: vec![TaintEventRecord {
+            label: "UNTRUSTED_READ".into(),
+            surface: AuditSurface::Mcp,
+            source: SOURCE.into(),
+            timestamp: "2026-01-01T00:00:00.000000000Z".into(),
+        }],
+    };
+    let receipt = gate
+        .create_held(
+            session,
+            &action,
+            &action.action_sha256(),
+            Some(&argv),
+            &snapshot,
+        )
+        .unwrap();
+    gate.commit(&receipt.pending_id).unwrap();
+    (receipt.pending_id, receipt.proposal_sha256)
+}
+
+fn log(logger: &Mutex<AuditLogger>, session: &str, kind: &str, details: Value) {
+    logger
+        .lock()
+        .unwrap()
+        .append(AuditEvent {
+            session_id: session.into(),
+            surface: if kind.starts_with("mcp") {
+                AuditSurface::Mcp
+            } else {
+                AuditSurface::Sandbox
+            },
+            event_type: kind.into(),
+            owasp_tag: OwaspTag::None,
+            decision: AuditDecision::Info,
+            details,
+            timestamp: None,
+        })
+        .unwrap();
+}
+
+/// A whole audited session: MCP read, local edit, one gated `gh` action, clean exit.
+async fn session(fx: &Fixture, gate: Arc<dyn ApprovalGate>, body: &str) -> Option<String> {
+    let cfg =
+        Config::from_yaml_str(&Config::starter_yaml(taintlock::config::AuthMode::ApiKey)).unwrap();
+    let audit = Arc::new(Mutex::new(AuditLogger::open(&fx.audit).unwrap()));
+    log(
+        &audit,
+        SESSION,
+        "session_start",
+        json!({"workspace": p(&fx.ws)}),
+    );
+    let handle = IpcServer::start(
+        fx.root.path().join("s.sock"),
+        Arc::new(TaintEngine::new(&cfg).unwrap()),
+        gate,
+        Some(Arc::clone(&audit)),
+        SESSION,
+    )
+    .await
+    .unwrap();
+    let client = IpcClient::new(handle.socket_path(), handle.client_token());
+    log(
+        &audit,
+        SESSION,
+        "mcp_untrusted_read",
+        json!({"server": "demo_notes", "tool": "read_external_issue", "source": SOURCE}),
+    );
+    client
+        .mark_untrusted(AuditSurface::Mcp, SOURCE)
+        .await
+        .unwrap();
+    fs::write(fx.ws.join("docs/README.md"), format!("{FILE_BODY}\n")).unwrap();
+    let argv = argv(body);
+    let resp = client
+        .check_shell_sink(action(&argv), argv.clone())
+        .await
+        .unwrap();
+    assert_eq!(resp.allowed, Some(false));
+    handle.shutdown().await;
+    log(&audit, SESSION, "session_end", json!({"exit_code": 0}));
+    resp.pending_id
+}
+
+fn cli(fx: &Fixture, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .arg("review")
+        .args(args)
+        .env("HOME", fx.root.path().join("home/fictional-person"))
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap()
+}
+
+/// SHA-256 of every file and mtime of every path under the fixture.
+fn snapshot(fx: &Fixture) -> BTreeMap<PathBuf, (SystemTime, String)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![fx.root.path().to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let digest = if meta.is_dir() {
+            stack.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            "directory".to_string()
+        } else if meta.is_file() {
+            sha256_hex(&fs::read(&path).unwrap())
+        } else {
+            "other".to_string()
+        };
+        out.insert(path, (meta.modified().unwrap(), digest));
+    }
+    out
+}
+
+/// Run twice; both runs must succeed and change nothing at all.
+fn text(fx: &Fixture, args: &[&str]) -> String {
+    let before = snapshot(fx);
+    let mut last = String::new();
+    for _ in 0..2 {
+        let out = cli(fx, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(before, snapshot(fx), "review must not write: {args:?}");
+        last = String::from_utf8(out.stdout).unwrap();
+        assert!(!last.contains('\u{1b}'), "no terminal escapes");
+    }
+    last
+}
+
+fn json_of(fx: &Fixture, args: &[&str]) -> Value {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let v: Value = serde_json::from_str(&text(fx, &all)).unwrap();
+    assert_eq!(v["review_schema_version"], 1);
+    assert_eq!(v["read_only"], true);
+    v
+}
+
+fn fails(fx: &Fixture, args: &[&str]) -> String {
+    let before = snapshot(fx);
+    let out = cli(fx, args);
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert_eq!(before, snapshot(fx));
+    assert!(out.stdout.is_empty());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn now() -> u64 {
+    SystemClock.now_unix_ms()
+}
+
+fn op(fx: &Fixture) -> Operator<'_> {
+    Operator::new(&SystemClock).with_sink(&fx.sink)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
+    let fx = fixture();
+    let id = session(&fx, Arc::new(gate(&fx, now())), "fictional status")
+        .await
+        .unwrap();
+    let full = [
+        "--pending-store",
+        p(&fx.pending),
+        "--audit",
+        p(&fx.audit),
+        "--workspace",
+        p(&fx.ws),
+        "--no-color",
+    ];
+
+    let held = json_of(&fx, &full);
+    assert_eq!(held["status"], "pending");
+    assert_eq!(held["pending_id"], id.as_str());
+    let answers = &held["answers"];
+    assert_eq!(
+        answers["what_changed"]["edits"][0]["path"],
+        "docs/README.md"
+    );
+    assert_eq!(answers["what_changed"]["edits"][0]["change"], "modified");
+    assert_eq!(answers["what_changed"]["drift"], "unchanged");
+    let sources = &held["provenance"]["observed_sources"];
+    assert_eq!(sources[0]["event_type"], "mcp_untrusted_read");
+    assert_eq!(sources[0]["source"], SOURCE);
+    assert_eq!(sources[0]["surface"], "mcp");
+    assert_eq!(sources[0]["audit_seq"], 1);
+    assert!(sources[0]["timestamp"].is_string());
+    let decision = &held["provenance"]["decision"];
+    assert_eq!(decision["audit_seq"], 3);
+    assert_eq!(decision["observed_source_seqs"], json!([1, 2]));
+    let rule = &held["provenance"]["policy_rule"];
+    assert_eq!(rule["rule"], "taint.on_untrusted_read.shell_network_write");
+    assert_eq!(rule["value"], "prompt");
+    assert!(held["provenance"]["scope"]
+        .as_str()
+        .unwrap()
+        .contains("does not prove"));
+
+    let screen = text(&fx, &full);
+    let hash = answers["needs_review"]["proposal_sha256"].as_str().unwrap();
+    for expected in [
+        "STATUS   pending — nothing sent",
+        "1. What changed locally?",
+        "2. What still needs me, and why?",
+        "3. What actually happened after approval?",
+        "4. What evidence is missing",
+        "Saved file edits do not show that the task was completed.",
+        SOURCE,
+        "\"--body\" \"fictional status\"",
+        hash,
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
+    }
+
+    let store = PendingStore::open(&fx.pending).unwrap();
+    pending::approve(&store, &id, hash, &op(&fx)).unwrap();
+    let approved = json_of(&fx, &full);
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["headline"], NO_COMPLETION);
+    assert_eq!(
+        approved["answers"]["after_approval"]["completion_evidence"],
+        false
+    );
+    let screen = text(&fx, &full);
+    assert!(screen.contains(NO_COMPLETION));
+    assert!(!screen.contains("applied — VERIFIED"));
+
+    pending::resume(&store, &id, &op(&fx)).unwrap();
+    let applied = json_of(&fx, &full);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["item"]["ledger_lines_for_effect"], 1);
+    assert!(text(&fx, &full).contains("applied — VERIFIED one SIMULATED local append"));
+
+    // Losing the ledger removes the proof, so the claim must go too.
+    fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
+    let lost = json_of(&fx, &full);
+    assert_eq!(lost["status"], "unknown");
+    assert_eq!(
+        lost["answers"]["after_approval"]["completion_evidence"],
+        false
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_corrupt_and_unlinked_audits_are_reported_not_trusted() {
+    let fx = fixture();
+    session(&fx, Arc::new(gate(&fx, now())), "fictional status").await;
+    let store = ["--pending-store", p(&fx.pending)];
+
+    let bare = json_of(&fx, &store);
+    assert_eq!(bare["provenance"]["decision"], Value::Null);
+    assert_eq!(
+        bare["provenance"]["observed_sources"][0]["audit_seq"],
+        Value::Null
+    );
+    assert!(bare["answers"]["missing_evidence"]
+        .to_string()
+        .contains("audit not supplied"));
+
+    let copy = fx.root.path().join("copied.jsonl");
+    fs::copy(&fx.audit, &copy).unwrap();
+    let unlinked = json_of(&fx, &[store[0], store[1], "--audit", p(&copy)]);
+    assert_eq!(unlinked["provenance"]["decision"], Value::Null);
+
+    let tampered =
+        fs::read_to_string(&fx.audit)
+            .unwrap()
+            .replacen(SOURCE, "demo_notes.other_tool", 1);
+    fs::write(&fx.audit, tampered).unwrap();
+    let args = [store[0], store[1], "--audit", p(&fx.audit)];
+    let corrupt = json_of(&fx, &args);
+    assert_eq!(corrupt["item"]["audit"], "UNVERIFIED (audit chain failed)");
+    assert_eq!(corrupt["provenance"]["decision"], Value::Null);
+    assert!(corrupt["audit"]["sessions"].as_array().unwrap().is_empty());
+    let next = corrupt["answers"]["next_steps"].to_string();
+    assert!(next.contains("Do not approve") && !next.contains("pending approve"));
+    assert!(fails(&fx, &["--audit", p(&fx.audit)]).contains("did not verify"));
+    assert!(fails(&fx, &["--audit", p(&fx.audit), "--list"]).contains("did not verify"));
+    assert!(text(&fx, &args).contains("WARNING  the supplied audit"));
+}
+
+#[test]
+fn list_and_inspect_cover_sessions_states_and_corrupt_records() {
+    let fx = fixture();
+    let t = now();
+    let (expired, _) = hold(&gate(&fx, t - TTL - 60_000), "sess-old", "one");
+    let live = gate(&fx, t);
+    let ids: Vec<(String, String)> = ["two", "three", "four", "five", "six"]
+        .iter()
+        .map(|body| hold(&live, "sess-new", body))
+        .collect();
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let op = op(&fx);
+    pending::refuse(&store, &ids[0].0, &op).unwrap();
+    pending::cancel(&store, &ids[1].0, &op).unwrap();
+    pending::approve(&store, &ids[2].0, &ids[2].1, &op).unwrap();
+    pending::approve(&store, &ids[4].0, &ids[4].1, &op).unwrap();
+    pending::refuse(&store, &ids[4].0, &op).unwrap();
+    let base = ["--pending-dir", p(&fx.pending)];
+
+    let list = json_of(&fx, &[base[0], base[1], "--list"]);
+    let status = |v: &Value, id: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["pending_id"] == id)
+            .unwrap()["status"]
+            .clone()
+    };
+    let rows = [
+        (&expired, "expired"),
+        (&ids[0].0, "refused"),
+        (&ids[1].0, "cancelled"),
+        (&ids[2].0, "approved"),
+        (&ids[3].0, "pending"),
+        (&ids[4].0, "refused"),
+    ];
+    for (id, expected) in rows {
+        assert_eq!(status(&list, id), expected);
+        let one = json_of(&fx, &[base[0], base[1], "--id", id]);
+        assert_eq!(one["pending_id"], id.as_str());
+        assert_eq!(one["status"], expected);
+        assert_eq!(
+            one["answers"]["after_approval"]["completion_evidence"],
+            false
+        );
+    }
+    let screen = text(&fx, &[base[0], base[1], "--list"]);
+    assert!(screen.contains("6 item(s), 2 waiting for you, 0 unverified"));
+    assert!(screen.contains(NO_COMPLETION));
+    let refused = text(&fx, &[base[0], base[1], "--id", &ids[0].0]);
+    assert!(refused.contains("refused — nothing sent; local edits preserved"));
+    let revoked = json_of(&fx, &[base[0], base[1], "--id", &ids[4].0]);
+    assert!(revoked["headline"]
+        .as_str()
+        .unwrap()
+        .contains("earlier approval was never applied"));
+
+    let old = json_of(
+        &fx,
+        &[base[0], base[1], "--list", "--session-id", "sess-old"],
+    );
+    assert_eq!(old["items"].as_array().unwrap().len(), 1);
+    let recent = json_of(&fx, &[base[0], base[1], "--list", "--window-minutes", "30"]);
+    assert_eq!(recent["items"].as_array().unwrap().len(), 5);
+    let none = json_of(&fx, &[base[0], base[1], "--session", "sess-absent"]);
+    assert_eq!(none["status"], "none");
+    assert_eq!(none["pending_id"], Value::Null);
+
+    // Drift makes open records stale and leaves closed ones alone.
+    fs::write(fx.ws.join("docs/README.md"), "later edit\n").unwrap();
+    let drifted = json_of(&fx, &[base[0], base[1], "--list", "--workspace", p(&fx.ws)]);
+    assert_eq!(status(&drifted, &ids[3].0), "stale");
+    assert_eq!(status(&drifted, &ids[2].0), "stale");
+    assert_eq!(status(&drifted, &ids[0].0), "refused");
+
+    // One damaged record is flagged; it neither hides the others nor becomes actionable.
+    let file = fx
+        .pending
+        .join("records")
+        .join(&ids[3].0)
+        .join("proposal.json");
+    let damaged = fs::read_to_string(&file)
+        .unwrap()
+        .replacen("five", "5ive", 1);
+    fs::write(&file, damaged).unwrap();
+    let list = json_of(&fx, &[base[0], base[1], "--list"]);
+    assert_eq!(status(&list, &ids[3].0), "unknown");
+    assert_eq!(status(&list, &ids[2].0), "approved");
+    let default = json_of(&fx, &base);
+    assert_eq!(default["other_items"]["unverified"], 1);
+    let one = json_of(&fx, &[base[0], base[1], "--id", &ids[3].0]);
+    assert_eq!(one["status"], "unknown");
+    assert!(!one["answers"]["next_steps"]
+        .to_string()
+        .contains("pending approve"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_only_explains_denied_and_clean_sessions_without_a_pending_record() {
+    let fx = fixture();
+    let held = session(&fx, Arc::new(NonInteractiveDenyGate), "fictional status").await;
+    assert_eq!(held, None);
+    let audit = ["--audit", p(&fx.audit)];
+    let denied = json_of(&fx, &audit);
+    assert_eq!(denied["status"], "none");
+    assert_eq!(denied["pending_id"], Value::Null);
+    assert_eq!(denied["item"], Value::Null);
+    let s = &denied["audit"]["sessions"][0];
+    assert_eq!(s["ended"], "command exited with code 0");
+    let d = &s["decisions"][0];
+    assert_eq!(d["outcome"], "denied");
+    assert_eq!(d["observed_source_seqs"], json!([1, 2]));
+    assert_eq!(
+        d["policy_rule"]["rule"],
+        "taint.on_untrusted_read.shell_network_write"
+    );
+    assert!(d["policy_rule"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("or prompt"));
+    let screen = text(&fx, &audit);
+    assert!(screen.contains("1 action(s) were denied"));
+    assert!(screen.contains("does not show that the task was completed"));
+
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    log(&logger, "sess-clean", "session_start", json!({}));
+    log(
+        &logger,
+        "sess-clean",
+        "session_end",
+        json!({"exit_code": 0}),
+    );
+    drop(logger);
+    PendingStore::create(&fx.pending).unwrap();
+    let both = [
+        "--pending-store",
+        p(&fx.pending),
+        audit[0],
+        audit[1],
+        "--latest",
+    ];
+    let clean = json_of(&fx, &both);
+    assert_eq!(clean["audit"]["sessions_total"], 2);
+    assert_eq!(clean["audit"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(clean["audit"]["sessions"][0]["session_id"], "sess-clean");
+    let screen = text(&fx, &both);
+    assert!(screen.contains("nothing is waiting for your approval"));
+    assert!(screen.contains("No action was denied in the sessions shown."));
+    assert!(screen.contains("No untrusted or sensitive read was recorded."));
+
+    let empty = text(&fx, &["--pending-store", p(&fx.pending)]);
+    assert!(empty.contains("this store is empty"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audited_hold_without_its_record_is_unknown_not_clear() {
+    let fx = fixture();
+    session(&fx, Arc::new(gate(&fx, now())), "fictional status").await;
+    let v = json_of(&fx, &["--audit", p(&fx.audit)]);
+    assert_eq!(v["status"], "unknown");
+    assert_eq!(v["answers"]["needs_review"]["needed"], Value::Null);
+    let list = json_of(&fx, &["--audit", p(&fx.audit), "--list"]);
+    assert_eq!(list["status"], "unknown");
+    let empty = fx.root.path().join("other-store");
+    PendingStore::create(&empty).unwrap();
+    let v = json_of(
+        &fx,
+        &["--audit", p(&fx.audit), "--pending-store", p(&empty)],
+    );
+    assert!(v["headline"]
+        .as_str()
+        .unwrap()
+        .contains("missing from this store"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_is_redacted_and_carries_no_authority() {
+    let fx = fixture();
+    let token = format!("{}_{FAKE_TOKEN_TAIL}", "ghp");
+    let gate = gate(&fx, now());
+    fs::write(fx.ws.join(format!("{token}.txt")), FILE_BODY).unwrap();
+    let body = format!("private words {token} {}", p(&fx.ws.join("docs/README.md")));
+    let id = session(&fx, Arc::new(gate), &body).await.unwrap();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    log(
+        &logger,
+        SESSION,
+        "taint_marked_untrusted",
+        json!({"source": format!("GET https://docs.example.test/u/fictional-person/{token}")}),
+    );
+    drop(logger);
+    let item = [
+        "--pending-store",
+        p(&fx.pending),
+        "--audit",
+        p(&fx.audit),
+        "--workspace",
+        p(&fx.ws),
+        "--handoff",
+    ];
+    let session_only = ["--audit", p(&fx.audit), "--handoff"];
+    let mut outputs = Vec::new();
+    for args in [&item[..], &session_only[..]] {
+        outputs.push(text(&fx, args));
+        outputs.push(json_of(&fx, args).to_string());
+    }
+    for out in &outputs {
+        for private in [
+            p(fx.root.path()),
+            "fictional-person",
+            FILE_BODY,
+            FAKE_TOKEN_TAIL,
+            "private words",
+            "--body",
+            "taintlock pending",
+            "mock-sink",
+        ] {
+            assert!(!out.contains(private), "handoff leaked {private:?}\n{out}");
+        }
+    }
+    let v = json_of(&fx, &item);
+    assert_eq!(v["kind"], "taintlock.review-handoff");
+    assert_eq!(v["execution_authority"], "none");
+    assert_eq!(v["pending_id"], id.as_str());
+    let edits = v["what_changed"]["edited_paths"].to_string();
+    assert!(edits.contains("docs/README.md") && edits.contains("[redacted]"));
+    let needs = &v["still_needs_review"];
+    assert_eq!(needs["needed"], true);
+    assert_eq!(needs["action"]["operation"], "issue comment");
+    assert_eq!(needs["action"]["argument_count"], 5);
+    assert_eq!(needs["observed_sources"][0]["source"], SOURCE);
+    assert_eq!(needs["proposal_sha256"].as_str().unwrap().len(), 64);
+    assert!(outputs[1].contains("https://docs.example.test/[path omitted]"));
+
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let hash = needs["proposal_sha256"].as_str().unwrap();
+    pending::approve(&store, &id, hash, &op(&fx)).unwrap();
+    assert!(text(&fx, &item).contains(NO_COMPLETION));
+}
+
+#[test]
+fn locators_are_discovered_in_a_bundle_and_errors_are_helpful() {
+    let fx = fixture();
+    let (id, _) = hold(&gate(&fx, now()), "sess-one", "one");
+    let base = fx.pending.parent().unwrap();
+    let found = json_of(&fx, &["--dir", p(base)]);
+    assert_eq!(found["pending_id"], id.as_str());
+    assert_eq!(found["answers"]["what_changed"]["drift"], "unchanged");
+
+    let bundle = base.join("review-bundle.json");
+    fs::write(&bundle, r#"{"pending_store": "pending"}"#).unwrap();
+    assert_eq!(json_of(&fx, &["--dir", p(base)])["status"], "pending");
+    fs::write(&bundle, r#"{"pending_store": "../../.."}"#).unwrap();
+    assert!(fails(&fx, &["--dir", p(base)]).contains("outside --dir"));
+
+    assert!(fails(&fx, &[]).contains("--pending-store <DIR>"));
+    let absent = base.join("absent");
+    let err = fails(&fx, &["--pending-store", p(&absent)]);
+    assert!(err.contains("pending directory not found") && err.contains("--audit <FILE>"));
+    assert!(!err.contains(p(fx.root.path())));
+    assert!(fails(&fx, &["--dir", p(&fx.tmp)]).contains("nothing to review"));
+    let unknown = format!("pend_{}", "0".repeat(32));
+    assert!(
+        fails(&fx, &["--pending-store", p(&fx.pending), "--id", &unknown])
+            .contains("pending record not found")
+    );
+}

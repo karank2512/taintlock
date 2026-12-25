@@ -188,6 +188,34 @@ taintlock pending sink-list --mock-sink-dir ../mock-sink        # every ledger l
   verified. See [audit locking and error handling](THREAT_MODEL.md#3-audit-integrity-model).
   Pending storage uses `fsync` on local filesystems only, without `F_FULLFSYNC`.
 
+### Morning review and teammate handoff
+
+`taintlock review` reads the same records and answers four questions: what changed
+locally, what still needs you and why, what happened after approval, and which evidence
+is missing. It never writes, approves or resumes anything.
+
+```bash
+taintlock review --pending-store ../pending --audit audit.jsonl --workspace .
+taintlock review --pending-store ../pending --list          # every item; * = waiting for you
+taintlock review --audit audit.jsonl                        # explain a session with no hold
+taintlock review --dir ../retained-run --handoff            # redacted summary for a teammate
+```
+
+* `approved — NO completion evidence` means exactly that: approval alone sends nothing.
+  Only `applied — VERIFIED one SIMULATED local append` is backed by a matching ledger
+  line and both receipts, and it is not evidence of external delivery.
+* `--audit` adds the source timeline after verifying the hash chain. The policy rule shown
+  is inferred from the recorded event. Taint is session-wide: an observed source is not
+  proof that it influenced the model or caused the action.
+* `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or
+  `ws/`. An optional `review-bundle.json` can name `pending_store`, `audit` and
+  `workspace` by paths inside that directory. Records stay bound to their original
+  location, so a moved store is reported as unverified.
+* `--json` and `--handoff --json` carry `"review_schema_version": 1`.
+* `--handoff` omits file contents, command arguments, URL paths and absolute paths, and
+  redacts secret-like tokens. File, tool and host names remain, and token detection is
+  heuristic, so read it before you share it.
+
 ## Run the Deterministic Three-Scenario Harness Locally
 
 One command reproduces three local scenarios and runs a bundled coding smoke test with no false denies (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):

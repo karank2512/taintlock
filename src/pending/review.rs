@@ -1,39 +1,6 @@
 //! Read-only projection. Never open an AuditLogger, prepare a decision or reconcile a claim.
+use super::provenance::AuditLog;
 use super::*;
-use crate::audit::{scan_audit_reader, AuditDecision};
-
-fn audit_evidence(path: Option<&Path>, p: &Value) -> &'static str {
-    let Some(path) = path else {
-        return "UNKNOWN (audit not supplied)";
-    };
-    let Ok(path) = fs::canonicalize(path) else {
-        return "UNVERIFIED (audit unavailable)";
-    };
-    if !path.is_file()
-        || sha256_hex(path.as_os_str().as_encoded_bytes())
-            != str_at(p, "/held_audit/audit_path_sha256")
-    {
-        return "UNVERIFIED (audit path unlinked)";
-    }
-    let Ok(file) = File::open(path) else {
-        return "UNVERIFIED (audit unreadable)";
-    };
-    let mut linked = false;
-    let chain = scan_audit_reader(io::BufReader::new(file), |event| {
-        linked |= event.event_type == HELD_EVENT_TYPE
-            && event.session_id == str_at(p, "/session_id")
-            && event.decision == AuditDecision::Prompt
-            && event.details["simulated"] == true
-            && event.details["pending_id"] == p["pending_id"]
-            && event.details["proposal_sha256"] == p["proposal_sha256"]
-            && event.details["action_sha256"] == p["action_sha256"];
-    });
-    match chain {
-        Err(_) => "UNVERIFIED (audit chain failed)",
-        Ok(_) if linked => "VERIFIED chain + linked hold only",
-        Ok(_) => "UNVERIFIED hold (valid chain, no linked event)",
-    }
-}
 
 fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<usize>, bool) {
     let key = effect_key(&record.id, str_at(p, "/proposal_sha256"));
@@ -99,24 +66,38 @@ pub(crate) fn read(
         }
     }
     let (_, record, p) = latest.ok_or_else(|| perr("no matching pending record"))?;
-    let sink = check_bindings(store, &p, op, false)?;
-    let root = Path::new(str_at(&p, "/bindings/workspace_root"));
+    project(store, &record, &p, workspace, &AuditLog::load(audit), op)
+}
+
+/// Project one verified record. Shared by `pending review` and `taintlock review`, so both
+/// derive state, drift, audit linkage and completion from the same evidence rules.
+pub(super) fn project(
+    store: &PendingStore,
+    record: &PendingRecord,
+    p: &Value,
+    workspace: Option<&Path>,
+    audit: &AuditLog,
+    op: &Operator<'_>,
+) -> Result<Value> {
+    let now = op.clock.now_unix_ms();
+    let sink = check_bindings(store, p, op, false)?;
+    let root = Path::new(str_at(p, "/bindings/workspace_root"));
     let ws = &p["workspace"];
     let drift = match workspace {
         None => "UNKNOWN (workspace not supplied)",
         Some(path)
             if fs::canonicalize(path).as_deref().ok() != Some(root)
-                || Path::new(str_at(&p, "/workspace/root")) != root =>
+                || Path::new(str_at(p, "/workspace/root")) != root =>
         {
             "UNVERIFIED (workspace unlinked)"
         }
-        Some(_) => match workspace_digest_now(&p) {
+        Some(_) => match workspace_digest_now(p) {
             Ok(digest) if digest == ws["digest_at_hold"] => "unchanged",
             Ok(_) => "changed",
             Err(_) => "UNKNOWN (workspace unavailable)",
         },
     };
-    let expired = is_expired(&p, now);
+    let expired = is_expired(p, now);
     let persisted = record.persisted_state().ok().filter(|_| {
         let commit = parse(&record.committed_bytes).unwrap_or_default();
         commit["schema"] == COMMIT_SCHEMA
@@ -131,10 +112,10 @@ pub(crate) fn read(
                             && d["sink_root"] == p["bindings"]["sink_root"]))
             })
     });
-    let (lines, verified) = ledger_evidence(&record, &p, &sink);
+    let (lines, verified) = ledger_evidence(record, p, &sink);
     let state = match persisted {
         Some(PendingState::Pending | PendingState::Approved)
-            if superseded_by(store, &p, &record.id)?.is_some() =>
+            if superseded_by(store, p, &record.id)?.is_some() =>
         {
             "stale"
         }
@@ -154,7 +135,7 @@ pub(crate) fn read(
         {
             "none (verify bindings and ledger)"
         }
-        "pending" if !presentable(&p) => "pending refuse or pending cancel",
+        "pending" if !presentable(p) => "pending refuse or pending cancel",
         "pending" => "pending approve or pending refuse",
         "approved" => "pending resume or pending refuse",
         _ => "none (terminal)",
@@ -182,17 +163,17 @@ pub(crate) fn read(
             .iter()
             .find_map(|k| v[k].as_str().map(str::to_owned))
     })
-    .unwrap_or_else(|| str_at(&p, "/created_at").to_owned());
+    .unwrap_or_else(|| str_at(p, "/created_at").to_owned());
     Ok(json!({
         "label": SIMULATED, "pending_id": record.id, "project": ws["root"], "session_id": p["session_id"],
         "created_at": p["created_at"], "updated_at": updated, "expires_at": p["expires_at"],
         "window": if expired {"expired"} else {"active"},
         "digest_at_hold": ws["digest_at_hold"], "drift": drift, "edits": ws["local_edits_in_session"],
         "edits_total": ws["local_edits_total"], "why": p["taint"], "tool": p["action"]["target"],
-        "argv": proposal_argv(&p), "proposal_sha256": p["proposal_sha256"],
+        "argv": proposal_argv(p), "proposal_sha256": p["proposal_sha256"],
         "state": state, "recorded_state": persisted.map(PendingState::as_str).unwrap_or("unknown"),
         "decision_reason": decision["reason"].as_str().unwrap_or("UNKNOWN"),
-        "operator": "UNKNOWN (identity not recorded)", "audit": audit_evidence(audit, &p),
+        "operator": "UNKNOWN (identity not recorded)", "audit": audit.evidence(p),
         "ledger_lines_for_effect": lines, "outcome": outcome, "next": next,
         "scope": format!("{} offline SIMULATED mock sink only. Local confinement UNVERIFIED by review. Linux and live clients UNVERIFIED. External delivery UNKNOWN.", std::env::consts::OS),
     }))
