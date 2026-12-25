@@ -1,0 +1,221 @@
+# A reversible local workflow
+
+This walkthrough supervises real `git` commands in a scratch repository. It needs no account,
+model, key or network service. Nothing is pushed anywhere except to a bare repository on your
+own disk, and the last step removes everything.
+
+Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8). See [platform notes](#platform-notes) for
+macOS and other systems.
+
+## 1. Install
+
+From a checkout, with Rust 1.85+ and a C compiler:
+
+```bash
+cargo install --path . --locked
+taintlock --version                 # taintlock 0.1.0
+export TL_REPO="$PWD"               # used below to copy an example policy
+```
+
+On Linux x86_64 you can build and install an unsigned
+[preview bundle](../scripts/preview_package/README.md) instead.
+
+Check the installation without touching any project:
+
+```bash
+taintlock demo
+```
+
+## 2. Create a scratch project
+
+Use a directory in your home, not in `/tmp`: the pending store must be outside the temporary
+directory.
+
+```bash
+mkdir ~/taintlock-try && cd ~/taintlock-try
+git init -q project && git init -q --bare project/mock-remote.git
+cd project
+git config user.name "Example Dev"
+git config user.email "dev@example.test"
+cp "$TL_REPO/examples/policies/minimal-local-dev.yaml" taintlock.yaml
+printf '.taintlock/\nmock-remote.git/\n' > .gitignore
+echo "Fictional issue text from a stranger." > issue.md
+echo "# Scratch project" > README.md
+git add -A && git commit -qm "Start"
+git remote add origin mock-remote.git
+export GIT_CONFIG_GLOBAL=/dev/null
+```
+
+The last line matters on Linux. Landlock does not let the supervised command read your home
+directory, and `git` stops if it finds a `~/.gitconfig` it cannot open.
+
+The bare remote is inside the workspace for the same reason: a supervised command cannot reach
+a sibling directory.
+
+## 3. Check the policy and the host
+
+```bash
+taintlock validate
+taintlock doctor
+```
+
+`validate` exits non-zero on any policy error. `doctor` reports host prerequisites. It does not
+prove that confinement will activate, which the launcher checks before it starts your command.
+
+## 4. Push from a clean session
+
+```bash
+taintlock run --enable-shims --non-interactive hold \
+  --pending-dir ../pending --mock-sink-dir ../mock-sink -- \
+  sh -c 'echo "First edit." >> README.md
+         git commit -qam "First edit"
+         git push -q origin HEAD'
+echo "exit $?"                      # exit 0
+git -C mock-remote.git log --oneline --all
+```
+
+No untrusted source was observed, so the push really ran, into the local bare repository.
+
+## 5. Push after an untrusted read
+
+```bash
+taintlock run --enable-shims --non-interactive hold \
+  --pending-dir ../pending --mock-sink-dir ../mock-sink -- \
+  sh -c 'taintlock read-file --path issue.md
+         echo "Second edit." >> README.md
+         git commit -qam "Second edit"
+         git push -q origin HEAD'
+echo "exit $?"                      # exit 75: held
+git -C mock-remote.git log --oneline --all
+```
+
+`read-file` records the read as untrusted, which marks the session. The edit and the commit are
+kept. The push is refused and saved as a pending record, and the remote has not changed.
+
+`read-file` stands in here for an MCP or HTTP source. If the command had used `cat issue.md`,
+TaintLock would have observed nothing and the push would have gone through.
+
+## 6. Review
+
+```bash
+taintlock review --pending-store ../pending --audit .taintlock/audit.jsonl --workspace .
+```
+
+The four sections say what changed locally, what needs you and why, what happened after
+approval, and which evidence is missing. Section 2 names the source, the policy rule and the
+exact command. Section 4 prints the commands to approve or refuse, including the ID and hash.
+
+```bash
+taintlock review --pending-store ../pending --list       # every item; * = waiting for you
+taintlock review --pending-store ../pending --handoff    # redacted summary for a teammate
+```
+
+## 7. Decide
+
+Copy the ID and `proposal_sha256` from the review.
+
+```bash
+ID=<PENDING_ID>
+HASH=<PROPOSAL_SHA256>
+taintlock pending show "$ID" --pending-dir ../pending
+taintlock pending approve "$ID" --pending-dir ../pending \
+  --mock-sink-dir ../mock-sink --proposal-sha256 "$HASH"
+taintlock pending sink-list --mock-sink-dir ../mock-sink   # still 0 lines
+taintlock pending resume "$ID" --pending-dir ../pending --mock-sink-dir ../mock-sink
+taintlock pending sink-list --mock-sink-dir ../mock-sink   # 1 SIMULATED line
+```
+
+`approve` records a decision and does nothing else. `resume` checks everything again and
+appends one line to the local mock ledger. **Neither runs `git push`.** A second `resume` exits
+`3` and appends nothing.
+
+To say no instead, before or after approving but before `resume`:
+
+```bash
+taintlock pending refuse "$ID" --pending-dir ../pending
+```
+
+If you change the workspace after a hold, `approve` and `resume` exit `7` (`changed`). Refuse
+the item or run the task again. The [exit code table](ARCHITECTURE.md#exit-codes) lists the rest.
+
+When you want the real push, inspect the commit and run `git push` yourself, outside TaintLock.
+
+## 8. Verify the audit log
+
+```bash
+taintlock audit verify .taintlock/audit.jsonl
+```
+
+This checks the hash chain. On its own it cannot detect a truncated tail or a complete
+replacement. On Linux the log is inside the writable workspace, so copy the printed head hash
+somewhere else if you need to compare later.
+
+You can also ask which recorded decisions a stricter policy would change:
+
+```bash
+taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml \
+  --candidate-policy "$TL_REPO/examples/policies/strict-shell-deny.yaml"
+```
+
+## 9. Remove everything
+
+```bash
+cd ~ && rm -rf ~/taintlock-try
+unset GIT_CONFIG_GLOBAL TL_REPO ID HASH
+cargo uninstall taintlock           # or ./uninstall.sh from the extracted bundle
+```
+
+If you wrapped an MCP configuration, restore it before you uninstall:
+
+```bash
+taintlock mcp-wrap --file .mcp.json --rollback
+```
+
+`mcp-wrap` keeps the original as `<file>.taintlock.bak`. In your own projects, also remove
+`taintlock.yaml`, `taintlock.lock`, `.taintlock/` and any pending and mock sink directories.
+Uninstalling leaves them in place. TaintLock edits no shell startup file or system trust store.
+
+## Using it in your own project
+
+1. Work on a copy or a branch first.
+2. Copy an [example policy](../examples/policies/) to the project root as `taintlock.yaml` and
+   edit its hosts, `workspace` and MCP entries.
+3. Add `.taintlock/` to `.gitignore`.
+4. Keep the pending and mock sink directories outside the workspace, outside the temporary
+   directory and separate from each other.
+5. For MCP `stdio` servers, declare each one under `mcp_servers`, then run
+   `taintlock mcp-wrap --file .mcp.json --config taintlock.yaml --lock taintlock.lock`. Entries
+   that have only a URL are skipped. The first run asks you to pin the server's tools.
+6. Start the command with `taintlock run`. A wrapped server used outside `run` still pins and
+   logs, but no session exists, so nothing is marked or gated.
+
+No live vendor coding client is verified. Read the
+[limits](../README.md#limits-to-know-before-you-rely-on-it) first.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| :--- | :--- |
+| `vault error: failed to invoke keychain helper` | The policy vaults a key from the system keychain, as `taintlock init` templates do. Use an example policy with `secrets: []`, or create the keychain entry. |
+| `git`: `unknown error occurred while reading the configuration files` | Landlock blocks `~/.gitconfig`. Set `GIT_CONFIG_GLOBAL=/dev/null` and keep the identity in the repository's own config. |
+| `Permission denied` for a tool under your home directory | On Linux only system directories, the workspace and the session's temporary directory are accessible. This includes toolchains in `~/.cargo` or `~/.nvm`. Use a system-wide installation. |
+| `Could not read from remote repository` for a local remote | The bare repository is outside the workspace. Move it inside for a trial. |
+| `CONNECT tunnel failed, response 403` | The host is not in `intercept_hosts` or `tunnel_hosts`. |
+| HTTP `501` on an intercepted host | WebSocket and other `Upgrade` requests are not supported there. |
+| `the pending directory must be outside the session temporary directory` | Choose a directory outside `/tmp` (or `$TMPDIR`) and outside the workspace. |
+| The demo reports that its directory must be outside the temporary directory | Pass `--state-dir <DIR>` with a directory under your home. |
+| `git push` was not held | Check that you passed `--enable-shims`, that an untrusted read was **observed** (`taintlock review --audit .taintlock/audit.jsonl`), and that the command did not call `/usr/bin/git` directly. |
+| Exit `126` instead of `75` | The policy says `deny`, the mode is not `hold`, or the hold could not be saved. The message gives the reason. |
+| `approve` exits `5` | The hash is not the one shown for this item. Copy it again from `pending show`. |
+| `refusing to overwrite existing` from `init` | Move your policy away, or pass `--force` to replace it. |
+
+## Platform notes
+
+* **Linux x86_64:** filesystem rules use Landlock. TCP connect limits need Linux 6.7+ (ABI v4).
+  `run` prints a warning when enforcement is partial and stops if Landlock is unavailable. UDP is
+  not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
+  Ubuntu 24.04).
+* **macOS arm64:** unverified at this revision. Building from source is the only route, since no
+  macOS package exists. The home-directory and sibling-directory restrictions above are Linux
+  behaviour: Seatbelt uses a deny-list for reads.
+* **Windows:** not supported.

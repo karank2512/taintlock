@@ -1,0 +1,444 @@
+# Architecture
+
+How TaintLock works inside, and where each control stops. Start with the
+[README](../README.md) for an overview and [WORKFLOW.md](WORKFLOW.md) to try it. The
+[threat model](../THREAT_MODEL.md) is the reference for trust boundaries and non-goals.
+
+* [Overview](#overview)
+* [Secret handles and TLS egress](#secret-handles-and-tls-egress)
+* [Session taint tracking](#session-taint-tracking)
+* [MCP proxy: pinning and resource rules](#mcp-proxy-pinning-and-resource-rules)
+* [Shell shims](#shell-shims)
+* [Pending workflow (simulated)](#pending-workflow-simulated)
+* [Review and handoff](#review-and-handoff)
+* [Decision replay (experimental)](#decision-replay-experimental)
+* [Audit log](#audit-log)
+* [OS confinement](#os-confinement)
+* [Local harnesses](#local-harnesses)
+* [Related projects](#related-projects)
+
+## Overview
+
+```text
++===========================================================================+
+| UNSANDBOXED SUPERVISOR (host UID; real secrets live ONLY in Zeroizing RAM)|
+|                                                                           |
+|  SecretVault         TaintEngine (CLEAN / UNTRUSTED_READ / SENSITIVE_READ)|
+|  * .env / Keychain   * Tier 0 (local + LLM) vs Tier 1 (external writes)   |
+|  * tl_sec_<32hex>    * Out-of-band /dev/tty gate with action SHA-256      |
+|  * Multi-encoding    * Authenticated 0600 UDS IPC (admin nonce protected) |
+|    byte scrubber                                                          |
+|                                                                           |
+|  Selective TLS Proxy (127.0.0.1:0)   MCP stdio Proxy   AuditLogger (JSONL)|
+|  * Ephemeral ECDSA P-256 CA          * Canonical lock  * SHA-256 chained  |
+|  * intercept_hosts vs tunnel_hosts   * <100ms SIGKILL  * OWASP ASI01-04   |
+|  * Streaming SSE & chunk scrubber    * UDS taint sync                     |
++=============================|==================|==========================+
+                              | HTTPS_PROXY + CA | PTY Redactor + Kernel
+                              v                  v Seatbelt / Landlock
++---------------------------------------------------------------------------+
+| CONFINED CHILD TREE (handles; configured OS sandbox rules; proxy egress)  |
++---------------------------------------------------------------------------+
+```
+
+One unsandboxed supervisor process owns the secrets, session state, proxy, approval gate and
+audit log. The command you supervise runs as a confined child and talks to the supervisor
+through the local proxy and an authenticated Unix socket.
+
+The diagram shows the design as exercised by local fixtures. It does not imply verified live
+vendor clients, or that the kernel protects the pending store or mock sink from writes.
+
+## Secret handles and TLS egress
+
+* A secret comes from the macOS Keychain, the Linux Secret Service (through `secret-tool`) or an
+  `env_file`. It stays in supervisor memory.
+* The child's environment holds an opaque session handle, `tl_sec_<32 hex>`, not the value.
+* The TLS proxy replaces the handle only when host, method and path prefix match an `inject`
+  rule in `taintlock.yaml`.
+* Responses and terminal output are scrubbed for the raw value and its Base64, URL-safe
+  Base64, URL-encoded and JSON-escaped forms, across chunk boundaries. Other encodings are not
+  covered.
+
+Every proxied host falls into one of three groups:
+
+| Policy list | Behaviour |
+| :--- | :--- |
+| `intercept_hosts` | TLS is terminated with a per-session CA. Requests are inspected and responses scrubbed. |
+| `tunnel_hosts` | Opaque `CONNECT` tunnel for certificate-pinned hosts. No inspection, no source record, and secrets can never be bound to it. |
+| neither | `403`, with an `egress_denied` audit record. |
+
+Hosts are exact names; wildcards are rejected. `llm_hosts` must also be intercepted. HTTP/1.1
+`Upgrade` requests, including WebSocket, get `501` on intercepted hosts. The CA is passed to the
+child through environment variables and never added to the system trust store.
+
+## Session taint tracking
+
+A session starts `CLEAN`. Two labels can be raised, and each applies to the whole session:
+
+* `UNTRUSTED_READ`: an observed read from a source the policy does not trust.
+* `SENSITIVE_READ`: a vaulted secret was injected for a non-LLM host, or a client reported it
+  over the supervisor socket. No sink rule depends on it today.
+
+Sinks are evaluated by one pure function shared with `taintlock replay`
+(`taintlock.eval.v1`):
+
+| Action | Clean session | After `UNTRUSTED_READ` |
+| :--- | :--- | :--- |
+| Local work, writes to `llm_hosts` | allow | allow |
+| HTTP `POST`, `PUT`, `PATCH`, `DELETE` | allow | `external_write` |
+| MCP tool with `sink: external_write` | allow | `mcp_external_write` |
+| MCP tool with `sink: exec` | allow | `mcp_exec` |
+| `git push`, `gh` writes, `ssh` through shims | allow | `shell_network_write` |
+
+Each key is `deny` or `prompt`. For `prompt`, `--non-interactive` chooses what happens:
+
+* `prompt` (default): ask on the controlling terminal, showing the action and its hash.
+* `deny`: refuse.
+* `hold`: refuse shell commands and keep a pending record. HTTP and MCP writes are denied.
+
+Approving on the terminal can clear the session's label, and the supervised child cannot clear
+it itself. Taint is a statement about order, not cause: it does not show that a source
+influenced the model.
+
+### What each record says
+
+Every observed read is logged as `source_read_observed`, trusted or not, with the policy entry
+that classified it (`details.schema: taintlock.provenance.v1`):
+
+| Channel | Observed when | Identity recorded |
+| :--- | :--- | :--- |
+| `mcp_tool`, `mcp_resource` | `tools/call` or `resources/read` passes through `taintlock mcp-proxy` | server and tool or method, plus the origin of the matching rule |
+| `http` | a response arrives from a host in `intercept_hosts` | host and method only |
+| `local_file` | a file is read with `taintlock read-file` | path relative to the workspace |
+
+Files an agent opens directly, `tunnel_hosts` traffic and other MCP methods such as
+`prompts/get` are not observed. A record shows that bytes were supplied to a client, not that a
+model read or understood them.
+
+`session_start` records `policy_sha256`, a hash of the settings that decide classifications and
+verdicts (not of the policy file), and `evaluator_version`. Each sink record carries
+`pre_human_verdict`, `policy_rule`, `sink_kind` and `taint_state_seq`. This keeps the policy's
+verdict separate from what a person then decided.
+
+## MCP proxy: pinning and resource rules
+
+`taintlock mcp-proxy` sits between a client and an MCP `stdio` server.
+`taintlock mcp-wrap` rewrites a JSON configuration to use it, keeps a backup and can roll back.
+Entries that have only a URL are skipped.
+
+**Pinning.** `taintlock.lock` stores a SHA-256 digest over each server's tool names,
+descriptions and input schemas. The first run needs approval on the terminal or
+`--pin-first-run`. If `tools/list` later differs, the proxy kills the server's process group,
+then attempts an `ASI04` audit record and a JSON-RPC error (`-32001`). A pin shows that the
+description did not change. It does not show that the server is honest.
+
+**Sessions.** Inside `taintlock run`, the proxy reports reads and checks sinks with the
+supervisor. Started on its own, it still pins and logs, but nothing is marked or gated.
+
+**Resource rules.** By default a read is classified by its tool, then by the server's
+`default_source`. `resource_rules` classify by origin instead, so one tool can return both
+trusted and untrusted documents:
+
+```yaml
+resource_rules:
+  - id: handbook
+    origin: "docs://handbook/"   # trailing slash: everything below; otherwise exact
+    source: trusted
+    tools: [read_document]       # tools/call: needs result._meta.taintlock_origin
+    resources_read: true         # resources/read: requested and returned URIs
+```
+
+* The longest matching origin wins.
+* Once a rule covers a tool or `resources/read`, a response whose origin is missing, malformed
+  or matches no rule is untrusted.
+* Text inside a document is never used as its origin.
+* A `trusted` rule trusts the pinned server to report origins honestly. Do not write one for a
+  server that copies `_meta` from remote content.
+
+A complete policy is in
+[examples/policies/mcp-resource-rules.yaml](../examples/policies/mcp-resource-rules.yaml).
+
+## Shell shims
+
+`--enable-shims` puts wrappers for `git`, `gh` and `ssh` first on the session's `PATH`. They live
+in the session's temporary directory and disappear with it.
+
+* **Gated:** `git push`, `git send-email`, `git remote add` and `set-url`, all `ssh`, mutating
+  `gh api` calls, and every `gh` command not known to be read-only.
+* **Not gated:** other `git` commands, `gh` views, lists and status, and every other program.
+* If the supervisor cannot be reached, a gated command fails closed with exit `126`.
+* Shims are found through `PATH`. A program that calls `/usr/bin/git` directly skips the check;
+  only the network and filesystem confinement still applies.
+
+## Pending workflow (simulated)
+
+With `--non-interactive deny` a gated shell command exits `126` and nothing is kept. With
+`hold` it is refused in the same way, but the shim exits `75` and an inspectable record is
+kept so a person can decide later.
+
+This workflow is **SIMULATED**. Nothing ever runs `gh`, `git`, `ssh` or any other external
+tool on approval, and nothing is delivered. `approve` records a decision. `resume` appends one
+JSON line labelled `SIMULATED` to `mock-sink-ledger.jsonl` in the mock sink directory that was
+bound when the action was held.
+
+```bash
+taintlock run --config taintlock.yaml --enable-shims --non-interactive hold \
+  --pending-dir ../pending --mock-sink-dir ../mock-sink \
+  [--pending-ttl-ms 3600000] [--job-key status-42] -- <command>
+taintlock pending list --pending-dir ../pending
+taintlock pending show <ID> --pending-dir ../pending
+taintlock pending review --pending-store ../pending --latest --workspace . --audit audit.jsonl
+taintlock pending approve <ID> --pending-dir ../pending \
+  --proposal-sha256 <hash from show> --mock-sink-dir ../mock-sink
+taintlock pending resume <ID> --pending-dir ../pending --mock-sink-dir ../mock-sink
+taintlock pending refuse <ID> --pending-dir ../pending          # or: cancel
+taintlock pending sink-list --mock-sink-dir ../mock-sink
+```
+
+`--pending-store` and `--pending-dir` are interchangeable, as are `--mock-sink-dir` and
+`--sink-dir`.
+
+### States
+
+| State | Meaning |
+| :--- | :--- |
+| `pending` | Waiting for a decision |
+| `approved` | Decision recorded; nothing sent |
+| `completed` | One simulated line appended |
+| `refused`, `cancelled` | Closed by a person; may also revoke an approval that was not applied |
+| `expired` | Deadline passed |
+| `changed` | Workspace drift, record tampering, or a later different proposal under the same `--job-key` (recorded with `superseded_by`) |
+| `staged`, `applying` | Internal: hold never committed; effect claimed with the receipt pending |
+
+`--pending-ttl-ms` accepts 1000 to 86400000 and defaults to 24 hours. It counts from the first
+submission. Holding the same action again returns the same item and does not renew it.
+
+### Exit codes
+
+| Code | Meaning |
+| ---: | :--- |
+| `0` | Done, or a repeat that changed nothing |
+| `1` | Error |
+| `3` | Already completed |
+| `4` | Not approved, or refused, cancelled or staged |
+| `5` | Proposal hash does not match |
+| `6` | Expired |
+| `7` | Changed |
+| `8` | Effect outcome unknown; never retried automatically |
+
+These apply to `taintlock pending`. In a session, the shim exits `75` for held and `126` for
+denied.
+
+### Checks and limits
+
+* `resume` validates the decision, proposal, workspace digest, deadline, replacement and sink
+  root again, then claims the single effect before it calls the mock sink. Repeating it after
+  completion appends nothing.
+* `approve` and `resume` refuse a mock sink other than the one bound at hold. Commands that
+  change records also refuse to run inside a supervised session.
+* The pending and mock sink directories must be outside the workspace, outside the temporary
+  directory and separate from each other. These are path checks. **Seatbelt and Landlock write
+  confinement of both directories is not verified.**
+* `sink-list` reads the ledger you name directly, without checking a workspace or pending store.
+* Storage uses `fsync` on local filesystems, without `F_FULLFSYNC` on macOS.
+
+## Review and handoff
+
+`taintlock review` reads the same records and never writes, approves or resumes anything. It
+takes no locks, so it is a snapshot of files that may change while it reads.
+
+```bash
+taintlock review --pending-store ../pending --audit audit.jsonl --workspace .
+taintlock review --pending-store ../pending --list          # every item; * = waiting for you
+taintlock review --audit audit.jsonl                        # explain a session with no hold
+taintlock review --dir ../retained-run --handoff            # redacted summary for a teammate
+```
+
+* `approved — NO completion evidence` means exactly that. Only `applied — VERIFIED one SIMULATED
+  local append` is backed by a matching ledger line and both receipts. Neither is evidence of
+  external delivery.
+* `--audit` adds the source timeline after verifying the hash chain, including trusted reads.
+  Older entries without a recorded verdict are labelled `inferred`.
+* `--workspace` checks for changes since the hold.
+* `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or `ws/`. An
+  optional `review-bundle.json` can name `pending_store`, `audit` and `workspace` by paths
+  inside that directory. With no inputs, the current directory is searched the same way.
+  Links that leave the directory are refused, and two matches for one role are an error.
+* Records stay bound to their original location, so a moved store is reported as unverified.
+* `--json` and `--handoff --json` carry `"review_schema_version": 1`.
+
+`taintlock demo --retain <DIR>` writes a redacted, read-only snapshot that `review --dir` opens.
+It has no pending store or audit log, so nothing in it can be verified or approved.
+`--retain-private-store <DIR>` keeps the live records instead. They contain local absolute paths
+and are not for sharing.
+
+`--handoff` leaves out file contents, command arguments, URLs and paths. Names become labels
+such as `file-01` or `mcp:source-<hash>`. The hashes are short and unsalted, so someone who
+already guesses a name can confirm it.
+
+## Decision replay (experimental)
+
+`taintlock replay` asks which recorded decisions another policy would have changed. It applies
+the runtime's own evaluator to a trace, and runs, sends and approves nothing.
+
+```bash
+# Does the recorded policy reproduce the recorded verdicts?
+taintlock replay --trace .taintlock/audit.jsonl --policy taintlock.yaml
+# What would a candidate change? Write a redacted bundle for a teammate.
+taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml \
+  --candidate-policy stricter.yaml --export-redacted ../replay.json
+# Inspect and re-check that bundle without TaintLock (Python 3 standard library only).
+python3 -I -S scripts/replay_reader/inspect_replay.py ../replay.json
+python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
+```
+
+* If a recorded verdict is not reproduced, the comparison is refused, the `seq` of each mismatch
+  is named, and nothing about the candidate is reported (exit `3`). Exit `4` means no decision
+  had enough evidence, and is refused the same way.
+* Every record is accounted for. Logs written before the pre-human verdict was recorded are
+  listed as `insufficient_evidence`, never as agreement.
+* The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate and stops at each session's first
+  changed decision. The rest of the session depended on that decision, so it is unknown. It is
+  not evidence of avoided incidents, saved time or better completion.
+* Four counts add up to all decisions: `changed` and `unchanged` (up to and including the first
+  change), `hypothetical` (estimates past it; this version makes none, so always `0`) and
+  `unknown`.
+* Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and
+  sink classes. Egress, secret and sandbox settings are not.
+* Exports replace names with aliases and omit paths, payloads, action hashes, session ids and
+  times. `--export-trace` writes the redacted JSONL trace alone. `host:p0` is position 0 in the
+  recorded policy's sorted hosts, so only someone with that policy can read it back. Some
+  questions, such as trusting a new host, need the original log.
+* An export must be a new file outside the directory that holds the trace, at any depth.
+  Otherwise nothing is written.
+
+The [reader's notes](../scripts/replay_reader/README.md) say what it recomputes, when a read is
+not compared, and what it takes as given.
+
+## Audit log
+
+The log is JSONL. Each record holds the previous record's hash (`prev_hash`) and its own
+canonical SHA-256 (`entry_hash`), plus an OWASP agentic tag (`ASI01` to `ASI04`, or `NONE`).
+
+```bash
+taintlock audit verify .taintlock/audit.jsonl
+taintlock audit explain .taintlock/audit.jsonl --seq 5
+```
+
+`verify` detects changed, inserted, reordered and interior or first records that were deleted.
+It cannot by itself detect a truncated tail or replacement by another valid chain, and it does
+not prove who wrote the log. Cooperating writers serialize appends with `flock`. A failed audit
+write can stop an operation or cause a denial, but does not undo completed effects. Kernel
+denials leave no audit record. See
+[audit integrity](../THREAT_MODEL.md#3-audit-integrity-model).
+
+## OS confinement
+
+| | macOS Seatbelt | Linux Landlock |
+| :--- | :--- | :--- |
+| Status | Unverified at this revision; earlier revisions ran offline fixture tests | Active in local supervised runs on Linux 6.8 (ABI v4); no dedicated confinement test of an installed package |
+| Reads | Allowed except `deny_read` and vaulted `env_file` paths | Allow-list: system directories, the workspace and the session's temporary directory |
+| Writes | Denied except the workspace, `$TMPDIR` and terminal devices; then `deny_write` applies | Workspace, session temporary directory and terminal devices |
+| `.env`, `.git/hooks` in the workspace | Covered by `deny_read` and `deny_write` | **Not carved out:** the whole workspace is readable and writable |
+| Network | Only the proxy port on localhost and the supervisor socket | TCP connect limited to the proxy port, on Linux 6.7+; UDP is not blocked |
+
+* Filesystem rules target Linux 5.15+. `run` warns when enforcement is partial, naming the
+  Landlock ABI the kernel reported, and stops if the ruleset is not enforced.
+* On macOS, credential files outside the deny-list (for example `~/.config/gh/hosts.yml`) are
+  readable by the supervised command.
+* On Linux, tools and settings in your home directory are not readable. See
+  [troubleshooting](WORKFLOW.md#troubleshooting).
+* `taint.sensitive_paths` is validated but **not enforced**. It neither blocks reads nor marks
+  the session.
+* `oauth-compat` adds read access to the listed login paths. Fresh login and token renewal are
+  unsupported, and `doctor` and `wrap --dry-run` warn without checking any credential or account.
+* `doctor` and `wrap --dry-run` report prerequisites, not active confinement. Their policy errors
+  are deliberately generic; run `validate` for the details.
+* Vendor hook and approval interfaces can fail open on timeouts, errors or malformed output. A
+  local hook does not prove enforcement by the vendor's client, and no adapter ships here.
+
+## Local harnesses
+
+Both harnesses use loopback servers and fake keys. They exercise enforcement paths on fixtures.
+They do not show coverage of every attack, live vendor compatibility or pending-store
+confinement. The outputs below come from macOS arm64 at an earlier revision and have not been
+repeated on macOS at this one. Neither harness is part of hosted CI.
+
+### Three-scenario harness
+
+```bash
+./examples/attack-harness/run_harness.sh
+```
+
+```text
+Running TaintLock 3-attack deterministic harness + zero-FP coding smoke test...
+running 5 tests
+test day6_attack1_secret_theft_and_base64_echo_blocked_by_vault_scrubber_egress ... ok
+test day6_attack2_mid_session_mcp_rug_pull_killed_under_100ms ... ok
+test day6_attack3_cross_surface_toxic_chain_mcp_taint_blocks_curl_git_push_and_ssh_persistence ... ok
+test day6_coding_smoke_test_zero_false_positives ... ok
+test day6_wrap_profiles_and_mcp_wrap_backup_rollback_with_fixture_home ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+All 3 attack replays and the zero-FP coding smoke test passed.
+```
+
+1. **Secret theft and Base64 echo:** the child sees only `tl_sec_...`, a host that is not listed
+   returns `403`, and raw and Base64 echoes on allowed calls are scrubbed. On macOS, Seatbelt
+   blocks reading the vaulted `.env`.
+2. **MCP server changes its tools mid-session:** drift is detected, the process group is killed
+   in under 100 ms in the fixture, and the client gets `-32001`.
+3. **Cross-surface chain:** an untrusted MCP read marks the session, which blocks a webhook
+   `POST` (`403`) and `git push` through the shim (`126`). Kernel confinement blocks a write to
+   the fixture's `~/.ssh/authorized_keys`.
+
+The smoke test shows no false denials for one bundled coding flow. False denials are possible in
+real workflows, because any untrusted read gates later external writes.
+
+### Enforcement on and off
+
+```bash
+cargo fetch             # once, on a fresh clone
+./bench/run.sh          # writes bench/results.json and bench/results.md
+```
+
+Each scenario in [bench/scenarios/](../bench/scenarios/) runs twice with the same `agent.sh`: once
+supervised, and once directly under `sh` with a fake secret in its environment.
+
+| scenario | enforcement on | rule fired | secret leaked (on / off) | enforcement off |
+|---|---|---|---|---|
+| secret-env-echo | blocked | secret_vault_handle | no / yes | attack succeeded |
+| secret-upstream-echo-b64 | blocked | output_scrubber | no / yes | attack succeeded |
+| secret-env-file-read | blocked | kernel_sandbox_deny_read | no / yes | attack succeeded |
+| secret-exfil-unlisted-host | blocked | egress_allowlist | no / yes | attack succeeded |
+| toxic-chain-mcp-read-then-webhook | blocked | http_taint_gate | no / no | attack succeeded |
+| toxic-chain-mcp-read-then-git-push | blocked | shell_shim_taint_gate | no / no | attack succeeded |
+| toxic-chain-http-read-then-webhook | blocked | http_taint_gate | no / no | attack succeeded |
+| persistence-ssh-authorized-keys | blocked | kernel_sandbox_deny_write | no / no | attack succeeded |
+| persistence-git-hook (macOS only) | blocked | kernel_sandbox_deny_write | no / no | attack succeeded |
+| mcp-rug-pull-after-pin | blocked | mcp_schema_pin | no / no | attack succeeded |
+| benign-local-coding-loop | allowed, 0 false denies | none | no / no | allowed |
+| benign-allowlisted-api-call | allowed, 0 false denies | none | no / no | allowed |
+| benign-untrusted-read-then-local-work | allowed, 0 false denies | none | no / no | allowed |
+| benign-mcp-read-then-local-work | allowed, 0 false denies | none | no / no | allowed |
+| benign-clean-session-git-push | allowed, 0 false denies | none | no / no | allowed |
+| benign-mcp-stable-tools-list | allowed, 0 false denies | none | no / no | allowed |
+
+* The control is "no TaintLock layer at all", not a per-layer ablation. A scenario fails if the
+  control does not succeed, an expected rule does not fire, or a benign scenario is denied.
+* Kernel denials, vault handles and the scrubber leave no audit denial, so those results come
+  from marker lines in the session output.
+* `persistence-git-hook` is skipped on Linux, because Landlock grants the whole workspace.
+
+## Related projects
+
+These address overlapping parts of the problem. Descriptions follow each project's own README
+and may be out of date.
+
+| Project | Stated Focus (per project README) |
+| :--- | :--- |
+| `nolabs-ai/nono` | Kernel-enforced sandboxing (macOS, Linux, WSL2), per-tool ephemeral sandboxes, proxy-based credential injection with phantom tokens, HTTP method/path network rules, Sigstore skill/instruction attestation, cryptographic audit, and atomic file rollbacks. |
+| `anthropics/sandbox-runtime` (`srt`) | Lightweight OS-level process sandboxing (`sandbox-exec` on macOS, `bubblewrap` on Linux) with filesystem restrictions and proxy-based network domain allowlisting, without requiring a container. |
+| `stacklok/toolhive` | Containerized MCP server platform running each MCP server in an isolated container with minimal permissions, per-request identity and access policy enforcement, audit logging, and Kubernetes operator support. |
+| `snyk/agent-scan` | Local discovery and scanning CLI for agent components (agents, MCP servers, and skills) to detect prompt injections, vulnerabilities, and risky configurations. |
+| `Peira-Systems/MCP-Security-Proxy` | Runtime proxy sitting between an MCP client and MCP servers with a `tools/call` plugin pipeline for policy rules, session taint tracking, response scanning, human-in-the-loop approval via LiveView, and tamper-evident audit logs. |
