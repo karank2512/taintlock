@@ -9,6 +9,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
+use crate::demo::{
+    handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
+    DemoReceiverArgs,
+};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::lockfile::Lockfile;
@@ -68,12 +72,24 @@ pub enum Commands {
     /// `approve` records a decision. A successful first `resume` appends one local SIMULATED line.
     /// No external tool is executed.
     Pending(PendingArgs),
+    /// Compare trusted and untrusted MCP sources through the real supervisor (OFFLINE SIMULATION).
+    /// Uses a deterministic client and a local mock receiver. Nothing is sent.
+    Demo(DemoArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
     /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
     #[command(name = "__shim", hide = true)]
     Shim(ShimArgs),
+    /// Internal `taintlock demo` fixture: local stdio MCP server.
+    #[command(name = "__demo-mcp-server", hide = true)]
+    DemoMcpServer,
+    /// Internal `taintlock demo` fixture: deterministic client.
+    #[command(name = "__demo-client", hide = true)]
+    DemoClient(DemoClientArgs),
+    /// Internal `taintlock demo` fixture: local mock receiver.
+    #[command(name = "__demo-receiver", hide = true)]
+    DemoReceiver(DemoReceiverArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -462,6 +478,10 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
         }
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
+        Commands::Demo(args) => handle_demo(args),
+        Commands::DemoMcpServer => run_demo_mcp_server(),
+        Commands::DemoClient(args) => run_demo_client(args),
+        Commands::DemoReceiver(args) => run_demo_receiver(args),
     }
 }
 

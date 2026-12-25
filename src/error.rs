@@ -42,6 +42,8 @@ pub enum TaintLockError {
         planned_day: String,
     },
     CliUsage(String),
+    /// `taintlock demo` fixture or comparison error.
+    Demo(String),
     /// Local pending-approval workflow error. Messages never include absolute paths.
     Pending(String),
 }
@@ -110,6 +112,7 @@ impl fmt::Display for TaintLockError {
                 command, planned_day
             ),
             Self::CliUsage(msg) => write!(f, "CLI error: {}", msg),
+            Self::Demo(msg) => write!(f, "demo error: {}", msg),
             Self::Pending(msg) => write!(f, "SIMULATED pending workflow error: {}", msg),
         }
     }
