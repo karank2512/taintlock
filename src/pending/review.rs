@@ -24,7 +24,8 @@ fn decision_consistent(d: &Value) -> bool {
 
 /// Whether an approval decision agrees with itself, the proposal and the proposal window.
 fn approval_consistent(record: &PendingRecord, d: &Value, p: &Value) -> bool {
-    d["schema"] == DECISION_SCHEMA
+    record.belongs(d)
+        && d["schema"] == DECISION_SCHEMA
         && d["decision"] == "approved"
         && decision_consistent(d)
         && stamp(d, "decided").is_some_and(|ms| !is_expired(p, ms))
@@ -55,6 +56,8 @@ fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<us
         ([line], Some(claim), Some(done)) => {
             let hash = sha256_hex(line.raw.as_bytes());
             p["label"] == SIMULATED
+                && record.belongs(&claim)
+                && record.belongs(&done)
                 && claim["simulated"] == true
                 && claim["label"] == SIMULATED
                 && claim["kind"] == "apply"

@@ -344,6 +344,56 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
     assert!(screen.contains(NO_COMPLETION));
     assert!(!screen.contains("applied — VERIFIED"));
 
+    // A mismatched or missing pending_id on an approval record must never be stated as
+    // "Approved at ..." in review or handoff (before completion as well as after).
+    let record_dir = fx.pending.join("records").join(&id);
+    let decision_path = record_dir.join("decision.json");
+    let approved_decision_bytes = fs::read(&decision_path).unwrap();
+    let handoff_full = [&full[..], &["--handoff"]].concat();
+    for (label, replacement) in [
+        (
+            "mismatched pending_id",
+            Some(json!("pend_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+        ),
+        ("missing pending_id", None),
+    ] {
+        let mut edited: Value = serde_json::from_slice(&approved_decision_bytes).unwrap();
+        match replacement {
+            Some(val) => {
+                edited["pending_id"] = val;
+            }
+            None => {
+                edited.as_object_mut().unwrap().remove("pending_id");
+            }
+        }
+        fs::write(&decision_path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let bad = json_of(&fx, &full);
+        let bad_text = text(&fx, &full);
+        let bad_handoff = json_of(&fx, &handoff_full);
+        let bad_handoff_text = text(&fx, &handoff_full);
+        assert_eq!(bad["status"], "unknown", "approved stage {label}");
+        assert_eq!(bad["item"]["ledger_lines_for_effect"], 0);
+        assert_eq!(bad["item"]["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(
+            bad["answers"]["after_approval"]["completion_evidence"],
+            false
+        );
+        assert_eq!(bad["answers"]["after_approval"]["approved_at"], Value::Null);
+        assert_eq!(
+            bad_handoff["answers"]["after_approval"]["approved_at"],
+            Value::Null
+        );
+        for rendered in [&bad_text, &bad_handoff_text] {
+            assert!(!rendered.contains("Approved at "), "{label}\n{rendered}");
+            assert!(
+                rendered.contains("incomplete or inconsistent"),
+                "{label}\n{rendered}"
+            );
+        }
+        fs::write(&decision_path, &approved_decision_bytes).unwrap();
+    }
+    assert_eq!(json_of(&fx, &full)["status"], "approved");
+
     pending::resume(&store, &id, &op(&fx)).unwrap();
     let applied = json_of(&fx, &full);
     assert_eq!(applied["status"], "applied");
@@ -435,6 +485,50 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
         );
         assert_eq!(bad["item"]["ledger_lines_for_effect"], 1);
         assert_eq!(bad["item"]["audit"], "VERIFIED chain + linked hold only");
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    // Mismatched or missing pending_id on decision.json must also suppress approved_at
+    // after completion, across review and handoff text/JSON, while keeping count 1 and audit.
+    for (label, replacement) in [
+        (
+            "mismatched pending_id",
+            Some(json!("pend_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+        ),
+        ("missing pending_id", None),
+    ] {
+        let mut value: Value = serde_json::from_slice(&intact_decision).unwrap();
+        match replacement {
+            Some(val) => {
+                value["pending_id"] = val;
+            }
+            None => {
+                value.as_object_mut().unwrap().remove("pending_id");
+            }
+        }
+        fs::write(&decision_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let bad = json_of(&fx, &full);
+        let bad_text = text(&fx, &full);
+        let bad_handoff = json_of(&fx, &handoff_full);
+        let bad_handoff_text = text(&fx, &handoff_full);
+        assert_eq!(bad["status"], "unknown", "completed stage {label}");
+        assert_eq!(bad["item"]["ledger_lines_for_effect"], 1);
+        assert_eq!(bad["item"]["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(
+            bad["answers"]["after_approval"]["completion_evidence"],
+            false
+        );
+        assert_eq!(bad["answers"]["after_approval"]["approved_at"], Value::Null);
+        assert_eq!(
+            bad_handoff["answers"]["after_approval"]["approved_at"],
+            Value::Null
+        );
+        for rendered in [&bad_text, &bad_handoff_text] {
+            assert!(!rendered.contains("Approved at "), "{label}\n{rendered}");
+            assert!(
+                rendered.contains("incomplete or inconsistent"),
+                "{label}\n{rendered}"
+            );
+        }
         fs::write(&decision_file, &intact_decision).unwrap();
     }
     assert_eq!(json_of(&fx, &full)["status"], "applied");
