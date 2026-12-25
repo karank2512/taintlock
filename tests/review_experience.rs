@@ -409,6 +409,36 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
     }
     assert_eq!(json_of(&fx, &full)["status"], "applied");
 
+    // Approvals recorded before proposal creation or at/after expiry are rejected before display.
+    let proposal_json: Value =
+        serde_json::from_slice(&fs::read(record.join("proposal.json")).unwrap()).unwrap();
+    let created_ms = proposal_json["created_unix_ms"].as_u64().unwrap();
+    let expires_ms = proposal_json["expires_unix_ms"].as_u64().unwrap();
+    let decision_file = record.join("decision.json");
+    let intact_decision = fs::read(&decision_file).unwrap();
+    for bad_ms in [created_ms - 1, expires_ms] {
+        let mut value: Value = serde_json::from_slice(&intact_decision).unwrap();
+        value["decided_unix_ms"] = json!(bad_ms);
+        value["decided_at"] = json!(taintlock::timeutil::format_unix_rfc3339(
+            bad_ms / 1_000,
+            ((bad_ms % 1_000) * 1_000_000) as u32,
+        ));
+        fs::write(&decision_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let bad = json_of(&fx, &full);
+        assert_eq!(bad["status"], "unknown", "bad approval window {bad_ms}");
+        let after = &bad["answers"]["after_approval"];
+        assert_eq!(after["completion_evidence"], false);
+        assert_eq!(after["approved_at"], Value::Null);
+        assert_eq!(
+            after["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["item"]["ledger_lines_for_effect"], 1);
+        assert_eq!(bad["item"]["audit"], "VERIFIED chain + linked hold only");
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    assert_eq!(json_of(&fx, &full)["status"], "applied");
+
     // Losing the ledger removes the proof, so the claim must go too.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let lost = json_of(&fx, &full);

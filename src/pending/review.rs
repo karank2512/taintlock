@@ -22,10 +22,23 @@ fn decision_consistent(d: &Value) -> bool {
         && stamp(d, "decided").is_some()
 }
 
-/// When a consistent approval was decided. Never a default for a missing time.
-pub(super) fn approved_at(d: &Value) -> Option<String> {
-    (d["decision"] == "approved" && decision_consistent(d))
-        .then(|| stamp(d, "decided").map(rfc3339_ms))?
+/// Whether an approval decision agrees with itself, the proposal and the proposal window.
+fn approval_consistent(record: &PendingRecord, d: &Value, p: &Value) -> bool {
+    d["schema"] == DECISION_SCHEMA
+        && d["decision"] == "approved"
+        && decision_consistent(d)
+        && stamp(d, "decided").is_some_and(|ms| !is_expired(p, ms))
+        && d["proposal_file_sha256"]
+            == sha256_hex(record.proposal_bytes.as_deref().unwrap_or_default())
+        && d["proposal_sha256"] == p["proposal_sha256"]
+        && d["sink_root"] == p["bindings"]["sink_root"]
+}
+
+/// When a consistent approval was decided. Never a default for a missing or invalid time.
+pub(super) fn approved_at(record: &PendingRecord, d: &Value, p: &Value) -> Option<String> {
+    approval_consistent(record, d, p)
+        .then(|| stamp(d, "decided").map(rfc3339_ms))
+        .flatten()
 }
 
 fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<usize>, bool) {
@@ -67,7 +80,15 @@ fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<us
                 && line.value == ledger_line_value(record, p, u64_at(&claim, "/claimed_unix_ms"))
                 && stamp(&claim, "claimed")
                     .zip(stamp(&done, "completed"))
-                    .is_some_and(|(claimed, completed)| completed >= claimed)
+                    .is_some_and(|(claimed, completed)| {
+                        !is_expired(p, claimed)
+                            && completed >= claimed
+                            && record
+                                .decision_value()
+                                .filter(|d| approval_consistent(record, d, p))
+                                .and_then(|d| stamp(&d, "decided"))
+                                .is_some_and(|decided| claimed >= decided)
+                    })
         }
         _ => false,
     };
@@ -147,18 +168,23 @@ pub(super) fn project(
             && commit["proposal_sha256"] == p["proposal_sha256"]
             && commit["audit_event_type"] == HELD_EVENT_TYPE
             && commit["audit_recorded"] == true
-            && stamp(&commit, "committed").is_some()
-            && record
-                .effect_value()
-                .is_none_or(|e| e["kind"] != "closed" || decision_consistent(&e))
+            && stamp(&commit, "committed").is_some_and(|ms| ms >= u64_at(p, "/created_unix_ms"))
+            && record.effect_value().is_none_or(|e| {
+                e["kind"] != "closed"
+                    || (e["schema"] == EFFECT_SCHEMA
+                        && decision_consistent(&e)
+                        && e["proposal_file_sha256"]
+                            == sha256_hex(record.proposal_bytes.as_deref().unwrap_or_default()))
+            })
             && record.decision_value().is_none_or(|d| {
-                d["schema"] == DECISION_SCHEMA
-                    && decision_consistent(&d)
-                    && d["proposal_file_sha256"]
-                        == sha256_hex(record.proposal_bytes.as_deref().unwrap_or_default())
-                    && (d["decision"] != "approved"
-                        || (d["proposal_sha256"] == p["proposal_sha256"]
-                            && d["sink_root"] == p["bindings"]["sink_root"]))
+                if d["decision"] == "approved" {
+                    approval_consistent(record, &d, p)
+                } else {
+                    d["schema"] == DECISION_SCHEMA
+                        && decision_consistent(&d)
+                        && d["proposal_file_sha256"]
+                            == sha256_hex(record.proposal_bytes.as_deref().unwrap_or_default())
+                }
             })
     });
     let (lines, verified) = ledger_evidence(record, p, &sink);

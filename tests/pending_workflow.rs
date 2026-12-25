@@ -1760,6 +1760,33 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     let approved = review(&fx, &args);
     assert_eq!(approved["state"], "approved");
     assert_eq!(approved["ledger_lines_for_effect"], 0);
+    // An approval outside the proposal window [created, expires) is inconsistent before
+    // completion as well as after completion.
+    let record = |name: &str| record_file(&fx, &id, name);
+    let proposal_json = read_json(&record("proposal.json"));
+    let created_ms = proposal_json["created_unix_ms"].as_u64().unwrap();
+    let expires_ms = proposal_json["expires_unix_ms"].as_u64().unwrap();
+    let format_ms = |ms: u64| {
+        taintlock::timeutil::format_unix_rfc3339(ms / 1_000, ((ms % 1_000) * 1_000_000) as u32)
+    };
+    let decision_file = record("decision.json");
+    let intact_decision = fs::read(&decision_file).unwrap();
+    for bad_ms in [created_ms - 1, expires_ms] {
+        let mut edited = read_json(&decision_file);
+        edited["decided_unix_ms"] = Value::from(bad_ms);
+        edited["decided_at"] = Value::from(format_ms(bad_ms));
+        fs::write(&decision_file, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "approved out-of-window {bad_ms}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 0);
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    assert_eq!(review(&fx, &args), approved);
     assert_eq!(
         pending::resume(&store, &id, &operator).unwrap().exit_code(),
         0
@@ -1771,8 +1798,49 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     assert_eq!(done["state"], "applied");
     assert_eq!(done["ledger_lines_for_effect"], 1);
     assert_eq!(done["next"], "none (terminal)");
+    // An intact completed record stays applied even when reopened after its proposal deadline.
+    let old_now = SystemClock.now_unix_ms() - TTL - 60_000;
+    let old_gate = self::gate(&fx, old_now);
+    let (old_id, old_hash, _) = hold_body(&old_gate, "sess_fictional_hist", BODY2);
+    let old_clock = FixedClock(old_now + 10);
+    let old_op = op(&fx, &old_clock);
+    assert_eq!(
+        pending::approve(&store, &old_id, &old_hash, &old_op)
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    assert_eq!(
+        pending::resume(&store, &old_id, &old_op)
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    let reopened_late = review(&fx, &["--id", &old_id, "--workspace", p(&fx.ws)]);
+    assert_eq!(reopened_late["state"], "applied");
+    assert_eq!(reopened_late["window"], "expired");
+    assert_eq!(
+        reopened_late["outcome"],
+        "VERIFIED one SIMULATED local append"
+    );
+    // Out-of-window approval timestamps must also fail verification after completion.
+    for bad_ms in [created_ms - 1, expires_ms] {
+        let mut edited = read_json(&decision_file);
+        edited["decided_unix_ms"] = Value::from(bad_ms);
+        edited["decided_at"] = Value::from(format_ms(bad_ms));
+        fs::write(&decision_file, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "completed out-of-window {bad_ms}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 1);
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    assert_eq!(review(&fx, &args), done);
     // The receipts must name the bound mock sink and ledger. Each mutation changes one field.
-    let record = |name: &str| record_file(&fx, &id, name);
     let (effect, completed) = (record("effect.json"), record("completed.json"));
     let intact = (fs::read(&effect).unwrap(), fs::read(&completed).unwrap());
     for (name, key) in [

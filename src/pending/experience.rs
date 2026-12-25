@@ -398,7 +398,9 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
     let approval = record
         .decision_value()
         .filter(|d| d["decision"] == "approved");
-    let decided_at = approval.as_ref().and_then(review::approved_at);
+    let decided_at = approval
+        .as_ref()
+        .and_then(|d| review::approved_at(record, d, p));
     let approved = match (&decided_at, &approval) {
         (Some(at), _) => format!("Approved at {at}. "),
         (None, Some(_)) => {
