@@ -1,0 +1,46 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version labels are
+explained in [docs/VERSIONING.md](docs/VERSIONING.md).
+
+## [Unreleased]
+
+Nothing has been released or tagged. This section describes the `0.1.0` development version.
+
+### Added
+
+* `taintlock demo`: an offline comparison of trusted and untrusted sources with a scripted client
+  and a local mock receiver. `--retain` keeps a redacted, read-only snapshot.
+* `taintlock review`: a read-only account of what changed, what needs a decision, what happened
+  after approval and which evidence is missing, with a redacted `--handoff`.
+* `taintlock replay` (experimental): checks whether a recorded policy reproduces its verdicts and
+  shows which ones another policy would change, with redacted exports, fictional fixtures and a
+  separate Python reader.
+* Source tracking for reads through the MCP proxy, HTTP proxy and opt-in `taintlock read-file`,
+  including MCP `resource_rules` that classify by reported origin.
+* `taintlock run`: supervision with secret handles, a TLS egress proxy, session taint tracking,
+  optional `git`, `gh` and `ssh` shims, output scrubbing, and Seatbelt or Landlock confinement.
+* `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
+  commands. Approval never runs the command.
+* `taintlock mcp-proxy` and `mcp-wrap`: tool schema pinning for MCP `stdio` servers.
+* `init`, `validate`, `doctor`, `check-repo`, `audit verify`, `audit explain` and
+  `wrap --dry-run`.
+* Unsigned Linux x86_64 preview packaging with user-local install and uninstall scripts and a
+  clean-install check.
+* Example policies, a workflow guide, architecture, research and roadmap pages, a contributing
+  guide and issue templates.
+
+### Changed
+
+* The README is shorter and puts platform support and limits before the reference material.
+  Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+### Known limitations
+
+* No live vendor coding client or authenticated model completion is verified.
+* `oauth-compat` does not support fresh login or token renewal.
+* macOS arm64 is unverified at this revision. Windows is not supported.
+* `taint.sensitive_paths` is accepted but not enforced.
+* Write confinement of the pending store and mock sink is unverified.
+* On Linux, files inside the workspace, including `.env`, are not protected by `deny_read` or
+  `deny_write`.
