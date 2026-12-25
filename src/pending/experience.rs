@@ -3,7 +3,10 @@
 //!
 //! State always comes from [`review::project`]. This module selects records, adds verified
 //! audit provenance and renders. It never opens an AuditLogger or writes any file.
-use super::provenance::{rule_for, AuditLog, SessionLog, SCOPE_NOTE};
+use super::provenance::{
+    rule_for, AuditLog, SessionLog, RULE_IDS, SCOPE_NOTE, TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED,
+    UNTRUSTED_OBSERVED,
+};
 use super::*;
 
 pub(crate) const REVIEW_SCHEMA_VERSION: u64 = 1;
@@ -756,6 +759,34 @@ fn no_item(
             ),
         )
     };
+    // How many refusals carry this pre-human verdict on this basis.
+    let refused_by = |basis: &str, value: &str| {
+        decisions()
+            .filter(|d| matches!(d.outcome, "denied" | "killed"))
+            .filter(|d| d.rule["basis"] == basis && (value.is_empty() || d.rule["value"] == value))
+            .count()
+    };
+    let denial_text = |total: usize| {
+        let mut text = format!(
+            "{total} action(s) were denied. A denial is final; it is not waiting for approval."
+        );
+        for (n, why) in [
+            (refused_by("recorded", "deny"), "refused outright by a deny rule."),
+            (
+                refused_by("recorded", "prompt"),
+                "stopped by a prompt rule: the policy asked for a person, and no approval was given in the session.",
+            ),
+            (
+                refused_by("inferred", ""),
+                "refused by a deny rule or an unapproved prompt; the audit does not record which.",
+            ),
+        ] {
+            if n > 0 {
+                text.push_str(&format!(" {n} of them: {why}"));
+            }
+        }
+        text
+    };
     let approved_once = count("approved_once_in_session");
     let mut missing = Vec::new();
     if audit.records().is_none() {
@@ -790,7 +821,7 @@ fn no_item(
                     (true, _, _) => "A held action may still be waiting. Its pending record was not found here.".to_string(),
                     (_, true, _) => "No held action was found.".to_string(),
                     (_, _, 0) => "No action was denied in the sessions shown.".to_string(),
-                    (_, _, n) => format!("{n} action(s) were denied. A denial is final; it is not waiting for approval."),
+                    (_, _, n) => denial_text(n),
                 },
             },
             "after_approval": {
@@ -834,7 +865,7 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 21] = [
+    const KNOWN: [&str; 22] = [
         HELD_EVENT_TYPE,
         "egress_denied",
         "http_body_too_large",
@@ -848,6 +879,7 @@ fn safe_event(v: &Value) -> &'static str {
         "plaintext_secret_denied",
         "recorded_in_pending_record",
         "secret_injection_denied",
+        "source_read_observed",
         "taint_clear_denied",
         "taint_cleared_by_admin",
         "taint_cleared_by_human",
@@ -866,7 +898,8 @@ fn safe_rule(rule: &Value) -> Value {
     }
     json!({
         "trigger": rule["trigger"], "rule": rule["rule"], "value": rule["value"],
-        "basis": "inferred from the recorded event",
+        "policy_rule_id": rule["policy_rule_id"].as_str().filter(|id| RULE_IDS.contains(id)),
+        "basis": rule["basis"],
     })
 }
 
@@ -935,6 +968,13 @@ fn safe_operation(tool: &str, args: &[&str]) -> String {
 }
 
 fn safe_sources(sources: &Value) -> Vec<Value> {
+    const LABELS: [&str; 5] = [
+        "UNTRUSTED_READ",
+        "SENSITIVE_READ",
+        TRUSTED_OBSERVED,
+        UNTRUSTED_OBSERVED,
+        UNCLASSIFIED_OBSERVED,
+    ];
     sources
         .as_array()
         .into_iter()
@@ -944,7 +984,7 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
                 "surface": s["surface"], "source": safe_source(s),
                 "event_type": safe_event(&s["event_type"]),
                 "timestamp": safe_time(&s["timestamp"]), "audit_seq": s["audit_seq"].as_u64(),
-                "label": s["label"].as_str().filter(|l| l.split(", ").all(|x| matches!(x, "UNTRUSTED_READ" | "SENSITIVE_READ"))),
+                "label": s["label"].as_str().filter(|l| l.split(", ").all(|x| LABELS.contains(&x))),
             })
         })
         .collect()
@@ -1136,14 +1176,21 @@ fn push_more(out: &mut Vec<String>, total: usize) {
 }
 
 fn push_sources(out: &mut Vec<String>, sources: &[Value]) {
-    // One MCP read is logged by both the MCP proxy and the supervisor; show it once.
+    // One untrusted MCP read is logged as an observation, as an untrusted read and as a mark
+    // on the session; show it once. A trusted read has only its observation.
+    let logged = |kind: &str, s: &Value| {
+        sources
+            .iter()
+            .any(|o| o["event_type"] == kind && o["source"] == s["source"])
+    };
     let rows: Vec<&Value> = sources
         .iter()
-        .filter(|s| {
-            s["event_type"] != "taint_marked_untrusted"
-                || !sources
-                    .iter()
-                    .any(|o| o["event_type"] == "mcp_untrusted_read" && o["source"] == s["source"])
+        .filter(|s| match s["event_type"].as_str() {
+            Some("taint_marked_untrusted") => !logged("mcp_untrusted_read", s),
+            Some("source_read_observed") if s["label"] == UNTRUSTED_OBSERVED => {
+                !logged("mcp_untrusted_read", s) && !logged("taint_marked_untrusted", s)
+            }
+            _ => true,
         })
         .collect();
     for s in rows.iter().take(MAX_TEXT_ROWS) {
@@ -1163,9 +1210,17 @@ fn push_sources(out: &mut Vec<String>, sources: &[Value]) {
 
 fn push_rule(out: &mut Vec<String>, rule: &Value) {
     if !rule.is_null() {
+        let name = [&rule["rule"], &rule["policy_rule_id"]]
+            .into_iter()
+            .find(|v| v.is_string())
+            .unwrap_or(&Value::Null);
+        let detail = match rule["basis_detail"].as_str() {
+            Some(detail) => format!(": {}", display(detail)),
+            None => String::new(),
+        };
         out.push(format!(
-            "   Rule      {} = {} ({})",
-            shown(&rule["rule"]),
+            "   Rule      {} = {} ({}{detail})",
+            shown(name),
             shown(&rule["value"]),
             shown(&rule["basis"])
         ));
@@ -1202,7 +1257,10 @@ fn push_sessions(out: &mut Vec<String>, audit: &Value) {
             push_rule(out, &d["policy_rule"]);
         }
         push_more(out, decisions.len());
-        if array(&s["observed_sources"]).is_empty() {
+        if array(&s["observed_sources"])
+            .iter()
+            .all(|o| o["label"] == TRUSTED_OBSERVED)
+        {
             out.push("   No untrusted or sensitive read was recorded.".to_string());
         }
         if decisions.is_empty() {

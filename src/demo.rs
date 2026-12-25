@@ -33,6 +33,7 @@ use crate::pending::{
     experience, read_ledger, Operator, PendingState, PendingStore, SystemClock, HELD_EVENT_TYPE,
     HELD_EXIT_CODE,
 };
+use crate::provenance::SOURCE_READ_EVENT;
 use crate::sandbox::resolve_canonical_path;
 use crate::taint::mint_random_hex_token;
 
@@ -822,6 +823,7 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
     let chain = scan_audit_reader(BufReader::new(audit), |r| records.push(r.clone()))?;
     let event = |kind: &str| records.iter().find(|r| r.event_type == kind);
     let sessions: BTreeSet<&str> = records.iter().map(|r| r.session_id.as_str()).collect();
+    let read = event(SOURCE_READ_EVENT);
     let observed = event("mcp_untrusted_read");
     let marked = event("taint_marked_untrusted");
     let decisions: Vec<&AuditRecord> = records
@@ -926,6 +928,12 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
             "record_count": chain.record_count,
             "head_hash": chain.head_hash,
             "proxy_schema_pinned": event("mcp_schema_pinned").map(event_ref),
+            "source_read_observed": read.map(|r| {
+                let mut entry = event_ref(r);
+                entry["classification"] = r.details["classification"].clone();
+                entry["raised_state"] = r.details["raised_state"].clone();
+                entry
+            }),
             "mcp_untrusted_read": observed.map(event_ref),
             "taint_marked_untrusted": marked.map(event_ref),
             "decision": decision.map(event_ref),
@@ -939,6 +947,19 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
 // Comparison
 // ---------------------------------------------------------------------------------------
 
+/// The audit holds the read the client made, classified as the policy says, or no read.
+fn read_is_audited(s: &Value) -> bool {
+    let read = &s["audit"]["source_read_observed"];
+    let source = &s["observed_source"];
+    if source["tool"].is_null() {
+        return read.is_null();
+    }
+    let class = &source["classification"]["source_class"];
+    read["source"] == source["tool"]
+        && read["classification"] == *class
+        && read["raised_state"] == (class == "untrusted")
+}
+
 fn session_matches(s: &Value) -> bool {
     let held = s["expected_decision"] == "HELD";
     let audit = &s["audit"];
@@ -948,6 +969,7 @@ fn session_matches(s: &Value) -> bool {
         && s["readme"]["edit_preserved"] == true
         && s["mock_sink_ledger_lines"] == 0
         && s["command_exit"] == s["supervisor_exit"]
+        && read_is_audited(s)
         && audit["decision_count"] == 1
         && !audit["proxy_schema_pinned"].is_null();
     common
@@ -1019,7 +1041,7 @@ fn compare(sessions: Vec<Value>) -> Value {
         "notes": [
             "The client follows a fixed plan and does not interpret the text it reads.",
             "Classification is per configured tool, not per resource returned by a tool.",
-            "TaintLock does not audit trusted MCP reads; Arm A's read is reported by the client.",
+            "Every MCP read is audited as source_read_observed. Arm A's trusted read is recorded there and does not mark the session.",
             "Nothing was sent to GitHub or any other service.",
         ],
     })

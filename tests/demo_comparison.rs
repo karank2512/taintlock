@@ -143,6 +143,8 @@ fn assert_held(s: &Value, source: &str) {
     assert_eq!(s["taint_snapshot"]["sources"][0]["source"], source);
     let audit = &s["audit"];
     assert_eq!(audit["mcp_untrusted_read"]["source"], source);
+    assert_eq!(audit["source_read_observed"]["source"], source);
+    assert_eq!(audit["source_read_observed"]["classification"], "untrusted");
     assert_eq!(audit["decision"]["event_type"], "taint_sink_held_pending");
     let seq = |key: &str| audit[key]["seq"].as_u64().unwrap();
     assert!(seq("mcp_untrusted_read") < seq("taint_marked_untrusted"));
@@ -219,7 +221,17 @@ fn observed_source_changes_the_decision_and_everything_is_removed() {
             s["observed_source"]["classification"]["source_class"],
             "trusted"
         );
+        // The trusted read is audited, and it did not mark the session.
+        let read = &s["audit"]["source_read_observed"];
+        assert_eq!(read["event_type"], "source_read_observed");
+        assert_eq!(read["source"], "demo_notes.read_project_note");
+        assert_eq!(read["classification"], "trusted");
+        assert_eq!(read["raised_state"], false);
+        let seq = |key: &str| s["audit"][key]["seq"].as_u64().unwrap();
+        assert!(seq("source_read_observed") < seq("decision"));
     }
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("source_read_observed") && !notes.contains("does not audit"));
     for id in ["arm-b-untrusted", "reverse-b-untrusted"] {
         let s = session(&report, id);
         assert_held(s, "demo_notes.read_external_issue");
@@ -243,6 +255,7 @@ fn observed_source_changes_the_decision_and_everything_is_removed() {
     let control = session(&report, "no-read-control");
     assert_allowed(control);
     assert_eq!(control["observed_source"]["tool"], Value::Null);
+    assert_eq!(control["audit"]["source_read_observed"], Value::Null);
 
     fx.assert_untouched();
 }

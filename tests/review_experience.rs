@@ -308,6 +308,8 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
     let rule = &held["provenance"]["policy_rule"];
     assert_eq!(rule["rule"], "taint.on_untrusted_read.shell_network_write");
     assert_eq!(rule["value"], "prompt");
+    assert_eq!(rule["basis"], "recorded");
+    assert_eq!(rule["policy_rule_id"], "untrusted_sink_prompt");
     assert!(held["provenance"]["scope"]
         .as_str()
         .unwrap()
@@ -572,12 +574,13 @@ async fn audit_only_explains_denied_and_clean_sessions_without_a_pending_record(
         d["policy_rule"]["rule"],
         "taint.on_untrusted_read.shell_network_write"
     );
-    assert!(d["policy_rule"]["value"]
-        .as_str()
-        .unwrap()
-        .contains("or prompt"));
+    // The policy said prompt; the non-interactive gate then refused. Both are recorded.
+    assert_eq!(d["policy_rule"]["value"], "prompt");
+    assert_eq!(d["policy_rule"]["basis"], "recorded");
     let screen = text(&fx, &audit);
     assert!(screen.contains("1 action(s) were denied"));
+    assert!(screen.contains("1 of them: stopped by a prompt rule"));
+    assert!(!screen.contains("does not record which"));
     assert!(screen.contains("does not show that the task was completed"));
 
     let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
@@ -608,6 +611,133 @@ async fn audit_only_explains_denied_and_clean_sessions_without_a_pending_record(
 
     let empty = text(&fx, &["--pending-store", p(&fx.pending)]);
     assert!(empty.contains("this store is empty"));
+}
+
+#[test]
+fn trusted_reads_are_shown_and_recorded_verdicts_are_preferred() {
+    let fx = fixture();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    let read = |session: &str, source: &str, class: &str| {
+        let details = json!({
+            "source": source, "classification": class, "raised_state": class == "untrusted",
+        });
+        let kind = "source_read_observed";
+        log(&logger, session, kind, details);
+    };
+    let decide = |session: &str, kind: &str, decision: AuditDecision, extra: Value| {
+        let mut details = json!({"target": "gh", "method": "issue", "path": "issue comment 42"});
+        let extra = extra.as_object().unwrap().clone();
+        details.as_object_mut().unwrap().extend(extra);
+        logger
+            .lock()
+            .unwrap()
+            .append(AuditEvent {
+                session_id: session.into(),
+                surface: AuditSurface::Shell,
+                event_type: kind.into(),
+                owasp_tag: OwaspTag::None,
+                decision,
+                details,
+                timestamp: None,
+            })
+            .unwrap();
+    };
+    let recorded = |verdict: &str, rule: &str| {
+        json!({
+            "pre_human_verdict": verdict, "policy_rule": rule,
+            "sink_kind": "shell_network_write",
+        })
+    };
+    read("sess-trusted", "demo_notes.read_project_note", "trusted");
+    let allowed = recorded("allow", "clean_session_allow");
+    let kind = "taint_sink_allowed";
+    decide("sess-trusted", kind, AuditDecision::Allow, allowed);
+
+    read("sess-denied", "demo_notes.read_project_note", "trusted");
+    read("sess-denied", SOURCE, "untrusted");
+    let details = json!({ "source": SOURCE });
+    log(&logger, "sess-denied", "mcp_untrusted_read", details);
+    for extra in [
+        recorded("deny", "untrusted_sink_deny"),
+        recorded("prompt", "untrusted_sink_prompt"),
+        json!({}),
+    ] {
+        let kind = "taint_sink_denied";
+        decide("sess-denied", kind, AuditDecision::Deny, extra);
+    }
+    drop(logger);
+
+    let one = |id: &str| json_of(&fx, &["--audit", p(&fx.audit), "--session", id]);
+    let trusted = one("sess-trusted");
+    let s = &trusted["audit"]["sessions"][0];
+    let source = &s["observed_sources"][0];
+    assert_eq!(source["event_type"], "source_read_observed");
+    assert_eq!(source["source"], "demo_notes.read_project_note");
+    assert_eq!(source["label"], "TRUSTED_OBSERVED");
+    assert_eq!(source["raised_state"], false);
+    let rule = &s["decisions"][0]["policy_rule"];
+    assert_eq!(rule["value"], "allow");
+    assert_eq!(rule["basis"], "recorded");
+    assert_eq!(rule["policy_rule_id"], "clean_session_allow");
+    let screen = text(&fx, &["--audit", p(&fx.audit), "--session", "sess-trusted"]);
+    assert!(screen.contains("demo_notes.read_project_note -> TRUSTED_OBSERVED (audit #0"));
+    assert!(screen.contains("clean_session_allow = allow (recorded"));
+    assert!(screen.contains("No untrusted or sensitive read was recorded."));
+
+    let denied = one("sess-denied");
+    let s = &denied["audit"]["sessions"][0];
+    let labels: Vec<&str> = s["observed_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels,
+        ["TRUSTED_OBSERVED", "UNTRUSTED_OBSERVED", "UNTRUSTED_READ"]
+    );
+    let rules: Vec<(&str, &str)> = s["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let rule = &d["policy_rule"];
+            let path = "taint.on_untrusted_read.shell_network_write";
+            assert_eq!(rule["rule"], path);
+            (
+                rule["value"].as_str().unwrap(),
+                rule["basis"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("deny", "recorded"),
+            ("prompt", "recorded"),
+            // Older entries without the fields still get the labelled inference.
+            ("deny, or prompt that was not approved", "inferred"),
+        ]
+    );
+    let args = ["--audit", p(&fx.audit), "--session", "sess-denied"];
+    let screen = text(&fx, &args);
+    for expected in [
+        "3 action(s) were denied",
+        "1 of them: refused outright by a deny rule",
+        "1 of them: stopped by a prompt rule",
+        "1 of them: refused by a deny rule or an unapproved prompt",
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
+    }
+    // The three records of one untrusted read are one row; the trusted read has its own.
+    assert_eq!(screen.matches("   Observed  ").count(), 2);
+
+    // The handoff keeps the classification and hides the name.
+    let handoff = json_of(&fx, &[&args[..], &["--handoff"]].concat());
+    let safe = &handoff["sessions"][0]["observed_sources"][0];
+    assert_eq!(safe["event_type"], "source_read_observed");
+    assert_eq!(safe["label"], "TRUSTED_OBSERVED");
+    assert!(!handoff.to_string().contains("read_project_note"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

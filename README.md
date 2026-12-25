@@ -207,8 +207,9 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
 * `approved — NO completion evidence` means exactly that: approval alone sends nothing.
   Only `applied — VERIFIED one SIMULATED local append` is backed by a matching ledger
   line and both receipts, and it is not evidence of external delivery.
-* `--audit` adds the source timeline after verifying the hash chain. The policy rule shown
-  is inferred from the recorded event. Taint is session-wide: an observed source is not
+* `--audit` adds the source timeline after verifying the hash chain, including trusted
+  reads. The policy verdict shown is the one recorded with the decision; for older entries
+  without it, the verdict is inferred and labelled `inferred`. Taint is session-wide: an observed source is not
   proof that it influenced the model or caused the action.
 * `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or
   `ws/`. An optional `review-bundle.json` can name `pending_store`, `audit` and

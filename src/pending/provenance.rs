@@ -4,9 +4,15 @@
 //! session-wide, so an observed source is never presented as the cause of a decision.
 use super::*;
 use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
+use crate::provenance::SOURCE_READ_EVENT;
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
 const MAX_EVENTS: usize = 256;
+/// Labels for `source_read_observed`. They describe the classification of a read, while
+/// `*_READ` labels describe a mark on the session.
+pub(super) const TRUSTED_OBSERVED: &str = "TRUSTED_OBSERVED";
+pub(super) const UNTRUSTED_OBSERVED: &str = "UNTRUSTED_OBSERVED";
+pub(super) const UNCLASSIFIED_OBSERVED: &str = "UNCLASSIFIED_OBSERVED";
 
 pub(super) struct SourceEvent {
     pub seq: u64,
@@ -15,6 +21,8 @@ pub(super) struct SourceEvent {
     pub event_type: String,
     pub source: String,
     pub label: &'static str,
+    /// Whether a `source_read_observed` record says that the read marked the session.
+    pub raised_state: Option<bool>,
     cleared: bool,
 }
 
@@ -23,6 +31,7 @@ impl SourceEvent {
         json!({
             "surface": self.surface, "source": self.source, "event_type": self.event_type,
             "timestamp": self.timestamp, "audit_seq": self.seq, "label": self.label,
+            "raised_state": self.raised_state,
         })
     }
 }
@@ -103,22 +112,38 @@ impl SessionLog {
                 }
             }
             "session_interrupted" => self.ended = "interrupted by a signal".to_string(),
-            kind @ ("mcp_untrusted_read" | "taint_marked_untrusted" | "taint_marked_sensitive") => {
+            kind @ (SOURCE_READ_EVENT
+            | "mcp_untrusted_read"
+            | "taint_marked_untrusted"
+            | "taint_marked_sensitive") => {
                 self.sources_total += 1;
                 if self.sources.len() == MAX_EVENTS {
-                    self.sources.remove(0);
+                    // Marks explain a decision, so plain observations make room first.
+                    let oldest = self
+                        .sources
+                        .iter()
+                        .position(|s| s.event_type == SOURCE_READ_EVENT);
+                    self.sources.remove(oldest.unwrap_or(0));
                 }
                 self.sources.push(SourceEvent {
                     seq: r.seq,
                     timestamp: r.timestamp.clone(),
                     surface,
                     event_type: kind.to_string(),
-                    source: text("source").unwrap_or_else(|| "UNKNOWN".to_string()),
-                    label: if kind == "taint_marked_sensitive" {
-                        "SENSITIVE_READ"
-                    } else {
-                        "UNTRUSTED_READ"
+                    source: ["source", "source_identity", "host"]
+                        .into_iter()
+                        .find_map(text)
+                        .unwrap_or_else(|| "UNKNOWN".to_string()),
+                    label: match (kind, r.details["classification"].as_str()) {
+                        ("taint_marked_sensitive", _) => "SENSITIVE_READ",
+                        (SOURCE_READ_EVENT, Some("trusted")) => TRUSTED_OBSERVED,
+                        (SOURCE_READ_EVENT, Some("untrusted")) => UNTRUSTED_OBSERVED,
+                        (SOURCE_READ_EVENT, _) => UNCLASSIFIED_OBSERVED,
+                        _ => "UNTRUSTED_READ",
                     },
+                    raised_state: r.details["raised_state"]
+                        .as_bool()
+                        .filter(|_| kind == SOURCE_READ_EVENT),
                     cleared: false,
                 });
             }
@@ -148,7 +173,8 @@ impl SessionLog {
                 self.decisions.push(DecisionEvent {
                     seq: r.seq,
                     timestamp: r.timestamp.clone(),
-                    rule: rule_for(kind, &surface, reason.as_deref()),
+                    rule: recorded_rule(&r.details)
+                        .unwrap_or_else(|| rule_for(kind, &surface, reason.as_deref())),
                     surface,
                     event_type: kind.to_string(),
                     outcome,
@@ -167,7 +193,10 @@ impl SessionLog {
                         .collect(),
                 });
                 if outcome == "taint_cleared" {
-                    self.sources.iter_mut().for_each(|s| s.cleared = true);
+                    // Trusted reads never marked the session, so there is nothing to clear.
+                    for s in &mut self.sources {
+                        s.cleared |= s.label != TRUSTED_OBSERVED;
+                    }
                 }
             }
         }
@@ -193,18 +222,55 @@ fn outcome_of(event_type: &str, decision: AuditDecision) -> Option<&'static str>
     })
 }
 
-/// The `on_untrusted_read` rule implied by the recorded event. The log holds neither the
-/// policy file nor its revision, so every value is labelled as inferred.
+/// Rule ids the evaluator writes to `policy_rule`.
+pub(super) const RULE_IDS: [&str; 5] = [
+    "clean_session_allow",
+    "tier0_llm_host",
+    "tier0_local",
+    "untrusted_sink_deny",
+    "untrusted_sink_prompt",
+];
+
+fn config_rule(key: &str) -> String {
+    format!("taint.on_untrusted_read.{key}")
+}
+
+/// The verdict the evaluator reached before any person was asked, as the decision event
+/// recorded it. `None` for older events, and for events that only refer to another record.
+fn recorded_rule(details: &Value) -> Option<Value> {
+    let rule_id = details["policy_rule"].as_str();
+    let verdict = match (details["pre_human_verdict"].as_str(), rule_id) {
+        (Some(v @ ("allow" | "prompt" | "deny")), _) => v,
+        (None, Some("untrusted_sink_prompt")) => "prompt",
+        (None, Some("untrusted_sink_deny")) => "deny",
+        (None, Some(id)) if RULE_IDS.contains(&id) => "allow",
+        _ => return None,
+    };
+    let key = match details["sink_kind"].as_str() {
+        Some("external_http_write") => "external_write",
+        Some(kind @ ("mcp_external_write" | "mcp_exec" | "shell_network_write")) => kind,
+        _ => "UNKNOWN",
+    };
+    // `on_untrusted_read` applies only once the session is marked, so an allow names no rule.
+    let gated = verdict != "allow";
+    Some(json!({
+        "trigger": gated.then_some("UNTRUSTED_READ"), "rule": gated.then(|| config_rule(key)),
+        "value": verdict, "policy_rule_id": rule_id, "basis": "recorded",
+        "basis_detail": "the decision event records the verdict reached before any person was asked",
+    }))
+}
+
+/// The `on_untrusted_read` rule implied by an event that records no verdict of its own.
 pub(super) fn rule_for(event_type: &str, surface: &str, reason: Option<&str>) -> Value {
-    let (value, basis) = match event_type {
+    let (value, detail) = match event_type {
         HELD_EVENT_TYPE => (
             "prompt",
-            "inferred: only a prompt rule reaches the hold gate (--non-interactive hold)",
+            "only a prompt rule reaches the hold gate (--non-interactive hold)",
         ),
-        "taint_sink_approved_once" => ("prompt", "inferred: only a prompt rule asks a person"),
+        "taint_sink_approved_once" => ("prompt", "only a prompt rule asks a person"),
         "taint_sink_denied" => (
             "deny, or prompt that was not approved",
-            "inferred: the audit does not record which of the two applied",
+            "the audit does not record which of the two applied",
         ),
         _ => return Value::Null,
     };
@@ -219,8 +285,8 @@ pub(super) fn rule_for(event_type: &str, surface: &str, reason: Option<&str>) ->
         _ => "UNKNOWN",
     };
     json!({
-        "trigger": "UNTRUSTED_READ", "rule": format!("taint.on_untrusted_read.{key}"),
-        "value": value, "basis": basis,
+        "trigger": "UNTRUSTED_READ", "rule": config_rule(key), "value": value,
+        "policy_rule_id": null, "basis": "inferred", "basis_detail": detail,
     })
 }
 
