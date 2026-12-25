@@ -841,6 +841,65 @@ fn ledger_open_failure_keeps_approved_and_a_later_resume_applies_once() {
 }
 
 #[test]
+fn an_unterminated_ledger_is_never_appended_to() {
+    let fx = fixture();
+    let hold = gate(&fx, SystemClock.now_unix_ms());
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let approved: Vec<String> = [BODY, BODY2]
+        .iter()
+        .map(|body| {
+            let (id, hash, _) = hold_body(&hold, "sess_fictional0001", body);
+            pending::approve(&store, &id, &hash, &op(&fx, &SystemClock)).unwrap();
+            id
+        })
+        .collect();
+    let resume = |id: &str| pending::resume(&store, id, &op(&fx, &SystemClock));
+    assert_eq!(resume(&approved[0]).unwrap().exit_code(), 0);
+
+    let ledger = fx.sink.join(LEDGER_FILE);
+    let intact = fs::read(&ledger).unwrap();
+    let cut = intact.strip_suffix(b"\n").unwrap();
+    fs::write(&ledger, cut).unwrap();
+    let before = review_snapshot(&fx);
+    let err = resume(&approved[1]).unwrap_err().to_string();
+    assert!(
+        err.contains("ledger is malformed") && err.contains("nothing appended"),
+        "{err}"
+    );
+    let out = cli(
+        &fx,
+        &[
+            "pending",
+            "resume",
+            &approved[1],
+            "--pending-dir",
+            p(&fx.pending),
+            "--mock-sink-dir",
+            p(&fx.sink),
+        ],
+    );
+    assert!(!out.status.success());
+    // No claim, no receipt and no ledger byte was written.
+    assert_eq!(before, review_snapshot(&fx));
+    assert!(!record_file(&fx, &approved[1], "effect.json").exists());
+    assert_eq!(state(&store, &approved[1]), PendingState::Approved);
+    assert_eq!(pending::read_ledger(&fx.sink).unwrap().len(), 1);
+
+    // A claimed effect whose own line was cut short is not reconciled into a completion.
+    let receipt = record_file(&fx, &approved[0], "completed.json");
+    fs::remove_file(&receipt).unwrap();
+    assert!(resume(&approved[0]).is_err());
+    assert!(!receipt.exists());
+
+    // Repairing the ledger is enough to apply the second item exactly once.
+    fs::write(&ledger, &intact).unwrap();
+    assert_eq!(resume(&approved[1]).unwrap().exit_code(), 0);
+    let text = fs::read_to_string(&ledger).unwrap();
+    assert!(text.ends_with('\n') && text.as_bytes().starts_with(&intact));
+    assert_eq!(pending::read_ledger(&fx.sink).unwrap().len(), 2);
+}
+
+#[test]
 fn interruption_after_ledger_append_reconciles_without_a_second_call() {
     let fx = fixture();
     let (store, id, hash) = held(&fx);
@@ -1625,12 +1684,8 @@ fn cli_refuses_decisions_inside_a_session_labels_output_and_validates_hold_flags
 // Include directory mtimes to detect even a transient lock file, plus every file's bytes.
 fn review_snapshot(fx: &Fixture) -> std::collections::BTreeMap<PathBuf, (SystemTime, String)> {
     let mut snapshot = std::collections::BTreeMap::new();
-    let mut paths = vec![
-        fx.pending.clone(),
-        fx.ws.clone(),
-        fx.sink.clone(),
-        fx.audit.clone(),
-    ];
+    let mut paths = vec![fx.pending.clone(), fx.ws.clone(), fx.sink.clone()];
+    paths.extend(Some(fx.audit.clone()).filter(|audit| audit.exists()));
     while let Some(path) = paths.pop() {
         let meta = fs::symlink_metadata(&path).unwrap();
         let digest = if meta.is_dir() {
