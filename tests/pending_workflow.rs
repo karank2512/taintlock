@@ -1805,13 +1805,23 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     // only the edited field is wrong.
     for (name, key, wrong) in [
         ("committed.json", "audit_recorded", Value::from(false)),
+        (
+            "committed.json",
+            "audit_event_type",
+            Value::from("taint_sink_denied"),
+        ),
+        ("committed.json", "audit_event_type", Value::Null),
+        ("committed.json", "label", Value::from("LIVE")),
         ("committed.json", "committed_unix_ms", Value::Null),
         ("committed.json", "committed_at", Value::from("yesterday")),
         ("decision.json", "kind", Value::from("refused")),
+        ("decision.json", "label", Value::from("LIVE")),
         ("decision.json", "decided_unix_ms", Value::Null),
         ("decision.json", "decided_unix_ms", Value::from(0)),
         ("decision.json", "decided_at", Value::Null),
+        ("effect.json", "label", Value::from("LIVE")),
         ("effect.json", "claimed_at", Value::from("yesterday")),
+        ("completed.json", "label", Value::from("LIVE")),
         ("completed.json", "completed_unix_ms", Value::from(0)),
         ("completed.json", "completed_unix_ms", Value::Null),
         ("completed.json", "completed_at", Value::from("yesterday")),
@@ -1820,7 +1830,11 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
         let original = fs::read(&file).unwrap();
         let receipt = fs::read(&completed).unwrap();
         let mut value = read_json(&file);
-        value[key] = wrong;
+        if wrong.is_null() && key == "audit_event_type" {
+            value.as_object_mut().unwrap().remove(key);
+        } else {
+            value[key] = wrong;
+        }
         fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
         if name == "effect.json" {
             let mut linked = read_json(&completed);
@@ -1833,6 +1847,8 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
             bad["outcome"],
             "UNVERIFIED (incomplete or inconsistent evidence)"
         );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 1);
         assert!(!bad.to_string().contains("1970-01-01"));
         fs::write(&completed, receipt).unwrap();
         fs::write(&file, original).unwrap();

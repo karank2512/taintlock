@@ -16,7 +16,10 @@ fn decision_consistent(d: &Value) -> bool {
         Some(_) if d["kind"] == "closed" => &d["state"],
         _ => return false,
     };
-    *repeated == d["decision"] && stamp(d, "decided").is_some()
+    *repeated == d["decision"]
+        && d["simulated"] == true
+        && d["label"] == SIMULATED
+        && stamp(d, "decided").is_some()
 }
 
 /// When a consistent approval was decided. Never a default for a missing time.
@@ -38,7 +41,13 @@ fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<us
     ) {
         ([line], Some(claim), Some(done)) => {
             let hash = sha256_hex(line.raw.as_bytes());
-            claim["sink_root"] == p["bindings"]["sink_root"]
+            p["label"] == SIMULATED
+                && claim["simulated"] == true
+                && claim["label"] == SIMULATED
+                && claim["kind"] == "apply"
+                && done["simulated"] == true
+                && done["label"] == SIMULATED
+                && claim["sink_root"] == p["bindings"]["sink_root"]
                 // The receipts must name this mock sink and the ledger bound at hold.
                 && done["sink"] == MOCK_SINK_KIND
                 && p["bindings"]["ledger_file"] == LEDGER_FILE
@@ -131,9 +140,12 @@ pub(super) fn project(
     let expired = is_expired(p, now);
     let persisted = record.persisted_state().ok().filter(|_| {
         let commit = parse(&record.committed_bytes).unwrap_or_default();
-        commit["schema"] == COMMIT_SCHEMA
+        p["label"] == SIMULATED
+            && commit["schema"] == COMMIT_SCHEMA
             && record.belongs(&commit)
+            && commit["label"] == SIMULATED
             && commit["proposal_sha256"] == p["proposal_sha256"]
+            && commit["audit_event_type"] == HELD_EVENT_TYPE
             && commit["audit_recorded"] == true
             && stamp(&commit, "committed").is_some()
             && record
