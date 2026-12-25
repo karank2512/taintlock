@@ -228,6 +228,47 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   `mcp:source-<hash>`, and the project becomes `project-<hash>`. The hashes are short and
   unsalted, so someone who already guesses a name can confirm it.
 
+### Replay recorded decisions against another policy (experimental)
+
+`taintlock replay` answers "which recorded decisions would this other policy have changed?" It
+reads files, applies the runtime's own policy evaluator, and runs, sends and approves nothing.
+
+```bash
+# Does the recorded policy reproduce the recorded verdicts?
+taintlock replay --trace .taintlock/audit.jsonl --policy taintlock.yaml
+# What would a candidate change? Write a redacted bundle for a teammate.
+taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml \
+  --candidate-policy stricter.yaml --export-redacted replay.json
+# Inspect and re-check that bundle without TaintLock (Python 3 standard library only).
+python3 -I -S scripts/replay_reader/inspect_replay.py replay.json
+python3 -I -S scripts/replay_reader/check_redaction.py replay.json
+```
+
+* The first check comes first: if a recorded verdict is not reproduced, the comparison is
+  refused, the `seq` of each mismatch is named, and nothing about the candidate is reported
+  (exit `3`). Exit `4` means no decision had enough evidence, and is refused the same way.
+* Every record is accounted for. Logs written before the pre-human verdict was recorded are
+  listed as `insufficient_evidence`, never as agreement.
+* The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate and stops at each session's first
+  changed decision. What followed depended on that decision and on any human answer to it, so
+  the rest of the session is unknown. It is not evidence of avoided incidents, saved time or
+  better completion.
+* Every decision is in exactly one count, and the four add up to all decisions: `changed` and
+  `unchanged` (up to and including the first changed decision), `hypothetical` (estimates past
+  it, of which this version makes none, so always `0`) and `unknown`.
+* Exports (`--export-redacted`, or `--export-trace` for the JSONL trace alone) replace names
+  with aliases and omit paths, payloads, action hashes, session ids and times. `host:p0` is
+  position 0 in the recorded policy's sorted hosts, so only someone with that policy can read
+  it back. Some questions, such as trusting a new host, need the original audit log.
+* An export must be a new file outside the directory that holds the trace, at any depth.
+  Otherwise nothing is written.
+* `inspect_replay.py` recomputes every total from the events before it shows anything, and
+  classifies every recorded read again. If a result is wrong it prints only the disagreement
+  (exit `3`). Keep `check_redaction.py` next to it; that checker also works alone and exits `5`
+  if it finds a value that is not redacted. The [reader's notes](scripts/replay_reader/README.md)
+  say when a read counts as not compared and what the reader takes as given.
+* `fixtures/replay-v1` holds fictional generated cases with their seeds and expected results.
+
 ## Run the Deterministic Three-Scenario Harness Locally
 
 One command reproduces three local scenarios and runs a bundled coding smoke test with no false denies (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):

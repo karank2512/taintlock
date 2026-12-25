@@ -26,6 +26,7 @@ use crate::pending::{
 };
 use crate::preflight::{auth_warning, report_host, require_host_prerequisite};
 use crate::ptywrap::{run_supervised, SupervisorRunOptions};
+use crate::replay::{handle_replay, ReplayArgs};
 use crate::reposcan::scan_repository;
 use crate::sandbox::{apply_landlock_and_exec, checked_workspace};
 use crate::shims::execute_shim;
@@ -81,6 +82,10 @@ pub enum Commands {
     /// Read-only morning review: what changed, what still needs you, what happened after
     /// approval, and which evidence is missing. Never writes, approves or resumes anything.
     Review(ReviewArgs),
+    /// EXPERIMENTAL: check offline whether a recorded policy reproduces its recorded verdicts, and
+    /// which of them another policy would change. Reads files only; runs and sends nothing.
+    /// Exits 3 if a verdict was not reproduced and 4 if nothing could be compared.
+    Replay(ReplayArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
@@ -552,6 +557,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::Validate(args) => handle_validate(args).map(|()| 0),
         Commands::Pending(args) => handle_pending(args),
         Commands::Review(args) => handle_review(args),
+        Commands::Replay(args) => handle_replay(args),
         Commands::LandlockExec(args) => {
             apply_landlock_and_exec(&args.spec, &args.command, args.warning_file.as_deref())
                 .map(|()| 0)

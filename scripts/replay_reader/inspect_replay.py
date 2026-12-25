@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Inspect a redacted `taintlock replay` export without installing TaintLock.
+
+Python 3 standard library only, plus check_redaction.py from this directory. Reads one file and
+writes text to stdout. It runs nothing, contacts nothing and can approve nothing.
+
+  inspect_replay.py BUNDLE.json                    explain and independently re-check a bundle
+  inspect_replay.py --check-redaction FILE         the same check as check_redaction.py FILE
+
+The rules are implemented here a second time, so a disagreement with TaintLock is visible. Every
+summary is recomputed from the events first. If any differs, only the disagreement is printed.
+
+Exit codes: 0 consistent, 2 not a version 1 export, 3 results disagree, 5 redaction failed.
+"""
+import argparse
+import json
+import os
+import sys
+
+# Isolated mode (-I) leaves this directory out. It goes last, so nothing here can replace a
+# standard module, and no bytecode is written next to the script.
+sys.dont_write_bytecode = True
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from check_redaction import (  # noqa: E402
+    BUNDLE, EVALUATOR, EVENTS, HYPOTHETICAL, SETTING, FormatError, load, need, redaction_problems, report,
+)
+
+SCHEMA = 1
+MAX_EVIDENCE = 8
+SINK_CLASS = {"none": "local", "local_read": "local", "external_write": "mcp_external_write", "exec": "mcp_exec"}
+TRACE = "header records decisions duplicates without_decision gaps source_and_state sessions"
+FAITHFULNESS = (
+    "status coverage decisions_total decisions_compared matches mismatches mismatch_seqs "
+    "insufficient_evidence excluded_by_reason duplicate_holds repeated_proposals reads decisions"
+)
+COMPARISON = (
+    "status estimate_label first_divergence first_divergence_by_session decisions_total counts changes "
+    "unknown_by_reason verdicts unrecorded_sink_calls reads decisions changed_settings"
+)
+MISMATCHED = "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first"
+NO_EVIDENCE = "no recorded decision has enough evidence to compare"
+
+
+# --- the format --------------------------------------------------------------------------------
+
+
+def check_keys(value, keys, what, optional=()):
+    need(isinstance(value, dict), f"{what} is not an object")
+    need(set(value) - set(optional) == set(keys.split()), f"{what} has missing or unknown fields")
+
+
+def check_format(bundle):
+    need(bundle.get("replay_schema_version") == SCHEMA, "an unsupported replay_schema_version")
+    check_keys(bundle, BUNDLE, "the bundle")
+    need(bundle["report"] == "taintlock.replay", "another report type")
+    need(bundle["authority"] == "none", "a claim of authority")
+    need(bundle["evaluator_version"] == EVALUATOR, "an unknown evaluator version")
+    check_keys(bundle["trace"], TRACE, "the trace summary")
+    check_keys(bundle["faithfulness"], FAITHFULNESS, "the faithfulness result")
+    check_keys(bundle["faithfulness"]["reads"], "total matches not_compared mismatches", "the read summary")
+    status = bundle["comparison"].get("status")
+    need(status in ("not_requested", "refused", "compared"), "an unknown comparison status")
+    keys = {"not_requested": "status", "refused": "status why", "compared": COMPARISON}[status]
+    check_keys(bundle["comparison"], keys, "the comparison")
+    need((status == "compared") == (bundle["candidate_policy"] is not None), "a candidate policy that was not compared")
+    events = bundle["events"]
+    need(isinstance(events, list), "no event list")
+    need(bundle["trace"]["header"]["records"] == len(events), "a wrong event count")
+    last = -1
+    for e in events:
+        check_keys(e, "seq session event", "an event", optional=("task",))
+        need(type(e["seq"]) is int and e["seq"] > last, "events out of order")
+        last = e["seq"]
+        body = e["event"]
+        kind = body.get("type") if isinstance(body, dict) else None
+        need(kind in EVENTS, "an unknown event type")
+        check_keys(body, f"type {EVENTS[kind]}", f"a {kind} event")
+        if kind == "sink_proposal":
+            check_keys(body["recorded"], "verdict rule sink_kind state_seq", "a recorded verdict")
+
+
+# --- the rules, implemented independently --------------------------------------------------------
+
+
+def evaluate(policy, kind, untrusted, llm_host):
+    if kind == "local":
+        return "allow", "tier0_local"
+    if kind == "external_http_write" and llm_host:
+        return "allow", "tier0_llm_host"
+    if not untrusted:
+        return "allow", "clean_session_allow"
+    action = policy["on_untrusted_read"][SETTING[kind]]
+    return action, f"untrusted_sink_{action}"
+
+
+def evaluate_partly_known(policy, kind, untrusted, llm_host):
+    """The first result if every unknown input leads to the same verdict, else None."""
+    results = [
+        evaluate(policy, k, u, h)
+        for k in ([kind] if kind else ["local", "mcp_external_write", "mcp_exec"])
+        for u in ([untrusted] if untrusted is not None else [False, True])
+        for h in ([llm_host] if llm_host is not None else [False, True])
+    ]
+    return results[0] if len({v for v, _ in results}) == 1 else None
+
+
+class Session:
+    def __init__(self):
+        self.start = self.gap = None
+        self.changes, self.conflict, self.events = {}, False, []
+        self.marked, self.trusted = set(), []
+
+    def add(self, e):
+        self.events.append(e)
+        body = e["event"]
+        if body["type"] == "session_start":
+            self.start = e
+        elif body["type"] == "gap" and self.gap is None:
+            self.gap = e["seq"]
+        elif body["type"] in ("taint_mark", "taint_clear") and body["state_seq"] is not None:
+            self.conflict |= body["state_seq"] in self.changes
+            self.changes[body["state_seq"]] = e
+        elif body["type"] == "source" and body["classification"] == "trusted":
+            self.trusted.append(e["seq"])
+        if body["type"] == "taint_mark" and body["label"] == "untrusted":
+            self.marked.add(body["source_seq"])
+
+    def reads_at(self, revision):
+        """Untrusted reads since the last clear, or None if a state change is missing."""
+        if self.conflict or any(n not in self.changes for n in range(1, revision + 1)) or 0 in self.changes:
+            return None
+        reads = []
+        for n in range(1, revision + 1):
+            body = self.changes[n]["event"]
+            if body["type"] == "taint_clear":
+                reads = []
+            elif body["label"] == "untrusted":
+                reads.append(self.changes[n]["seq"] if body["source_seq"] is None else body["source_seq"])
+        return reads
+
+    def excluded(self, e, policy_sha256):
+        body, start = e["event"], self.start
+        recorded = body["recorded"]
+        if body["evidence_gap"]:
+            return body["evidence_gap"]
+        if start is None or start["seq"] > e["seq"]:
+            return "session_start_missing"
+        if self.gap is not None and self.gap < e["seq"]:
+            return "state_unknown_after_gap"
+        if start["event"]["policy_sha256"] is None:
+            return "policy_unknown"
+        if start["event"]["policy_sha256"] != policy_sha256:
+            return "policy_hash_mismatch"
+        if start["event"]["evaluator_version"] != EVALUATOR:
+            return "evaluator_version_mismatch"
+        if None in recorded.values() or recorded["rule"] == "unrecognized":
+            return "incomplete_record"
+        if self.reads_at(recorded["state_seq"]) is None:
+            return "state_unknown_after_gap"
+        return None
+
+
+def by_origin(rules, covering, body):
+    """The class the resource rules give. A record names the rule that matched, not the origin itself."""
+    if body["origin_status"] in ("missing", "invalid", "unmatched"):
+        return "untrusted"
+    rule = body["rule"]
+    if body["origin_status"] != "matched" or rule is None or not rule.startswith("rule:p"):
+        return None
+    order = int(rule.partition(".")[2])
+    if order >= len(rules):
+        return None
+    matched = rules[order]
+
+    def class_of(origin):
+        return next(r["source"] for r in rules if r["origin"] == origin)
+
+    if class_of(matched["origin"]) == "untrusted":
+        return "untrusted"
+    # A response can combine origins and only the deciding one is recorded. A read recorded as
+    # trusted had only trusted origins. Any other needs every covering rule to be trusted.
+    others = [r for r in covering if r["origin"] != matched["origin"]]
+    if body["classification"] == "trusted":
+        others = [r for r in others if r["source"] == "trusted"]
+    return "trusted" if all(class_of(r["origin"]) == "trusted" for r in others) else None
+
+
+def classify(policy, body, aliases_usable):
+    """The class the recorded policy gives a read, or None if the export does not settle it."""
+    channel = body["channel"]
+    need(channel in ("local_file", "http", "mcp_tool", "mcp_resource"), "an unknown source channel")
+    if body["session_policy"] is False:
+        return None
+    if channel == "local_file":
+        return "untrusted"
+    # Every other class depends on a name, and aliases numbered by another policy name nothing here.
+    if not aliases_usable:
+        return None
+    if channel == "http":
+        if body["host"] is None:
+            return None
+        return "trusted" if body["host"] in policy["llm_hosts"] + policy["trusted_read_hosts"] else "untrusted"
+    server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
+    if server is None or (channel == "mcp_tool" and tool is None):
+        return None
+    rules = sorted(server["resource_rules"].values(), key=lambda r: r["order"])
+    covering = [r for r in rules if (tool in r["tools"] if channel == "mcp_tool" else r["resources_read"])]
+    if covering:
+        return by_origin(rules, covering, body)
+    if channel == "mcp_tool" and tool in server["tools"]:
+        return server["tools"][tool]["source"]
+    return server["default_source"]
+
+
+def check_reads(bundle, sessions):
+    """Classify every recorded read again and sort it into match, mismatch or not compared."""
+    policy = bundle["baseline_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == policy["policy_sha256"]
+    out = {"total": 0, "matches": 0, "not_compared": 0, "mismatches": []}
+    for e in bundle["events"]:
+        body, start = e["event"], sessions[e["session"]].start
+        if body["type"] != "source":
+            continue
+        out["total"] += 1
+        was, now = body["classification"], classify(policy, body, usable)
+        same_policy = start is not None and start["event"]["policy_sha256"] == policy["policy_sha256"]
+        if not same_policy or was is None or now is None:
+            out["not_compared"] += 1
+        elif was == now:
+            out["matches"] += 1
+        else:
+            out["mismatches"].append({"event_ref": f"evt:{e['seq']}", "expected": was, "actual": now})
+    return out
+
+
+def refs(seqs):
+    return [f"evt:{n}" for n in seqs]
+
+
+def same_evidence(row, reads):
+    """A bundle lists the latest reads and how many there were."""
+    return row.get("evidence") == refs(reads[-MAX_EVIDENCE:]) and row.get("evidence_total") == len(reads)
+
+
+def same(a, b):
+    """Equal as JSON. Python alone would accept `true` for 1."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def differing(shipped, own, where):
+    """Name each recomputed field that the bundle states differently."""
+    return [f"{where}.{key} differs from the value recomputed from the decisions" for key in own if not same(shipped.get(key), own[key])]
+
+
+def tally(values):
+    out = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
+
+
+def fraction(part, whole):
+    return f"{part}/{whole} ({part * 100.0 / whole:.1f}%)" if whole else "0/0"
+
+
+def verify_baseline(bundle, sessions):
+    """Return each decision's own result and every disagreement with the bundle."""
+    policy, problems, results = bundle["baseline_policy"], [], {}
+    rows = {r["event_ref"]: r for r in bundle["faithfulness"]["decisions"]}
+    proposals = [e for e in bundle["events"] if e["event"]["type"] == "sink_proposal"]
+    if len(rows) != len(bundle["faithfulness"]["decisions"]) or list(rows) != refs(e["seq"] for e in proposals):
+        problems.append("the bundle does not list every recorded decision exactly once")
+    for e in proposals:
+        ref, body, session = f"evt:{e['seq']}", e["event"], sessions[e["session"]]
+        recorded, reason = body["recorded"], session.excluded(e, policy["policy_sha256"])
+        if reason:
+            results[ref] = ("insufficient_evidence", reason, None)
+        else:
+            reads = session.reads_at(recorded["state_seq"])
+            llm = body["surface"] == "http" and body["host"] in policy["llm_hosts"]
+            if body["surface"] == "http" and body["host"] is None:
+                llm = None
+            verdict = evaluate_partly_known(policy, recorded["sink_kind"], bool(reads), llm)
+            if verdict is None:
+                reason = "incomplete_record"
+                results[ref] = ("insufficient_evidence", reason, None)
+        if not reason:
+            server = policy["mcp_servers"].get(body["server"])
+            configured = recorded["sink_kind"]
+            if server:
+                tool = server["tools"].get(body["tool"])
+                configured = SINK_CLASS[tool["sink"] if tool else server["default_sink"]]
+            same = verdict == (recorded["verdict"], recorded["rule"]) and configured == recorded["sink_kind"]
+            results[ref] = ("match" if same else "mismatch", None, verdict)
+            if not same_evidence(rows.get(ref, {}), reads):
+                problems.append(f"{ref}: source evidence differs")
+        row = rows.get(ref, {})
+        outcome, why, verdict = results[ref]
+        if (row.get("outcome"), row.get("reason")) != (outcome, why):
+            problems.append(f"{ref}: this reader finds {outcome}, the bundle says otherwise")
+        elif verdict and row["actual"] != {"verdict": verdict[0], "rule": verdict[1]}:
+            problems.append(f"{ref}: replayed verdict differs")
+    return results, problems + verify_summary(bundle, sessions, proposals, results)
+
+
+def verify_summary(bundle, sessions, proposals, results):
+    """Recompute every total of the trace and of the first check."""
+    f, events = bundle["faithfulness"], bundle["events"]
+    kinds = tally(e["event"]["type"] for e in events)
+    outcomes = tally(r[0] for r in results.values())
+    matches, mismatches = outcomes.get("match", 0), outcomes.get("mismatch", 0)
+    reads = check_reads(bundle, sessions)
+    misread = [r["event_ref"] for r in reads["mismatches"]]
+    apart = [kinds.get(k, 0) for k in ("sink_proposal", "duplicate", "non_decision", "gap")]
+    actions = {(e["session"], e["event"]["action"]) for e in proposals if e["event"]["action"]}
+    seqs = [int(ref[4:]) for ref, r in results.items() if r[0] == "mismatch"] + [int(ref[4:]) for ref in misread]
+    problems = differing(bundle["trace"], {
+        "records": len(events),
+        "decisions": apart[0],
+        "duplicates": apart[1],
+        "without_decision": apart[2],
+        "gaps": apart[3],
+        "source_and_state": len(events) - sum(apart),
+        "sessions": len(sessions),
+    }, "trace")
+    problems += differing(f, {
+        "status": "mismatch" if seqs else "faithful" if matches else "insufficient_evidence",
+        "coverage": fraction(matches + mismatches, len(results)),
+        "decisions_total": len(results),
+        "decisions_compared": matches + mismatches,
+        "matches": matches,
+        "mismatches": mismatches,
+        "mismatch_seqs": sorted(seqs),
+        "insufficient_evidence": outcomes.get("insufficient_evidence", 0),
+        "excluded_by_reason": tally(r[1] for r in results.values() if r[1]),
+        "duplicate_holds": sum(e["event"]["duplicate_hold"] for e in proposals),
+        "repeated_proposals": sum(bool(e["event"]["action"]) for e in proposals) - len(actions),
+    }, "faithfulness")
+    problems += differing(f["reads"], reads, "faithfulness.reads")
+    c = bundle["comparison"]
+    why = MISMATCHED if seqs else None if matches else NO_EVIDENCE
+    if c["status"] == "compared" and why:
+        problems.append("a candidate is compared although the recorded policy was not reproduced")
+    elif c["status"] == "refused" and c["why"] != why:
+        problems.append("the comparison is refused for another reason than the decisions give")
+    return problems
+
+
+def candidate_reads(session, raises, e, revision):
+    cleared = max((n for n, c in session.changes.items() if n <= revision and c["event"]["type"] == "taint_clear"), default=0)
+    cleared_seq = session.changes[cleared]["seq"] if cleared else -1
+    found = {}
+    for n in range(cleared + 1, revision + 1):
+        body = session.changes[n]["event"]
+        if body["type"] == "taint_mark" and body["label"] == "untrusted" and body["source_seq"] is not None:
+            found[body["source_seq"]] = raises[body["source_seq"]]
+    for seq in session.trusted:
+        if cleared_seq < seq < e["seq"] and seq not in session.marked:
+            found[seq] = raises[seq]
+    found = {seq: r for seq, r in found.items() if r is not False}
+    return (True if True in found.values() else None if found else False), sorted(found)
+
+
+def verify_comparison(bundle, sessions, baseline):
+    """Recompute candidate verdicts, where evidence ends, and every total."""
+    c, policy, problems = bundle["comparison"], bundle["candidate_policy"], []
+    if c["status"] != "compared":
+        return problems
+    rows = {r["event_ref"]: r for r in c["decisions"]}
+    if len(rows) != len(c["decisions"]) or list(rows) != list(baseline):
+        problems.append("the comparison does not list every recorded decision exactly once")
+        return problems
+    raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
+    unlinked = {
+        e["seq"] for e in bundle["events"]
+        if e["event"]["type"] == "taint_mark" and e["event"]["label"] == "untrusted" and e["event"]["source_seq"] is None
+    }
+    calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
+    divergences, statuses, reasons, changes, firm = [], [], [], [], []
+    for name, session in sessions.items():
+        # Why the recorded events stopped applying: a changed or an unknown decision.
+        ended = None
+        for e in session.events:
+            ref, body = f"evt:{e['seq']}", e["event"]
+            if ref in calls:
+                need(body["type"] == "source" and not ended, "an unrecorded sink call out of place")
+                divergences.append((e["seq"], {"event_ref": ref, "session": name, "kind": "unrecorded_sink_call"}))
+                ended = "dependent_on_divergent_path"
+            if body["type"] != "sink_proposal":
+                continue
+            row, (outcome, excluded, was) = rows[ref], baseline[ref]
+            basis = "truncated" if ended else "recorded_prefix"
+            if row["basis"] != basis:
+                problems.append(f"{ref}: should be labelled {basis}")
+            status, now, reason = "unknown", None, ended or excluded
+            if outcome == "mismatch":
+                reason = reason or "not reproduced"
+            if not reason:
+                given = row["candidate_input"]
+                now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
+                if not unlinked:
+                    label, reads = candidate_reads(session, raises, e, body["recorded"]["state_seq"])
+                    if label != given["untrusted_read"] or not same_evidence(given, reads):
+                        problems.append(f"{ref}: candidate source evidence differs")
+                if now:
+                    status = "unchanged" if now[0] == was[0] else "changed"
+                    firm.append((was[0], now[0]))
+                else:
+                    reason = "candidate_input_not_recorded"
+            expected = now and {"verdict": now[0], "rule": now[1]}
+            if not same(row.get("candidate"), expected):
+                problems.append(f"{ref}: candidate verdict differs")
+            if now and not same(row["baseline"], {"verdict": was[0], "rule": was[1]}):
+                problems.append(f"{ref}: recorded policy's verdict differs")
+            if row["status"] != status or row.get("reason") != (reason if status == "unknown" else None):
+                problems.append(f"{ref}: this reader finds {status}, the bundle says otherwise")
+            statuses.append(status)
+            if status == "changed":
+                # Whatever a person answered, the other policy would not have asked the same
+                # question at this point. Nothing after it is known.
+                change = f"{was[0]}->{now[0]}"
+                changes.append(change)
+                divergences.append((e["seq"], {
+                    "event_ref": ref, "session": name, "kind": "decision", "change": change, "basis": basis,
+                }))
+                ended = "dependent_on_divergent_path"
+            elif status == "unknown":
+                reasons.append(reason)
+                if reason != "not_a_policy_decision":
+                    ended = ended or "dependent_on_unknown_decision"
+    ordered = [d for _, d in sorted(divergences, key=lambda d: d[0])]
+    counts = tally(statuses)
+    verdicts = {}
+    for label, verdict in (("permitted", "allow"), ("review_required", "prompt"), ("refused", "deny")):
+        then, after = (sum(pair[i] == verdict for pair in firm) for i in (0, 1))
+        verdicts[label] = {"baseline": then, "candidate": after, "delta": after - then}
+    return problems + differing(c, {
+        "estimate_label": HYPOTHETICAL,
+        "decisions_total": len(statuses),
+        # Each decision is in exactly one of these. No estimate is made past a divergence.
+        "counts": {k: counts.get(k, 0) for k in ("changed", "unchanged", "hypothetical", "unknown")},
+        "changes": tally(changes),
+        "unknown_by_reason": tally(reasons),
+        "verdicts": {"recorded_prefix": verdicts},
+        "first_divergence": ordered[0] if ordered else None,
+        "first_divergence_by_session": ordered,
+        "changed_settings": changed_settings(bundle["baseline_policy"], policy, c["decisions"]),
+    }, "comparison")
+
+
+def changed_settings(baseline, candidate, decisions):
+    def leaves(at, value, out):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                leaves(f"{at}.{k}", v, out)
+        else:
+            out[at] = value
+
+    was, now = {}, {}
+    for policy, out in ((baseline, was), (candidate, now)):
+        leaves("taint.on_untrusted_read", policy["on_untrusted_read"], out)
+        leaves("egress.llm_hosts", policy["llm_hosts"], out)
+        leaves("taint.trusted_read_hosts", policy["trusted_read_hosts"], out)
+        leaves("mcp_servers", policy["mcp_servers"], out)
+    return [
+        {
+            "setting": key, "baseline": was.get(key), "candidate": now.get(key),
+            "supporting_events": [
+                r["event_ref"] for r in decisions
+                if any(key == s or (s.endswith(".") and key.startswith(s)) for s in r.get("settings", []))
+            ],
+        }
+        for key in sorted(set(was) | set(now)) if not same(was.get(key), now.get(key))
+    ]
+
+
+# --- output --------------------------------------------------------------------------------------
+
+
+def describe(source):
+    body = source["event"]
+    if body["type"] != "source":
+        return "a reported read with no source record"
+    where = body["tool"] or body["server"] or body["host"] or body["channel"]
+    why = body["rule"] or body["basis"] or "basis not recorded"
+    return f"{where} read as {body['classification'] or 'unknown'} ({why})"
+
+
+def show(bundle, baseline):
+    """Print a bundle whose every result and total has been confirmed."""
+    events = {f"evt:{e['seq']}": e for e in bundle["events"]}
+    f, c = bundle["faithfulness"], bundle["comparison"]
+    compared = {r["event_ref"]: r for r in c.get("decisions", [])}
+    print("EXPERIMENTAL OFFLINE ANALYSIS, read by an independent program. This file grants no authority.")
+    print(f"Recorded policy {bundle['baseline_policy']['policy_sha256'][:12]}: compared {f['coverage']} decisions, {f['mismatches']} mismatches")
+    for row in f["decisions"]:
+        ref = row["event_ref"]
+        e = events[ref]
+        body, (outcome, reason, verdict) = e["event"], baseline[ref]
+        target = body["tool"] or body["host"] or body["command"] or "target not recorded"
+        task = f" {e['task']}" if e.get("task") else ""
+        print(f"\n{ref} {e['session']}{task}: {body['recorded']['sink_kind'] or 'sink'} to {target}")
+        if reason:
+            print(f"  INSUFFICIENT EVIDENCE: {reason}")
+        else:
+            print(f"  recorded {body['recorded']['verdict']}, recomputed {verdict[0]} by rule {verdict[1]}: {outcome.upper()}")
+            for ref_ in row["evidence"]:
+                print(f"  because {ref_}: {describe(events[ref_])}")
+            if row["evidence_total"] > len(row["evidence"]):
+                print(f"  and {row['evidence_total'] - len(row['evidence'])} earlier reads")
+            if not row["evidence"]:
+                print("  no untrusted read was recorded before it")
+        print(f"  after the verdict (not part of the check): {body['human']}, effect {body['effect']}")
+        if ref in compared:
+            r = compared[ref]
+            if "reason" in r or "candidate" not in r:
+                print(f"  candidate: UNKNOWN, {r.get('reason')}" + ("  [TRUNCATED]" if r["basis"] == "truncated" else ""))
+            else:
+                now = r["candidate"]
+                print(f"  candidate: {r['status'].upper()}, {now['verdict']} by rule {now['rule']}")
+    print()
+    if c["status"] == "compared":
+        for s in c["changed_settings"]:
+            print(f"Changed setting {s['setting']}: {json.dumps(s['baseline'])} -> {json.dumps(s['candidate'])}")
+        first = (c["first_divergence"] or {}).get("event_ref", "none")
+        n = c["counts"]
+        print(f"First divergence: {first} ({HYPOTHETICAL})")
+        print(
+            f"Of {c['decisions_total']} decisions: changed {n['changed']}, unchanged {n['unchanged']}, "
+            f"hypothetical {n['hypothetical']}, unknown {n['unknown']}"
+        )
+    elif c["status"] == "refused":
+        print(f"No comparison: {c['why']}")
+    print("Independent check: agrees with the bundle")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("file")
+    parser.add_argument("--check-redaction", action="store_true", help="only look for values that are not redacted")
+    args = parser.parse_args()
+    try:
+        data, is_trace = load(args.file)
+        problems = list(redaction_problems(data))
+        if args.check_redaction:
+            return report(problems)
+        need(not is_trace, "a JSONL trace; only bundles can be inspected (use --check-redaction)")
+        # Also keeps untrusted text off the terminal.
+        need(not problems, "values that are not redacted; run --check-redaction")
+        check_format(data)
+        sessions = {}
+        for e in data["events"]:
+            sessions.setdefault(e["session"], Session()).add(e)
+        baseline, problems = verify_baseline(data, sessions)
+        problems += verify_comparison(data, sessions, baseline)
+        if problems:
+            print("integrity mismatch: the bundle disagrees with its own events; its results are not shown", file=sys.stderr)
+            for p in problems[:50]:
+                print(f"DISAGREES: {p}", file=sys.stderr)
+            return 3
+        show(data, baseline)
+        return 0
+    except OSError:
+        print("cannot read the file", file=sys.stderr)
+    except FormatError as err:
+        print(f"not a valid export: {err}", file=sys.stderr)
+    except (KeyError, TypeError, AttributeError, ValueError, IndexError, RecursionError):
+        print("not a valid export: fields have unexpected values", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

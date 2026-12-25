@@ -13,6 +13,7 @@ mod preflight;
 pub mod provenance;
 pub mod proxy;
 pub mod ptywrap;
+pub mod replay;
 pub mod reposcan;
 pub mod sandbox;
 pub mod scrubber;
