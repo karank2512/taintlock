@@ -318,7 +318,7 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn single_quote_posix(s: &str) -> String {
+pub(crate) fn single_quote_posix(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {

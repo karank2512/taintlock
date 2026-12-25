@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,8 +9,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
+use crate::demo::{
+    handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
+};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
+use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
 use crate::lockfile::Lockfile;
 use crate::mcp::{
     AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
@@ -58,6 +62,9 @@ pub enum Commands {
     McpProxy(McpProxyArgs),
     /// Generate a strict starter taintlock.yaml policy file.
     Init(InitArgs),
+    /// Read one workspace file and record that it was opened, returned and supplied. Opt-in:
+    /// files an agent opens directly are not observed.
+    ReadFile(ReadFileArgs),
     /// Scan a repository for risky MCP, editor task, or git hook configurations.
     CheckRepo(CheckRepoArgs),
     /// Inspect and verify hash-chained JSONL audit logs.
@@ -68,12 +75,24 @@ pub enum Commands {
     /// `approve` records a decision. A successful first `resume` appends one local SIMULATED line.
     /// No external tool is executed.
     Pending(PendingArgs),
+    /// Compare trusted and untrusted MCP sources through the real supervisor (OFFLINE SIMULATION).
+    /// Uses a deterministic client and a local mock receiver. Nothing is sent.
+    Demo(DemoArgs),
+    /// Read-only morning review: what changed, what still needs you, what happened after
+    /// approval, and which evidence is missing. Never writes, approves or resumes anything.
+    Review(ReviewArgs),
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
     /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
     #[command(name = "__shim", hide = true)]
     Shim(ShimArgs),
+    /// Internal `taintlock demo` fixture: local stdio MCP server.
+    #[command(name = "__demo-mcp-server", hide = true)]
+    DemoMcpServer,
+    /// Internal `taintlock demo` fixture: deterministic client.
+    #[command(name = "__demo-client", hide = true)]
+    DemoClient(DemoClientArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -201,10 +220,29 @@ pub struct McpWrapArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ReadFileArgs {
+    /// Path to the strict taintlock.yaml policy manifest.
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+
+    /// File to read, relative to the policy workspace.
+    #[arg(short, long)]
+    pub path: PathBuf,
+
+    /// Optional override path for the hash-chained JSONL audit log.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct LandlockExecArgs {
     /// Path to the JSON-encoded SandboxSpec written by the supervisor.
     #[arg(long)]
     pub spec: PathBuf,
+
+    /// File that receives a partial enforcement warning instead of stderr.
+    #[arg(long)]
+    pub warning_file: Option<PathBuf>,
 
     /// Target command and arguments to exec after applying Landlock rules.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -310,6 +348,57 @@ pub enum AuditSubcommand {
         #[arg(long)]
         seq: u64,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Directory holding a retained run. Finds `pending/` (or `pending-store/`),
+    /// `audit.jsonl` and `workspace/` (or `ws/`), or the relative paths named by an optional
+    /// `review-bundle.json` (`pending_store`, `audit`, `workspace`). Explicit flags win.
+    /// Also opens the redacted, read-only snapshot written by `taintlock demo --retain`.
+    /// Without --dir, --pending-store or --audit, the current directory is searched.
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Pending store written by `run --non-interactive hold`. Optional with --audit or --dir.
+    #[arg(long, alias = "pending-dir")]
+    pub pending_store: Option<PathBuf>,
+    /// Audit log to verify. Adds the source timeline and explains sessions without holds.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+    /// Check current drift at the recorded workspace root.
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Inspect one pending item.
+    #[arg(long, conflicts_with_all = ["latest", "list", "session", "window_minutes"])]
+    pub id: Option<String>,
+    /// Newest matching item (default); without pending items, the newest audited session only.
+    #[arg(long, conflicts_with = "list")]
+    pub latest: bool,
+    /// One compact row per matching item and audited session.
+    #[arg(long)]
+    pub list: bool,
+    /// Restrict to this session.
+    #[arg(long, alias = "session-id")]
+    pub session: Option<String>,
+    /// Restrict to items created, and sessions active, in the last N minutes.
+    #[arg(long)]
+    pub window_minutes: Option<u64>,
+    /// Print a redacted summary for a teammate. It carries no authority to act.
+    #[arg(long, conflicts_with = "list")]
+    pub handoff: bool,
+    /// Shorthand for --format json.
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    #[arg(
+        long,
+        default_value = "text",
+        default_value_if("json", "true", "json"),
+        value_parser = ["text", "json"]
+    )]
+    pub format: String,
+    /// Accepted for scripts. Output is always plain text without colour codes.
+    #[arg(long)]
+    pub no_color: bool,
 }
 
 #[derive(Debug, Args)]
@@ -438,6 +527,9 @@ pub struct ValidateArgs {
 }
 
 pub fn run_from_env() -> Result<u8> {
+    if let Some(result) = run_demo_receiver() {
+        return result;
+    }
     let cli = Cli::parse();
     dispatch(cli)
 }
@@ -454,14 +546,20 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
         Commands::Init(args) => handle_init(args).map(|()| 0),
+        Commands::ReadFile(args) => handle_read_file(args).map(|()| 0),
         Commands::CheckRepo(args) => handle_check_repo(args).map(|()| 0),
         Commands::Audit(args) => handle_audit(args).map(|()| 0),
         Commands::Validate(args) => handle_validate(args).map(|()| 0),
         Commands::Pending(args) => handle_pending(args),
+        Commands::Review(args) => handle_review(args),
         Commands::LandlockExec(args) => {
-            apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
+            apply_landlock_and_exec(&args.spec, &args.command, args.warning_file.as_deref())
+                .map(|()| 0)
         }
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
+        Commands::Demo(args) => handle_demo(args),
+        Commands::DemoMcpServer => run_demo_mcp_server(),
+        Commands::DemoClient(args) => run_demo_client(args),
     }
 }
 
@@ -651,24 +749,58 @@ fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {
     Ok(())
 }
 
+fn ipc_client_from_env() -> Result<Option<IpcClient>> {
+    match (env::var(IPC_SOCK_ENV), env::var(IPC_TOKEN_ENV)) {
+        (Ok(sock), Ok(tok)) if !sock.is_empty() && !tok.is_empty() => {
+            Ok(Some(IpcClient::new(sock, tok)))
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(TaintLockError::Mcp(format!(
+            "incomplete IPC configuration: both {} and {} must be set",
+            IPC_SOCK_ENV, IPC_TOKEN_ENV
+        ))),
+        _ => Ok(None),
+    }
+}
+
+fn handle_read_file(args: ReadFileArgs) -> Result<()> {
+    let cfg = Config::from_file(&args.config)?;
+    let config_dir = config_parent(&args.config);
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    let audit_path = args
+        .audit
+        .unwrap_or_else(|| config_dir.join(&cfg.audit.path));
+    let reader = ScopedReader::new(
+        &cfg,
+        config_dir,
+        &home,
+        env::var("TAINTLOCK_SESSION_ID").unwrap_or_else(|_| "read-file".to_string()),
+        Arc::new(Mutex::new(AuditLogger::open(&audit_path)?)),
+        ipc_client_from_env()?,
+    )?;
+    eprintln!("taintlock note: {COVERAGE_NOTE}");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(TaintLockError::io_no_path)?;
+    let read = rt.block_on(reader.read(&args.path))?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&read.bytes)
+        .and_then(|()| stdout.flush())
+        .map_err(TaintLockError::io_no_path)?;
+    reader.record_supplied(&read)
+}
+
 fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
     let cfg = Config::from_file(&args.config)?;
     if args.lock.exists() {
         let _lock = Lockfile::from_file(&args.lock)?;
     }
 
-    let ipc_client = match (env::var(IPC_SOCK_ENV), env::var(IPC_TOKEN_ENV)) {
-        (Ok(sock), Ok(tok)) if !sock.is_empty() && !tok.is_empty() => {
-            Some(IpcClient::new(sock, tok))
-        }
-        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-            return Err(TaintLockError::Mcp(format!(
-                "incomplete IPC configuration: both {} and {} must be set",
-                IPC_SOCK_ENV, IPC_TOKEN_ENV
-            )));
-        }
-        _ => None,
-    };
+    let ipc_client = ipc_client_from_env()?;
 
     let audit_path = args
         .audit
@@ -826,6 +958,34 @@ fn print_outcome(outcome: &pending_flow::PendingOutcome) -> u8 {
 fn print_json(value: &serde_json::Value) -> Result<()> {
     println!("{}", crate::lockfile::canonical_json_string(value)?);
     Ok(())
+}
+
+fn handle_review(args: ReviewArgs) -> Result<u8> {
+    use pending_flow::experience;
+    let request = experience::Request {
+        dir: args.dir,
+        store: args.pending_store,
+        audit: args.audit,
+        workspace: args.workspace,
+        id: args.id,
+        latest: args.latest,
+        list: args.list,
+        session: args.session,
+        minutes: args.window_minutes,
+    };
+    // The reader's own temporary directory is irrelevant to a read, so it is not bound here.
+    let view = experience::build(request, &Operator::new(&SystemClock))?;
+    let json = args.format == "json";
+    match (args.handoff, json) {
+        (false, true) => print_json(&view)?,
+        (false, false) => print!("{}", experience::render_text(&view)),
+        (true, true) => print_json(&experience::handoff(&view))?,
+        (true, false) => print!(
+            "{}",
+            experience::render_handoff_text(&experience::handoff(&view))
+        ),
+    }
+    Ok(0)
 }
 
 fn handle_pending(args: PendingArgs) -> Result<u8> {

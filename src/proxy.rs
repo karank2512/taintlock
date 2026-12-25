@@ -20,6 +20,7 @@ use crate::ca::SessionCa;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::lockfile::sha256_hex;
+use crate::provenance::{new_ref, PROVENANCE_SCHEMA, SOURCE_READ_EVENT, SOURCE_SUPPLIED_EVENT};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::taint::{
     ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome, SinkKind, TaintEngine,
@@ -402,8 +403,17 @@ async fn handle_intercepted_https(
         }
     };
 
-    if let Some(deny_reason) =
-        enforce_http_taint_gate(&state, "https", host, &req.method, &req.target, &req_body).await?
+    let request_ref = new_ref("req")?;
+    if let Some(deny_reason) = enforce_http_taint_gate(
+        &state,
+        &request_ref,
+        "https",
+        host,
+        &req.method,
+        &req.target,
+        &req_body,
+    )
+    .await?
     {
         write_error_response(
             &mut client_stream,
@@ -424,7 +434,8 @@ async fn handle_intercepted_https(
             "host": host,
             "method": req.method,
             "path": req.target.split('?').next().unwrap_or_default(),
-            "injected_secrets": authorized.injected_secrets
+            "injected_secrets": authorized.injected_secrets,
+            "request_ref": request_ref
         }),
     )?;
     let upstream_tcp = match TcpStream::connect((host, port)).await {
@@ -469,15 +480,16 @@ async fn handle_intercepted_https(
     )
     .await?;
 
-    relay_and_scrub_response(
+    let relayed = relay_and_scrub_response(
         upstream_tls,
         &mut client_stream,
         &req.method,
         state.vault.scrub_rules(),
-        Some((&state, host)),
+        Some((&state, host, &request_ref)),
         || {
             record_http_taint_effects(
                 &state,
+                &request_ref,
                 "https",
                 host,
                 &req.method,
@@ -486,9 +498,8 @@ async fn handle_intercepted_https(
             )
         },
     )
-    .await?;
-
-    Ok(())
+    .await;
+    record_http_delivery(&state, &request_ref, host, &req.method, relayed)
 }
 
 async fn handle_plain_http(
@@ -601,8 +612,17 @@ async fn handle_plain_http(
         }
     };
 
-    if let Some(deny_reason) =
-        enforce_http_taint_gate(&state, "http", &host, &req.method, &origin_target, &body).await?
+    let request_ref = new_ref("req")?;
+    if let Some(deny_reason) = enforce_http_taint_gate(
+        &state,
+        &request_ref,
+        "http",
+        &host,
+        &req.method,
+        &origin_target,
+        &body,
+    )
+    .await?
     {
         write_error_response(
             &mut client,
@@ -623,7 +643,8 @@ async fn handle_plain_http(
             "host": host,
             "method": req.method,
             "path": origin_target.split('?').next().unwrap_or_default(),
-            "injected_secrets": auth.injected_secrets
+            "injected_secrets": auth.injected_secrets,
+            "request_ref": request_ref
         }),
     )?;
     let mut upstream = match TcpStream::connect((host.as_str(), port)).await {
@@ -651,16 +672,26 @@ async fn handle_plain_http(
     )
     .await?;
 
-    relay_and_scrub_response(
+    let relayed = relay_and_scrub_response(
         upstream,
         &mut client,
         &req.method,
         state.vault.scrub_rules(),
-        Some((&state, &host)),
-        || record_http_taint_effects(&state, "http", &host, &req.method, &origin_target, false),
+        Some((&state, &host, &request_ref)),
+        || {
+            record_http_taint_effects(
+                &state,
+                &request_ref,
+                "http",
+                &host,
+                &req.method,
+                &origin_target,
+                false,
+            )
+        },
     )
-    .await?;
-    Ok(())
+    .await;
+    record_http_delivery(&state, &request_ref, &host, &req.method, relayed)
 }
 
 fn is_mutating_http_method(method: &str) -> bool {
@@ -678,6 +709,7 @@ fn requested_upgrade_protocol(headers: &[(String, String)]) -> Option<String> {
 
 async fn enforce_http_taint_gate(
     state: &Arc<ProxyState>,
+    request_ref: &str,
     scheme: &str,
     host: &str,
     method: &str,
@@ -711,63 +743,83 @@ async fn enforce_http_taint_gate(
 
     let taint_clone = Arc::clone(taint);
     let gate_clone = Arc::clone(&state.approval_gate);
-    let outcome =
-        tokio::task::spawn_blocking(move || taint_clone.enforce_sink(&action, gate_clone.as_ref()))
-            .await;
+    let outcome = tokio::task::spawn_blocking(move || {
+        taint_clone.enforce_sink_recorded(&action, gate_clone.as_ref())
+    })
+    .await;
+    let Ok((record, outcome)) = outcome else {
+        return Ok(Some("internal approval gate failure".to_string()));
+    };
 
     Ok(match outcome {
-        Ok(SinkEnforcementOutcome::Allowed {
+        SinkEnforcementOutcome::Allowed {
             via_approval,
             cleared_taint,
             action_sha256,
-        }) => {
+        } => {
             if cleared_taint {
                 state.record_audit(
                     "taint_cleared_by_human",
                     OwaspTag::None,
                     AuditDecision::Allow,
-                    json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
+                    json!({
+                        "host": host,
+                        "method": method,
+                        "path": path_only,
+                        "action_sha256": action_sha256,
+                        "request_ref": request_ref,
+                        "taint_state_seq": record.cleared_state_seq
+                    }),
                 )?;
             }
-            if via_approval {
-                state.record_audit(
-                    "taint_sink_approved_once",
-                    OwaspTag::None,
-                    AuditDecision::Allow,
-                    json!({"host": host, "method": method, "path": path_only, "action_sha256": action_sha256}),
-                )?;
-            }
-            None
-        }
-        // The HTTP proxy cannot persist a pending record, so a hold fails closed as a denial.
-        Ok(SinkEnforcementOutcome::Denied {
-            action_sha256,
-            reason,
-        })
-        | Ok(SinkEnforcementOutcome::Held {
-            action_sha256,
-            reason,
-        }) => {
             state.record_audit(
-                "taint_sink_denied",
-                OwaspTag::Asi01,
-                AuditDecision::Deny,
-                json!({
+                if via_approval {
+                    "taint_sink_approved_once"
+                } else {
+                    "taint_sink_allowed"
+                },
+                OwaspTag::None,
+                AuditDecision::Allow,
+                record.annotate(json!({
                     "host": host,
                     "method": method,
                     "path": path_only,
                     "action_sha256": action_sha256,
-                    "reason": reason
-                }),
+                    "request_ref": request_ref
+                })),
+            )?;
+            None
+        }
+        // The HTTP proxy cannot persist a pending record, so a hold fails closed as a denial.
+        SinkEnforcementOutcome::Denied {
+            action_sha256,
+            reason,
+        }
+        | SinkEnforcementOutcome::Held {
+            action_sha256,
+            reason,
+        } => {
+            state.record_audit(
+                "taint_sink_denied",
+                OwaspTag::Asi01,
+                AuditDecision::Deny,
+                record.annotate(json!({
+                    "host": host,
+                    "method": method,
+                    "path": path_only,
+                    "action_sha256": action_sha256,
+                    "reason": reason,
+                    "request_ref": request_ref
+                })),
             )?;
             Some(reason)
         }
-        Err(_) => Some("internal approval gate failure".to_string()),
     })
 }
 
 fn record_http_taint_effects(
     state: &Arc<ProxyState>,
+    request_ref: &str,
     scheme: &str,
     host: &str,
     method: &str,
@@ -777,6 +829,35 @@ fn record_http_taint_effects(
     let Some(taint) = state.taint.as_ref() else {
         return Ok(());
     };
+    let (classification, basis, policy_rule) = if taint.is_llm_host(host) {
+        ("trusted", "host_allowlist", "egress.llm_hosts")
+    } else if taint.is_trusted_read_host(host) {
+        ("trusted", "host_allowlist", "taint.trusted_read_hosts")
+    } else {
+        ("untrusted", "host_default", "taint.trusted_read_hosts")
+    };
+    // Host, method and rule only: paths and query strings can carry private values.
+    state.record_audit(
+        SOURCE_READ_EVENT,
+        OwaspTag::None,
+        AuditDecision::Info,
+        json!({
+            "schema": PROVENANCE_SCHEMA,
+            "event_ref": new_ref("read")?,
+            "request_ref": request_ref,
+            "stage": "response_head_observed",
+            "channel": "http",
+            "host": host,
+            "tool_or_method": method,
+            "source_identity": host,
+            "classification": classification,
+            "classification_scope": "host",
+            "basis": basis,
+            "policy_rule": policy_rule,
+            // Only GET responses raise UNTRUSTED_READ; other methods are recorded, not tainting.
+            "raised_state": method == "GET" && classification == "untrusted"
+        }),
+    )?;
     mark_http_reads(
         taint,
         scheme,
@@ -784,8 +865,37 @@ fn record_http_taint_effects(
         method,
         target,
         used_vaulted_secret,
-        |event, details| state.record_audit(event, OwaspTag::None, AuditDecision::Info, details),
+        |event, mut details| {
+            details["request_ref"] = json!(request_ref);
+            state.record_audit(event, OwaspTag::None, AuditDecision::Info, details)
+        },
     )
+}
+
+/// Record whether the whole response was written to the client socket. A failed relay may have
+/// delivered part of it, so that is recorded too, without masking the relay error.
+fn record_http_delivery(
+    state: &ProxyState,
+    request_ref: &str,
+    host: &str,
+    method: &str,
+    relayed: Result<(u16, Vec<String>)>,
+) -> Result<()> {
+    let audited = state.record_audit(
+        SOURCE_SUPPLIED_EVENT,
+        OwaspTag::None,
+        AuditDecision::Info,
+        json!({
+            "schema": PROVENANCE_SCHEMA,
+            "request_ref": request_ref,
+            "stage": if relayed.is_ok() { "supplied_to_client" } else { "supply_incomplete" },
+            "channel": "http",
+            "source_identity": host,
+            "tool_or_method": method
+        }),
+    );
+    relayed?;
+    audited
 }
 
 fn mark_http_reads(
@@ -801,19 +911,31 @@ fn mark_http_reads(
 
     if method == "GET" && !taint.is_trusted_read_host(host) {
         let source = format!("GET {}://{}{}", scheme, host, path_only);
-        taint.mark_untrusted_read(AuditSurface::Http, source.clone());
+        let state_seq = taint.mark_untrusted_read(AuditSurface::Http, source.clone());
         audit(
             "taint_marked_untrusted",
-            json!({"host": host, "method": method, "path": path_only, "source": source}),
+            json!({
+                "host": host,
+                "method": method,
+                "path": path_only,
+                "source": source,
+                "taint_state_seq": state_seq
+            }),
         )?;
     }
 
     if used_vaulted_secret && !taint.is_llm_host(host) {
         let source = format!("{} {}://{}{}", method, scheme, host, path_only);
-        taint.mark_sensitive_read(AuditSurface::Http, source.clone());
+        let state_seq = taint.mark_sensitive_read(AuditSurface::Http, source.clone());
         audit(
             "taint_marked_sensitive",
-            json!({"host": host, "method": method, "path": path_only, "source": source}),
+            json!({
+                "host": host,
+                "method": method,
+                "path": path_only,
+                "source": source,
+                "taint_state_seq": state_seq
+            }),
         )?;
     }
     Ok(())
@@ -954,7 +1076,8 @@ async fn relay_and_scrub_response<R, W>(
     client: &mut W,
     request_method: &str,
     rules: Arc<ScrubRuleSet>,
-    audit: Option<(&ProxyState, &str)>,
+    // State, host and request reference; `None` only in unit tests.
+    audit: Option<(&ProxyState, &str, &str)>,
     before_forward: impl FnOnce() -> Result<()>,
 ) -> Result<(u16, Vec<String>)>
 where
@@ -992,12 +1115,12 @@ where
         if let Some(mark_reads) = before_forward.take() {
             mark_reads()?;
         }
-        if let Some((state, host)) = audit {
+        if let Some((state, host, request_ref)) = audit {
             state.record_audit(
                 "http_response_head",
                 OwaspTag::None,
                 AuditDecision::Allow,
-                json!({"host":host,"method":request_method,"status":status}),
+                json!({"host":host,"method":request_method,"status":status,"request_ref":request_ref}),
             )?;
         }
         let no_body = status < 200 || request_method == "HEAD" || matches!(status, 204 | 304);
@@ -1449,7 +1572,7 @@ fn parse_http_proxy_url(target: &str) -> Option<(String, u16, String)> {
 
 // When configured, audit newly seen secret names before releasing the header or chunk.
 struct ResponseAudit<'a> {
-    audit: Option<(&'a ProxyState, &'a str)>,
+    audit: Option<(&'a ProxyState, &'a str, &'a str)>,
     names: Vec<String>,
 }
 impl ResponseAudit<'_> {
@@ -1461,12 +1584,16 @@ impl ResponseAudit<'_> {
             }
         }
         if self.names.len() > start {
-            if let Some((state, host)) = self.audit {
+            if let Some((state, host, request_ref)) = self.audit {
                 state.record_audit(
                     "http_response_scrubbed",
                     OwaspTag::Asi02,
                     AuditDecision::Info,
-                    json!({"host":host,"redacted_secrets":&self.names[start..]}),
+                    json!({
+                        "host": host,
+                        "redacted_secrets": &self.names[start..],
+                        "request_ref": request_ref
+                    }),
                 )?;
             }
         }

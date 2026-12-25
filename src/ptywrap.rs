@@ -15,10 +15,12 @@ use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::ipc::IpcServer;
 use crate::proxy::{ProxyOptions, ProxyServer};
-use crate::sandbox::{checked_workspace, prepare_sandboxed_command, SandboxSpec};
+use crate::sandbox::{
+    checked_workspace, prepare_sandboxed_command, take_launcher_warning, SandboxSpec,
+};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
-use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine};
+use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine, EVALUATOR_VERSION};
 use crate::vault::{HostSecretBackend, SecretBackend, SecretVault};
 
 /// Result returned after executing a confined command inside the PTY redactor.
@@ -274,6 +276,7 @@ pub async fn run_supervised(
     };
 
     checked_workspace(cfg, &options.config_dir, &home_dir)?;
+    let policy_sha256 = cfg.decision_policy_sha256()?;
 
     let session_guard = SessionDirGuard::create()?;
     let session_root = session_guard.path();
@@ -411,7 +414,9 @@ pub async fn run_supervised(
             details: json!({
                 "workspace": spec.workspace.to_string_lossy(),
                 "proxy_port": spec.proxy_port,
-                "secret_count": vault.secret_count()
+                "secret_count": vault.secret_count(),
+                "policy_sha256": policy_sha256,
+                "evaluator_version": EVALUATOR_VERSION
             }),
             timestamp: None,
         },
@@ -451,6 +456,7 @@ pub async fn run_supervised(
     let mut interrupt_audit = Ok(());
     let mut interrupted_code: Option<u32> = None;
     let mut output_failed = false;
+    let mut warning_checked = false;
     let sig_fut = wait_for_termination_signal();
     tokio::pin!(sig_fut);
 
@@ -459,6 +465,11 @@ pub async fn run_supervised(
             maybe_chunk = chunk_rx.recv() => {
                 match maybe_chunk {
                     Some(bytes) => {
+                        // The launcher writes any warning before the child can produce output.
+                        if !warning_checked {
+                            warning_checked = true;
+                            report_launcher_warning(session_root);
+                        }
                         if output_sink
                             .write_all(&bytes)
                             .and_then(|()| output_sink.flush())
@@ -508,6 +519,9 @@ pub async fn run_supervised(
         }
     };
 
+    if !warning_checked {
+        report_launcher_warning(session_root);
+    }
     proxy.shutdown().await;
     ipc.shutdown().await;
     interrupt_audit?;
@@ -545,6 +559,13 @@ pub async fn run_supervised(
     }
     drop(session_guard);
     pty_res
+}
+
+/// Print the launcher's warning on the supervisor's own stderr, apart from the child's output.
+fn report_launcher_warning(session_root: &Path) {
+    if let Some(warning) = take_launcher_warning(session_root) {
+        eprintln!("{warning}");
+    }
 }
 
 fn stop_owned_child(killer_slot: &SharedChildKiller) {

@@ -41,6 +41,8 @@ use crate::taint::{
 };
 use crate::timeutil::format_unix_rfc3339;
 
+pub(crate) mod experience;
+mod provenance;
 pub(crate) mod review;
 
 pub const PENDING_SCHEMA: &str = "taintlock.pending.v2";
@@ -633,8 +635,8 @@ pub struct LedgerLine {
     pub value: Value,
 }
 
-/// Read every line of the ledger. An unreadable or malformed ledger is an error.
-pub fn read_ledger(sink_dir: &Path) -> Result<Vec<LedgerLine>> {
+/// The whole ledger as text. A missing, irregular or unreadable ledger is an error.
+fn read_ledger_text(sink_dir: &Path) -> Result<String> {
     let root = fs::canonicalize(sink_dir).map_err(|_| perr("mock sink directory not found"))?;
     let path = root.join(LEDGER_FILE);
     let meta = fs::symlink_metadata(&path)
@@ -642,8 +644,35 @@ pub fn read_ledger(sink_dir: &Path) -> Result<Vec<LedgerLine>> {
     if !meta.is_file() {
         return Err(perr("the SIMULATED mock sink ledger is not a regular file"));
     }
-    let text = fs::read_to_string(&path)
-        .map_err(|_| perr("the SIMULATED mock sink ledger is missing or unreadable"))?;
+    fs::read_to_string(&path)
+        .map_err(|_| perr("the SIMULATED mock sink ledger is missing or unreadable"))
+}
+
+/// Refuse a ledger whose last line was cut short: the next append would join two records
+/// into one unreadable line.
+fn check_ledger_framing(sink_dir: &Path) -> Result<()> {
+    let text = read_ledger_text(sink_dir)?;
+    if text.is_empty() || text.ends_with('\n') {
+        return Ok(());
+    }
+    Err(perr(
+        "the SIMULATED mock sink ledger is malformed: its last line has no line ending; nothing appended; inspect and repair the ledger before resuming",
+    ))
+}
+
+/// Whether `line` is on disk exactly once as a complete, newline-terminated JSON line.
+fn ledger_has_complete_line(sink_dir: &Path, line: &str) -> bool {
+    read_ledger_text(sink_dir).is_ok_and(|text| {
+        text.split_inclusive('\n')
+            .filter(|raw| raw.strip_suffix('\n') == Some(line))
+            .count()
+            == 1
+    }) && serde_json::from_str::<Value>(line).is_ok()
+}
+
+/// Read every line of the ledger. An unreadable or malformed ledger is an error.
+pub fn read_ledger(sink_dir: &Path) -> Result<Vec<LedgerLine>> {
+    let text = read_ledger_text(sink_dir)?;
     let mut out = Vec::new();
     for raw in text.split_terminator('\n') {
         let value: Value = serde_json::from_str(raw)
@@ -1565,8 +1594,9 @@ fn publish_completed(
     )
 }
 
-/// Verify the ledger holds exactly the claimed line once.
+/// Verify the ledger holds exactly the claimed line once, as a complete line.
 fn confirm_claimed_line(sink_root: &Path, claim: &Value) -> Result<bool> {
+    check_ledger_framing(sink_root)?;
     let matches = ledger_matches(sink_root, str_at(claim, "/effect_key"))?;
     match matches.as_slice() {
         [] => Ok(false),
@@ -1602,6 +1632,8 @@ fn apply(
             "SIMULATED mock sink conflict: the ledger already holds this effect without a claim; nothing appended",
         ));
     }
+    // Checked before the claim, so a refusal leaves the record approved and retryable.
+    check_ledger_framing(sink_root)?;
     let line_value = ledger_line_value(record, proposal, now_ms);
     let line = canonical_json_string(&line_value)?;
     let claim = json!({
@@ -1640,6 +1672,12 @@ fn apply(
                 message: "unknown: the SIMULATED mock sink append may be incomplete; it is never retried automatically to avoid a duplicate".to_string(),
             }))
         }
+    }
+    // Completion is recorded only for a line that can be read back whole.
+    if !ledger_has_complete_line(sink_root, &line) {
+        return Ok(Some(PendingOutcome::Unknown {
+            message: "unknown: the SIMULATED mock sink append could not be read back as one complete line; it is never retried automatically to avoid a duplicate".to_string(),
+        }));
     }
     let _ = publish_completed(store, &record.id, &claim, &claim_bytes, now_ms)?;
     Ok(Some(PendingOutcome::Done {

@@ -1,0 +1,427 @@
+//! Read-only provenance extracted from a verified audit chain.
+//!
+//! Everything here reports what the log recorded and in which order. The taint rule is
+//! session-wide, so an observed source is never presented as the cause of a decision.
+use super::*;
+use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
+use crate::provenance::SOURCE_READ_EVENT;
+
+pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
+const MAX_EVENTS: usize = 256;
+/// Labels for `source_read_observed`. They describe the classification of a read, while
+/// `*_READ` labels describe a mark on the session.
+pub(super) const TRUSTED_OBSERVED: &str = "TRUSTED_OBSERVED";
+pub(super) const UNTRUSTED_OBSERVED: &str = "UNTRUSTED_OBSERVED";
+pub(super) const UNCLASSIFIED_OBSERVED: &str = "UNCLASSIFIED_OBSERVED";
+
+pub(super) struct SourceEvent {
+    pub seq: u64,
+    pub timestamp: String,
+    pub surface: String,
+    pub event_type: String,
+    pub source: String,
+    pub label: &'static str,
+    /// Whether a `source_read_observed` record says that the read marked the session.
+    pub raised_state: Option<bool>,
+    cleared: bool,
+}
+
+impl SourceEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "surface": self.surface, "source": self.source, "event_type": self.event_type,
+            "timestamp": self.timestamp, "audit_seq": self.seq, "label": self.label,
+            "raised_state": self.raised_state,
+        })
+    }
+}
+
+pub(super) struct DecisionEvent {
+    pub seq: u64,
+    pub timestamp: String,
+    pub surface: String,
+    pub event_type: String,
+    pub outcome: &'static str,
+    pub pending_id: Option<String>,
+    pub proposal_sha256: Option<String>,
+    pub action_sha256: Option<String>,
+    pub target: String,
+    pub method: String,
+    pub path: String,
+    pub reason: Option<String>,
+    pub rule: Value,
+    /// Sources recorded earlier in the session and not cleared before this decision.
+    pub source_seqs: Vec<u64>,
+}
+
+impl DecisionEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "event_type": self.event_type, "outcome": self.outcome, "surface": self.surface,
+            "timestamp": self.timestamp, "audit_seq": self.seq, "pending_id": self.pending_id,
+            "proposal_sha256": self.proposal_sha256, "action_sha256": self.action_sha256,
+            "target": self.target, "method": self.method, "path": self.path,
+            "reason": self.reason, "policy_rule": self.rule,
+            "observed_source_seqs": self.source_seqs,
+        })
+    }
+}
+
+pub(super) struct SessionLog {
+    pub id: String,
+    pub first_at: String,
+    pub last_at: String,
+    pub last_seq: u64,
+    pub events: u64,
+    /// Fixed-vocabulary description of how the session ended.
+    pub ended: String,
+    pub sources: Vec<SourceEvent>,
+    pub sources_total: u64,
+    pub decisions: Vec<DecisionEvent>,
+    pub decisions_total: u64,
+}
+
+impl SessionLog {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "session_id": self.id, "started_at": self.first_at, "last_event_at": self.last_at,
+            "events": self.events, "ended": self.ended,
+            "observed_sources": self.sources.iter().map(SourceEvent::to_json).collect::<Vec<_>>(),
+            "observed_sources_total": self.sources_total,
+            "decisions": self.decisions.iter().map(DecisionEvent::to_json).collect::<Vec<_>>(),
+            "decisions_total": self.decisions_total,
+        })
+    }
+
+    fn observe(&mut self, r: &AuditRecord) {
+        self.last_at.clone_from(&r.timestamp);
+        self.last_seq = r.seq;
+        self.events += 1;
+        let text = |key: &str| r.details[key].as_str().map(str::to_string);
+        let surface = tag(&r.surface);
+        match r.event_type.as_str() {
+            "session_end" => {
+                self.ended = match (
+                    r.details["exit_code"].as_i64(),
+                    r.details["outcome"].as_str(),
+                ) {
+                    (Some(code), _) => format!("command exited with code {code}"),
+                    (_, Some("timed_out")) => "command timed out".to_string(),
+                    (_, Some("output_unavailable")) => "output became unavailable".to_string(),
+                    _ => "ended without an exit code".to_string(),
+                }
+            }
+            "session_interrupted" => self.ended = "interrupted by a signal".to_string(),
+            kind @ (SOURCE_READ_EVENT
+            | "mcp_untrusted_read"
+            | "taint_marked_untrusted"
+            | "taint_marked_sensitive") => {
+                self.sources_total += 1;
+                if self.sources.len() == MAX_EVENTS {
+                    // Marks explain a decision, so plain observations make room first.
+                    let oldest = self
+                        .sources
+                        .iter()
+                        .position(|s| s.event_type == SOURCE_READ_EVENT);
+                    self.sources.remove(oldest.unwrap_or(0));
+                }
+                self.sources.push(SourceEvent {
+                    seq: r.seq,
+                    timestamp: r.timestamp.clone(),
+                    surface,
+                    event_type: kind.to_string(),
+                    source: ["source", "source_identity", "host"]
+                        .into_iter()
+                        .find_map(text)
+                        .unwrap_or_else(|| "UNKNOWN".to_string()),
+                    label: match (kind, r.details["classification"].as_str()) {
+                        ("taint_marked_sensitive", _) => "SENSITIVE_READ",
+                        (SOURCE_READ_EVENT, Some("trusted")) => TRUSTED_OBSERVED,
+                        (SOURCE_READ_EVENT, Some("untrusted")) => UNTRUSTED_OBSERVED,
+                        (SOURCE_READ_EVENT, _) => UNCLASSIFIED_OBSERVED,
+                        _ => "UNTRUSTED_READ",
+                    },
+                    raised_state: r.details["raised_state"]
+                        .as_bool()
+                        .filter(|_| kind == SOURCE_READ_EVENT),
+                    cleared: false,
+                });
+            }
+            kind => {
+                let Some(outcome) = outcome_of(kind, r.decision) else {
+                    return;
+                };
+                let target = ["target", "host", "server"].into_iter().find_map(text);
+                let method = ["method", "tool"].into_iter().find_map(text);
+                let (target, method) = (target.unwrap_or_default(), method.unwrap_or_default());
+                // The supervisor and the MCP proxy both log one refused MCP call.
+                if kind == "mcp_sink_denied"
+                    && self.decisions.last().is_some_and(|d| {
+                        d.event_type == "taint_sink_denied"
+                            && d.target == target
+                            && d.method == method
+                    })
+                {
+                    return;
+                }
+                let reason = text("reason");
+                self.decisions_total += 1;
+                if self.decisions.len() == MAX_EVENTS {
+                    let oldest = self.decisions.iter().position(|d| d.outcome != "held");
+                    self.decisions.remove(oldest.unwrap_or(0));
+                }
+                self.decisions.push(DecisionEvent {
+                    seq: r.seq,
+                    timestamp: r.timestamp.clone(),
+                    rule: recorded_rule(&r.details)
+                        .unwrap_or_else(|| rule_for(kind, &surface, reason.as_deref())),
+                    surface,
+                    event_type: kind.to_string(),
+                    outcome,
+                    pending_id: text("pending_id"),
+                    proposal_sha256: text("proposal_sha256"),
+                    action_sha256: text("action_sha256"),
+                    target,
+                    method,
+                    path: text("path").unwrap_or_default(),
+                    reason,
+                    source_seqs: self
+                        .sources
+                        .iter()
+                        .filter(|s| !s.cleared)
+                        .map(|s| s.seq)
+                        .collect(),
+                });
+                if outcome == "taint_cleared" {
+                    // Trusted reads never marked the session, so there is nothing to clear.
+                    for s in &mut self.sources {
+                        s.cleared |= s.label != TRUSTED_OBSERVED;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tag<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn outcome_of(event_type: &str, decision: AuditDecision) -> Option<&'static str> {
+    Some(match (event_type, decision) {
+        (HELD_EVENT_TYPE, _) => "held",
+        ("taint_sink_approved_once", _) => "approved_once_in_session",
+        ("taint_sink_allowed", _) => "allowed",
+        ("taint_cleared_by_human" | "taint_cleared_by_admin", _) => "taint_cleared",
+        (_, AuditDecision::Deny) => "denied",
+        (_, AuditDecision::Kill) => "killed",
+        _ => return None,
+    })
+}
+
+/// Rule ids the evaluator writes to `policy_rule`.
+pub(super) const RULE_IDS: [&str; 5] = [
+    "clean_session_allow",
+    "tier0_llm_host",
+    "tier0_local",
+    "untrusted_sink_deny",
+    "untrusted_sink_prompt",
+];
+
+fn config_rule(key: &str) -> String {
+    format!("taint.on_untrusted_read.{key}")
+}
+
+/// The verdict the evaluator reached before any person was asked, as the decision event
+/// recorded it. `None` for older events, and for events that only refer to another record.
+fn recorded_rule(details: &Value) -> Option<Value> {
+    let rule_id = details["policy_rule"].as_str();
+    let verdict = match (details["pre_human_verdict"].as_str(), rule_id) {
+        (Some(v @ ("allow" | "prompt" | "deny")), _) => v,
+        (None, Some("untrusted_sink_prompt")) => "prompt",
+        (None, Some("untrusted_sink_deny")) => "deny",
+        (None, Some(id)) if RULE_IDS.contains(&id) => "allow",
+        _ => return None,
+    };
+    let key = match details["sink_kind"].as_str() {
+        Some("external_http_write") => "external_write",
+        Some(kind @ ("mcp_external_write" | "mcp_exec" | "shell_network_write")) => kind,
+        _ => "UNKNOWN",
+    };
+    // `on_untrusted_read` applies only once the session is marked, so an allow names no rule.
+    let gated = verdict != "allow";
+    Some(json!({
+        "trigger": gated.then_some("UNTRUSTED_READ"), "rule": gated.then(|| config_rule(key)),
+        "value": verdict, "policy_rule_id": rule_id, "basis": "recorded",
+        "basis_detail": "the decision event records the verdict reached before any person was asked",
+    }))
+}
+
+/// The `on_untrusted_read` rule implied by an event that records no verdict of its own.
+pub(super) fn rule_for(event_type: &str, surface: &str, reason: Option<&str>) -> Value {
+    let (value, detail) = match event_type {
+        HELD_EVENT_TYPE => (
+            "prompt",
+            "only a prompt rule reaches the hold gate (--non-interactive hold)",
+        ),
+        "taint_sink_approved_once" => ("prompt", "only a prompt rule asks a person"),
+        "taint_sink_denied" => (
+            "deny, or prompt that was not approved",
+            "the audit does not record which of the two applied",
+        ),
+        _ => return Value::Null,
+    };
+    let kind = reason
+        .and_then(|r| r.strip_prefix("session is tainted with UNTRUSTED_READ; "))
+        .and_then(|r| r.split(" sink '").next());
+    let key = match (kind, surface) {
+        (Some("ExternalHttpWrite"), _) | (None, "http") => "external_write",
+        (Some("McpExternalWrite"), _) => "mcp_external_write",
+        (Some("McpExec"), _) => "mcp_exec",
+        (Some("ShellNetworkWrite"), _) | (None, "shell") => "shell_network_write",
+        _ => "UNKNOWN",
+    };
+    json!({
+        "trigger": "UNTRUSTED_READ", "rule": config_rule(key), "value": value,
+        "policy_rule_id": null, "basis": "inferred", "basis_detail": detail,
+    })
+}
+
+/// One read of the audit file. `Verified` is reached only if the whole chain checks out.
+pub(super) enum AuditLog {
+    NotSupplied,
+    Unavailable,
+    NotAFile,
+    Unreadable(PathBuf),
+    Broken(PathBuf),
+    Verified {
+        path: PathBuf,
+        records: u64,
+        held: Vec<AuditRecord>,
+        sessions: Vec<SessionLog>,
+    },
+}
+
+impl AuditLog {
+    pub fn load(path: Option<&Path>) -> Self {
+        let Some(path) = path else {
+            return Self::NotSupplied;
+        };
+        let Ok(path) = fs::canonicalize(path) else {
+            return Self::Unavailable;
+        };
+        if !path.is_file() {
+            return Self::NotAFile;
+        }
+        let Ok(file) = File::open(&path) else {
+            return Self::Unreadable(path);
+        };
+        let mut held = Vec::new();
+        let mut sessions: Vec<SessionLog> = Vec::new();
+        let mut index: BTreeMap<String, usize> = BTreeMap::new();
+        let chain = scan_audit_reader(io::BufReader::new(file), |r| {
+            if r.event_type == HELD_EVENT_TYPE {
+                held.push(r.clone());
+            }
+            let at = *index.entry(r.session_id.clone()).or_insert_with(|| {
+                sessions.push(SessionLog {
+                    id: r.session_id.clone(),
+                    first_at: r.timestamp.clone(),
+                    last_at: String::new(),
+                    last_seq: r.seq,
+                    events: 0,
+                    ended: "no end recorded (still running, or the log stops early)".to_string(),
+                    sources: Vec::new(),
+                    sources_total: 0,
+                    decisions: Vec::new(),
+                    decisions_total: 0,
+                });
+                sessions.len() - 1
+            });
+            sessions[at].observe(r);
+        });
+        match chain {
+            Err(_) => Self::Broken(path),
+            Ok(report) => Self::Verified {
+                path,
+                records: report.record_count,
+                held,
+                sessions,
+            },
+        }
+    }
+
+    /// Whether this log verifies and records the hold of proposal `p`.
+    pub fn evidence(&self, p: &Value) -> &'static str {
+        let path = match self {
+            Self::NotSupplied => return "UNKNOWN (audit not supplied)",
+            Self::Unavailable => return "UNVERIFIED (audit unavailable)",
+            Self::NotAFile => return "UNVERIFIED (audit path unlinked)",
+            Self::Unreadable(path) | Self::Broken(path) | Self::Verified { path, .. } => path,
+        };
+        if sha256_hex(path.as_os_str().as_encoded_bytes())
+            != str_at(p, "/held_audit/audit_path_sha256")
+        {
+            return "UNVERIFIED (audit path unlinked)";
+        }
+        match self {
+            Self::Verified { held, .. } if held.iter().any(|e| links(e, p)) => {
+                "VERIFIED chain + linked hold only"
+            }
+            Self::Verified { .. } => "UNVERIFIED hold (valid chain, no linked event)",
+            Self::Broken(_) => "UNVERIFIED (audit chain failed)",
+            _ => "UNVERIFIED (audit unreadable)",
+        }
+    }
+
+    pub fn sessions(&self) -> &[SessionLog] {
+        match self {
+            Self::Verified { sessions, .. } => sessions,
+            _ => &[],
+        }
+    }
+
+    pub fn chain_status(&self) -> &'static str {
+        match self {
+            Self::NotSupplied => "not supplied",
+            Self::Unavailable => "UNVERIFIED (audit unavailable)",
+            Self::NotAFile => "UNVERIFIED (not a regular file)",
+            Self::Unreadable(_) => "UNVERIFIED (audit unreadable)",
+            Self::Broken(_) => "UNVERIFIED (audit chain failed)",
+            Self::Verified { .. } => "VERIFIED (internal hash chain only)",
+        }
+    }
+
+    pub fn records(&self) -> Option<u64> {
+        match self {
+            Self::Verified { records, .. } => Some(*records),
+            _ => None,
+        }
+    }
+
+    /// Sources and decision linked to a held proposal, or `None` when the log does not
+    /// verify that hold.
+    pub fn linked_hold(&self, p: &Value) -> Option<(&SessionLog, &DecisionEvent)> {
+        let Self::Verified { held, sessions, .. } = self else {
+            return None;
+        };
+        let event = held.iter().find(|e| links(e, p))?;
+        let session = sessions.iter().find(|s| s.id == event.session_id)?;
+        let decision = session.decisions.iter().find(|d| d.seq == event.seq)?;
+        self.evidence(p)
+            .starts_with("VERIFIED")
+            .then_some((session, decision))
+    }
+}
+
+fn links(event: &AuditRecord, p: &Value) -> bool {
+    event.session_id == str_at(p, "/session_id")
+        && event.decision == AuditDecision::Prompt
+        && event.details["simulated"] == true
+        && event.details["pending_id"] == p["pending_id"]
+        && event.details["proposal_sha256"] == p["proposal_sha256"]
+        && event.details["action_sha256"] == p["action_sha256"]
+}

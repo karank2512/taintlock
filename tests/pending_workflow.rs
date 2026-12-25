@@ -841,6 +841,65 @@ fn ledger_open_failure_keeps_approved_and_a_later_resume_applies_once() {
 }
 
 #[test]
+fn an_unterminated_ledger_is_never_appended_to() {
+    let fx = fixture();
+    let hold = gate(&fx, SystemClock.now_unix_ms());
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let approved: Vec<String> = [BODY, BODY2]
+        .iter()
+        .map(|body| {
+            let (id, hash, _) = hold_body(&hold, "sess_fictional0001", body);
+            pending::approve(&store, &id, &hash, &op(&fx, &SystemClock)).unwrap();
+            id
+        })
+        .collect();
+    let resume = |id: &str| pending::resume(&store, id, &op(&fx, &SystemClock));
+    assert_eq!(resume(&approved[0]).unwrap().exit_code(), 0);
+
+    let ledger = fx.sink.join(LEDGER_FILE);
+    let intact = fs::read(&ledger).unwrap();
+    let cut = intact.strip_suffix(b"\n").unwrap();
+    fs::write(&ledger, cut).unwrap();
+    let before = review_snapshot(&fx);
+    let err = resume(&approved[1]).unwrap_err().to_string();
+    assert!(
+        err.contains("ledger is malformed") && err.contains("nothing appended"),
+        "{err}"
+    );
+    let out = cli(
+        &fx,
+        &[
+            "pending",
+            "resume",
+            &approved[1],
+            "--pending-dir",
+            p(&fx.pending),
+            "--mock-sink-dir",
+            p(&fx.sink),
+        ],
+    );
+    assert!(!out.status.success());
+    // No claim, no receipt and no ledger byte was written.
+    assert_eq!(before, review_snapshot(&fx));
+    assert!(!record_file(&fx, &approved[1], "effect.json").exists());
+    assert_eq!(state(&store, &approved[1]), PendingState::Approved);
+    assert_eq!(pending::read_ledger(&fx.sink).unwrap().len(), 1);
+
+    // A claimed effect whose own line was cut short is not reconciled into a completion.
+    let receipt = record_file(&fx, &approved[0], "completed.json");
+    fs::remove_file(&receipt).unwrap();
+    assert!(resume(&approved[0]).is_err());
+    assert!(!receipt.exists());
+
+    // Repairing the ledger is enough to apply the second item exactly once.
+    fs::write(&ledger, &intact).unwrap();
+    assert_eq!(resume(&approved[1]).unwrap().exit_code(), 0);
+    let text = fs::read_to_string(&ledger).unwrap();
+    assert!(text.ends_with('\n') && text.as_bytes().starts_with(&intact));
+    assert_eq!(pending::read_ledger(&fx.sink).unwrap().len(), 2);
+}
+
+#[test]
 fn interruption_after_ledger_append_reconciles_without_a_second_call() {
     let fx = fixture();
     let (store, id, hash) = held(&fx);
@@ -1625,12 +1684,8 @@ fn cli_refuses_decisions_inside_a_session_labels_output_and_validates_hold_flags
 // Include directory mtimes to detect even a transient lock file, plus every file's bytes.
 fn review_snapshot(fx: &Fixture) -> std::collections::BTreeMap<PathBuf, (SystemTime, String)> {
     let mut snapshot = std::collections::BTreeMap::new();
-    let mut paths = vec![
-        fx.pending.clone(),
-        fx.ws.clone(),
-        fx.sink.clone(),
-        fx.audit.clone(),
-    ];
+    let mut paths = vec![fx.pending.clone(), fx.ws.clone(), fx.sink.clone()];
+    paths.extend(Some(fx.audit.clone()).filter(|audit| audit.exists()));
     while let Some(path) = paths.pop() {
         let meta = fs::symlink_metadata(&path).unwrap();
         let digest = if meta.is_dir() {
@@ -1705,6 +1760,33 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     let approved = review(&fx, &args);
     assert_eq!(approved["state"], "approved");
     assert_eq!(approved["ledger_lines_for_effect"], 0);
+    // An approval outside the proposal window [created, expires) is inconsistent before
+    // completion as well as after completion.
+    let record = |name: &str| record_file(&fx, &id, name);
+    let proposal_json = read_json(&record("proposal.json"));
+    let created_ms = proposal_json["created_unix_ms"].as_u64().unwrap();
+    let expires_ms = proposal_json["expires_unix_ms"].as_u64().unwrap();
+    let format_ms = |ms: u64| {
+        taintlock::timeutil::format_unix_rfc3339(ms / 1_000, ((ms % 1_000) * 1_000_000) as u32)
+    };
+    let decision_file = record("decision.json");
+    let intact_decision = fs::read(&decision_file).unwrap();
+    for bad_ms in [created_ms - 1, expires_ms] {
+        let mut edited = read_json(&decision_file);
+        edited["decided_unix_ms"] = Value::from(bad_ms);
+        edited["decided_at"] = Value::from(format_ms(bad_ms));
+        fs::write(&decision_file, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "approved out-of-window {bad_ms}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 0);
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    assert_eq!(review(&fx, &args), approved);
     assert_eq!(
         pending::resume(&store, &id, &operator).unwrap().exit_code(),
         0
@@ -1716,6 +1798,137 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     assert_eq!(done["state"], "applied");
     assert_eq!(done["ledger_lines_for_effect"], 1);
     assert_eq!(done["next"], "none (terminal)");
+    // An intact completed record stays applied even when reopened after its proposal deadline.
+    let old_now = SystemClock.now_unix_ms() - TTL - 60_000;
+    let old_gate = self::gate(&fx, old_now);
+    let (old_id, old_hash, _) = hold_body(&old_gate, "sess_fictional_hist", BODY2);
+    let old_clock = FixedClock(old_now + 10);
+    let old_op = op(&fx, &old_clock);
+    assert_eq!(
+        pending::approve(&store, &old_id, &old_hash, &old_op)
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    assert_eq!(
+        pending::resume(&store, &old_id, &old_op)
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    let reopened_late = review(&fx, &["--id", &old_id, "--workspace", p(&fx.ws)]);
+    assert_eq!(reopened_late["state"], "applied");
+    assert_eq!(reopened_late["window"], "expired");
+    assert_eq!(
+        reopened_late["outcome"],
+        "VERIFIED one SIMULATED local append"
+    );
+    // Out-of-window approval timestamps must also fail verification after completion.
+    for bad_ms in [created_ms - 1, expires_ms] {
+        let mut edited = read_json(&decision_file);
+        edited["decided_unix_ms"] = Value::from(bad_ms);
+        edited["decided_at"] = Value::from(format_ms(bad_ms));
+        fs::write(&decision_file, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "completed out-of-window {bad_ms}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 1);
+        fs::write(&decision_file, &intact_decision).unwrap();
+    }
+    assert_eq!(review(&fx, &args), done);
+    // The receipts must name the bound mock sink and ledger. Each mutation changes one field.
+    let (effect, completed) = (record("effect.json"), record("completed.json"));
+    let intact = (fs::read(&effect).unwrap(), fs::read(&completed).unwrap());
+    for (name, key) in [
+        ("completed.json", "sink"),
+        ("completed.json", "ledger_file"),
+        ("effect.json", "ledger_file"),
+    ] {
+        for wrong in [Value::from("other"), Value::Null] {
+            let mut value = read_json(&record(name));
+            value[key] = wrong;
+            fs::write(record(name), serde_json::to_vec(&value).unwrap()).unwrap();
+            if name == "effect.json" {
+                // Re-link the receipt so only the ledger name is wrong.
+                let mut receipt = read_json(&completed);
+                receipt["effect_file_sha256"] = sha256_hex(&fs::read(&effect).unwrap()).into();
+                fs::write(&completed, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            }
+            let bad = review(&fx, &args);
+            assert_eq!(bad["state"], "unknown", "{name} {key}");
+            assert_eq!(
+                bad["outcome"],
+                "UNVERIFIED (incomplete or inconsistent evidence)"
+            );
+            fs::write(&effect, &intact.0).unwrap();
+            fs::write(&completed, &intact.1).unwrap();
+        }
+    }
+    assert_eq!(review(&fx, &args), done);
+    // Every record must agree with itself. The receipt is re-linked after a claim edit, so
+    // only the edited field is wrong.
+    for (name, key, wrong) in [
+        ("committed.json", "audit_recorded", Value::from(false)),
+        (
+            "committed.json",
+            "audit_event_type",
+            Value::from("taint_sink_denied"),
+        ),
+        ("committed.json", "audit_event_type", Value::Null),
+        ("committed.json", "label", Value::from("LIVE")),
+        ("committed.json", "committed_unix_ms", Value::Null),
+        ("committed.json", "committed_at", Value::from("yesterday")),
+        ("decision.json", "kind", Value::from("refused")),
+        ("decision.json", "label", Value::from("LIVE")),
+        ("decision.json", "decided_unix_ms", Value::Null),
+        ("decision.json", "decided_unix_ms", Value::from(0)),
+        ("decision.json", "decided_at", Value::Null),
+        ("effect.json", "label", Value::from("LIVE")),
+        ("effect.json", "claimed_at", Value::from("yesterday")),
+        ("completed.json", "label", Value::from("LIVE")),
+        ("completed.json", "completed_unix_ms", Value::from(0)),
+        ("completed.json", "completed_unix_ms", Value::Null),
+        ("completed.json", "completed_at", Value::from("yesterday")),
+    ] {
+        let file = record(name);
+        let original = fs::read(&file).unwrap();
+        let receipt = fs::read(&completed).unwrap();
+        let mut value = read_json(&file);
+        if wrong.is_null() && key == "audit_event_type" {
+            value.as_object_mut().unwrap().remove(key);
+        } else {
+            value[key] = wrong;
+        }
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        if name == "effect.json" {
+            let mut linked = read_json(&completed);
+            linked["effect_file_sha256"] = sha256_hex(&fs::read(&effect).unwrap()).into();
+            fs::write(&completed, serde_json::to_vec(&linked).unwrap()).unwrap();
+        }
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "{name} {key}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert_eq!(bad["audit"], "VERIFIED chain + linked hold only");
+        assert_eq!(bad["ledger_lines_for_effect"], 1);
+        assert!(!bad.to_string().contains("1970-01-01"));
+        fs::write(&completed, receipt).unwrap();
+        fs::write(&file, original).unwrap();
+    }
+    // A consistent receipt still cannot predate its claim.
+    let mut early = read_json(&completed);
+    early["completed_unix_ms"] = Value::from(1_000);
+    early["completed_at"] = "1970-01-01T00:00:01.000000000Z".into();
+    fs::write(&completed, serde_json::to_vec(&early).unwrap()).unwrap();
+    assert_eq!(review(&fx, &args)["state"], "unknown");
+    fs::write(&completed, &intact.1).unwrap();
+    assert_eq!(review(&fx, &args), done);
     // Missing ledger must stay missing. The completion receipt alone proves no write.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let missing = review(&fx, &args);

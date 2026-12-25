@@ -6,6 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TaintLockError};
+use crate::lockfile::{canonical_json_string, sha256_hex};
+use crate::provenance::is_canonical_origin;
 
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
 
@@ -140,6 +142,31 @@ pub struct McpServerConfig {
     pub default_sink: TaintSinkClass,
     #[serde(default)]
     pub tools: BTreeMap<String, McpToolPolicy>,
+    /// Optional rules classifying individual resources by adapter-attested origin. Reads that a
+    /// rule covers are `untrusted` unless their origin metadata matches a `trusted` rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_rules: Vec<McpResourceRule>,
+}
+
+/// Classifies MCP reads by origin URI instead of by tool or server.
+///
+/// The origin comes from protocol metadata written by the pinned server (`result._meta` for
+/// `tools/call`, the requested and returned URIs for `resources/read`), never from content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpResourceRule {
+    /// Stable name written to audit records.
+    pub id: String,
+    /// Absolute URI. With a trailing `/` it covers everything below it, otherwise it is exact.
+    /// The longest matching origin wins.
+    pub origin: String,
+    pub source: TaintSourceClass,
+    /// Tools whose `tools/call` responses must carry `_meta.taintlock_origin`.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Whether the rule covers `resources/read`.
+    #[serde(default)]
+    pub resources_read: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +273,35 @@ impl Config {
         validate_audit(&self.audit)?;
 
         Ok(())
+    }
+
+    /// SHA-256 of the canonical JSON of the settings that decide source classes and sink
+    /// verdicts. Secrets, commands and paths are left out, so this identifies the decision
+    /// policy, not the policy file.
+    pub fn decision_policy_sha256(&self) -> Result<String> {
+        let sorted = |hosts: &[String]| hosts.iter().cloned().collect::<BTreeSet<_>>();
+        let servers: BTreeMap<&str, serde_json::Value> = self
+            .mcp_servers
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    serde_json::json!({
+                        "default_source": s.default_source,
+                        "default_sink": s.default_sink,
+                        "tools": s.tools,
+                        "resource_rules": s.resource_rules,
+                    }),
+                )
+            })
+            .collect();
+        let body = serde_json::json!({
+            "on_untrusted_read": self.taint.on_untrusted_read,
+            "llm_hosts": sorted(&self.egress.llm_hosts),
+            "trusted_read_hosts": sorted(&self.taint.trusted_read_hosts),
+            "mcp_servers": servers,
+        });
+        Ok(sha256_hex(canonical_json_string(&body)?.as_bytes()))
     }
 
     /// Generate a strict starter configuration that passes all fail-closed checks.
@@ -457,6 +513,44 @@ fn validate_mcp_servers(servers: &[McpServerConfig]) -> Result<()> {
 
         for tool_name in server.tools.keys() {
             validate_tool_name(tool_name, &server.name)?;
+        }
+        validate_resource_rules(server)?;
+    }
+    Ok(())
+}
+
+fn validate_resource_rules(server: &McpServerConfig) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    let mut origins = BTreeSet::new();
+    for rule in &server.resource_rules {
+        let fail = |what: String| {
+            Err(TaintLockError::ConfigValidation(format!(
+                "mcp_servers '{}' resource rule '{}' {}",
+                server.name, rule.id, what
+            )))
+        };
+        validate_identifier(&rule.id, "mcp_servers[].resource_rules[].id")?;
+        if !ids.insert(rule.id.as_str()) {
+            return fail("repeats an id".to_string());
+        }
+        if !is_canonical_origin(&rule.origin) {
+            return fail(format!(
+                "origin '{}' must be an absolute URI (scheme://authority/path) without wildcards, credentials, query, fragment, encoded separators or dot segments",
+                rule.origin
+            ));
+        }
+        if !origins.insert(rule.origin.as_str()) {
+            return fail("repeats an origin".to_string());
+        }
+        if rule.tools.is_empty() && !rule.resources_read {
+            return fail("must list tools or set resources_read: true".to_string());
+        }
+        let mut tools = BTreeSet::new();
+        for tool in &rule.tools {
+            validate_tool_name(tool, &server.name)?;
+            if !tools.insert(tool.as_str()) {
+                return fail(format!("repeats tool '{}'", tool));
+            }
         }
     }
     Ok(())
