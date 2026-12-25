@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/karank2512/taintlock/security/advisories
+    about: Do not open a public issue. Select "Report a vulnerability"; SECURITY.md has the details.
