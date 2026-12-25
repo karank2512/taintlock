@@ -1716,6 +1716,36 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
     assert_eq!(done["state"], "applied");
     assert_eq!(done["ledger_lines_for_effect"], 1);
     assert_eq!(done["next"], "none (terminal)");
+    // The receipts must name the bound mock sink and ledger. Each mutation changes one field.
+    let record = |name: &str| record_file(&fx, &id, name);
+    let (effect, completed) = (record("effect.json"), record("completed.json"));
+    let intact = (fs::read(&effect).unwrap(), fs::read(&completed).unwrap());
+    for (name, key) in [
+        ("completed.json", "sink"),
+        ("completed.json", "ledger_file"),
+        ("effect.json", "ledger_file"),
+    ] {
+        for wrong in [Value::from("other"), Value::Null] {
+            let mut value = read_json(&record(name));
+            value[key] = wrong;
+            fs::write(record(name), serde_json::to_vec(&value).unwrap()).unwrap();
+            if name == "effect.json" {
+                // Re-link the receipt so only the ledger name is wrong.
+                let mut receipt = read_json(&completed);
+                receipt["effect_file_sha256"] = sha256_hex(&fs::read(&effect).unwrap()).into();
+                fs::write(&completed, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            }
+            let bad = review(&fx, &args);
+            assert_eq!(bad["state"], "unknown", "{name} {key}");
+            assert_eq!(
+                bad["outcome"],
+                "UNVERIFIED (incomplete or inconsistent evidence)"
+            );
+            fs::write(&effect, &intact.0).unwrap();
+            fs::write(&completed, &intact.1).unwrap();
+        }
+    }
+    assert_eq!(review(&fx, &args), done);
     // Missing ledger must stay missing. The completion receipt alone proves no write.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let missing = review(&fx, &args);

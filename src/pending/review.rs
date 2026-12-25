@@ -16,6 +16,11 @@ fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<us
         ([line], Some(claim), Some(done)) => {
             let hash = sha256_hex(line.raw.as_bytes());
             claim["sink_root"] == p["bindings"]["sink_root"]
+                // The receipts must name this mock sink and the ledger bound at hold.
+                && done["sink"] == MOCK_SINK_KIND
+                && p["bindings"]["ledger_file"] == LEDGER_FILE
+                && claim["ledger_file"] == LEDGER_FILE
+                && done["ledger_file"] == LEDGER_FILE
                 && claim["schema"] == EFFECT_SCHEMA
                 && done["schema"] == COMPLETED_SCHEMA
                 && claim["effect_key"] == key

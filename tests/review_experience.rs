@@ -343,6 +343,30 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
     assert_eq!(applied["item"]["ledger_lines_for_effect"], 1);
     assert!(text(&fx, &full).contains("applied — VERIFIED one SIMULATED local append"));
 
+    // A receipt that names another sink or ledger proves nothing.
+    let record = fx.pending.join("records").join(&id);
+    for (name, key) in [
+        ("completed.json", "sink"),
+        ("completed.json", "ledger_file"),
+        ("effect.json", "ledger_file"),
+    ] {
+        let file = record.join(name);
+        let intact = fs::read(&file).unwrap();
+        let mut value: Value = serde_json::from_slice(&intact).unwrap();
+        value[key] = json!("other");
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let bad = json_of(&fx, &full);
+        assert_eq!(bad["status"], "unknown", "{name} {key}");
+        let after = &bad["answers"]["after_approval"];
+        assert_eq!(after["completion_evidence"], false);
+        assert_eq!(
+            after["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        fs::write(&file, intact).unwrap();
+    }
+    assert_eq!(json_of(&fx, &full)["status"], "applied");
+
     // Losing the ledger removes the proof, so the claim must go too.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let lost = json_of(&fx, &full);
