@@ -14,6 +14,10 @@ use crate::error::{Result, TaintLockError};
 use crate::lockfile::{canonical_json_string, sha256_hex};
 use crate::timeutil::now_utc_rfc3339;
 
+/// Identifier of the pre-human decision rules, recorded at session start so a log names the
+/// evaluator that produced it. Change it whenever `evaluate_sink_policy` changes meaning.
+pub const EVALUATOR_VERSION: &str = "taintlock.eval.v1";
+
 /// Provenance entry recording why a session taint label was raised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +107,119 @@ pub enum SinkEvaluation {
         action_sha256: String,
         reason: String,
     },
+}
+
+/// Policy verdict reached before any human or approval gate is consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreHumanVerdict {
+    Allow,
+    Prompt,
+    Deny,
+}
+
+impl PreHumanVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Prompt => "prompt",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// The policy inputs `evaluate_sink_policy` may read.
+#[derive(Debug, Clone, Copy)]
+pub struct SinkPolicyView<'a> {
+    pub sink_policy: &'a UntrustedSinkPolicy,
+    pub llm_hosts: &'a BTreeSet<String>,
+}
+
+/// The session labels `evaluate_sink_policy` may read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaintFlags {
+    pub untrusted_read: bool,
+    /// Recorded for completeness; no rule in `taintlock.eval.v1` depends on it.
+    pub sensitive_read: bool,
+}
+
+/// Verdict plus the stable identifier of the rule that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyDecision {
+    pub verdict: PreHumanVerdict,
+    pub rule_id: &'static str,
+}
+
+/// Decide a sink from policy, session labels and the action alone. No lock, clock, random
+/// source, I/O or approval gate, so the runtime and an offline replay share one rule set.
+pub fn evaluate_sink_policy(
+    policy: SinkPolicyView<'_>,
+    flags: TaintFlags,
+    kind: SinkKind,
+    target: &str,
+) -> PolicyDecision {
+    let allow = |rule_id| PolicyDecision {
+        verdict: PreHumanVerdict::Allow,
+        rule_id,
+    };
+    let configured = match kind {
+        // Tier 0: local workspace actions and allowlisted LLM endpoints stay frictionless.
+        SinkKind::Local => return allow("tier0_local"),
+        SinkKind::ExternalHttpWrite if policy.llm_hosts.contains(target) => {
+            return allow("tier0_llm_host")
+        }
+        SinkKind::ExternalHttpWrite => policy.sink_policy.external_write,
+        SinkKind::McpExternalWrite => policy.sink_policy.mcp_external_write,
+        SinkKind::McpExec => policy.sink_policy.mcp_exec,
+        SinkKind::ShellNetworkWrite => policy.sink_policy.shell_network_write,
+    };
+    if !flags.untrusted_read {
+        return allow("clean_session_allow");
+    }
+    match configured {
+        TaintSinkAction::Deny => PolicyDecision {
+            verdict: PreHumanVerdict::Deny,
+            rule_id: "untrusted_sink_deny",
+        },
+        TaintSinkAction::Prompt => PolicyDecision {
+            verdict: PreHumanVerdict::Prompt,
+            rule_id: "untrusted_sink_prompt",
+        },
+    }
+}
+
+/// What the evaluator saw and decided for one sink, before any human outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SinkDecisionRecord {
+    pub sink_kind: SinkKind,
+    pub decision: PolicyDecision,
+    pub flags: TaintFlags,
+    /// Taint state revision the decision was made against.
+    pub taint_state_seq: u64,
+    /// Revision after a human cleared taint as part of this decision, if they did.
+    pub cleared_state_seq: Option<u64>,
+}
+
+impl SinkDecisionRecord {
+    /// Add the replay fields to an audit `details` object, leaving existing keys alone.
+    pub fn annotate(&self, mut details: Value) -> Value {
+        if let Some(obj) = details.as_object_mut() {
+            for (key, value) in [
+                (
+                    "pre_human_verdict",
+                    Value::from(self.decision.verdict.as_str()),
+                ),
+                (
+                    "sink_kind",
+                    serde_json::to_value(self.sink_kind).unwrap_or(Value::Null),
+                ),
+                ("policy_rule", Value::from(self.decision.rule_id)),
+                ("taint_state_seq", Value::from(self.taint_state_seq)),
+            ] {
+                obj.entry(key).or_insert(value);
+            }
+        }
+        details
+    }
 }
 
 /// Human decision returned by an out-of-band approval gate.
@@ -291,6 +408,8 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
 
 #[derive(Default)]
 struct TaintState {
+    /// Incremented by every mark and clear so records from different surfaces can be ordered.
+    seq: u64,
     untrusted_read: bool,
     sensitive_read: bool,
     sources: Vec<TaintEventRecord>,
@@ -351,8 +470,10 @@ impl TaintEngine {
         }
     }
 
-    pub fn mark_untrusted_read(&self, surface: AuditSurface, source: impl Into<String>) {
+    /// Raise `UNTRUSTED_READ` and return the resulting taint state revision.
+    pub fn mark_untrusted_read(&self, surface: AuditSurface, source: impl Into<String>) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.seq += 1;
         guard.untrusted_read = true;
         guard.sources.push(TaintEventRecord {
             label: "UNTRUSTED_READ".to_string(),
@@ -360,10 +481,13 @@ impl TaintEngine {
             source: source.into(),
             timestamp: now_utc_rfc3339(),
         });
+        guard.seq
     }
 
-    pub fn mark_sensitive_read(&self, surface: AuditSurface, source: impl Into<String>) {
+    /// Raise `SENSITIVE_READ` and return the resulting taint state revision.
+    pub fn mark_sensitive_read(&self, surface: AuditSurface, source: impl Into<String>) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.seq += 1;
         guard.sensitive_read = true;
         guard.sources.push(TaintEventRecord {
             label: "SENSITIVE_READ".to_string(),
@@ -371,66 +495,84 @@ impl TaintEngine {
             source: source.into(),
             timestamp: now_utc_rfc3339(),
         });
+        guard.seq
     }
 
     /// Clear session taint only if `provided_nonce` matches the supervisor-only admin nonce
     /// in constant time. Rejects missing, empty, or mismatched nonces.
-    pub fn clear_taint_with_nonce(&self, provided_nonce: &str) -> std::result::Result<(), String> {
+    /// Returns the resulting taint state revision.
+    pub fn clear_taint_with_nonce(&self, provided_nonce: &str) -> std::result::Result<u64, String> {
         if provided_nonce.is_empty()
             || !constant_time_eq(provided_nonce.as_bytes(), self.admin_nonce.as_bytes())
         {
             return Err("unauthorized taint clear: invalid or missing admin nonce".to_string());
         }
-        self.clear_taint_supervisor_internal();
-        Ok(())
+        Ok(self.clear_taint_supervisor_internal())
     }
 
     /// Supervisor-internal clear used by the out-of-band `/dev/tty` human approval gate.
-    pub fn clear_taint_supervisor_internal(&self) {
+    /// Returns the resulting taint state revision.
+    pub fn clear_taint_supervisor_internal(&self) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.seq += 1;
         guard.untrusted_read = false;
         guard.sensitive_read = false;
         guard.sources.clear();
+        guard.seq
+    }
+
+    /// Apply the pure evaluator to the current state. Labels and revision are read under one
+    /// lock, so the record names exactly the state the verdict was based on.
+    fn decide(&self, action: &SinkAction) -> SinkDecisionRecord {
+        let (flags, taint_state_seq) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                TaintFlags {
+                    untrusted_read: guard.untrusted_read,
+                    sensitive_read: guard.sensitive_read,
+                },
+                guard.seq,
+            )
+        };
+        SinkDecisionRecord {
+            sink_kind: action.kind,
+            decision: evaluate_sink_policy(
+                SinkPolicyView {
+                    sink_policy: &self.sink_policy,
+                    llm_hosts: &self.llm_hosts,
+                },
+                flags,
+                action.kind,
+                &action.target,
+            ),
+            flags,
+            taint_state_seq,
+            cleared_state_seq: None,
+        }
     }
 
     /// Evaluate whether `action` is allowed, requires out-of-band human prompting, or is denied.
     pub fn evaluate_sink(&self, action: &SinkAction) -> SinkEvaluation {
+        Self::to_evaluation(action, &self.decide(action))
+    }
+
+    fn to_evaluation(action: &SinkAction, record: &SinkDecisionRecord) -> SinkEvaluation {
         let action_sha256 = action.action_sha256();
-
-        // Tier 0: local workspace actions and allowlisted LLM inference endpoints stay frictionless.
-        if action.kind == SinkKind::Local {
-            return SinkEvaluation::Allow { action_sha256 };
-        }
-        if action.kind == SinkKind::ExternalHttpWrite && self.is_llm_host(&action.target) {
-            return SinkEvaluation::Allow { action_sha256 };
-        }
-
-        let snap = self.snapshot();
-        if !snap.untrusted_read {
-            return SinkEvaluation::Allow { action_sha256 };
-        }
-
-        let policy_action = match action.kind {
-            SinkKind::Local => return SinkEvaluation::Allow { action_sha256 },
-            SinkKind::ExternalHttpWrite => self.sink_policy.external_write,
-            SinkKind::McpExternalWrite => self.sink_policy.mcp_external_write,
-            SinkKind::McpExec => self.sink_policy.mcp_exec,
-            SinkKind::ShellNetworkWrite => self.sink_policy.shell_network_write,
+        let reason = || {
+            format!(
+                "session is tainted with UNTRUSTED_READ; {:?} sink '{} {} {}' is gated",
+                action.kind, action.method, action.target, action.path
+            )
         };
-
-        let reason = format!(
-            "session is tainted with UNTRUSTED_READ; {:?} sink '{} {} {}' is gated",
-            action.kind, action.method, action.target, action.path
-        );
-
-        match policy_action {
-            TaintSinkAction::Deny => SinkEvaluation::Deny {
+        match record.decision.verdict {
+            PreHumanVerdict::Allow => SinkEvaluation::Allow { action_sha256 },
+            PreHumanVerdict::Deny => SinkEvaluation::Deny {
                 action_sha256,
-                reason,
+                reason: reason(),
             },
-            TaintSinkAction::Prompt => SinkEvaluation::Prompt {
+            PreHumanVerdict::Prompt => SinkEvaluation::Prompt {
                 action_sha256,
-                reason,
+                reason: reason(),
             },
         }
     }
@@ -441,7 +583,17 @@ impl TaintEngine {
         action: &SinkAction,
         gate: &dyn ApprovalGate,
     ) -> SinkEnforcementOutcome {
-        match self.evaluate_sink(action) {
+        self.enforce_sink_recorded(action, gate).1
+    }
+
+    /// `enforce_sink`, also returning the pre-human decision for the audit record.
+    pub fn enforce_sink_recorded(
+        &self,
+        action: &SinkAction,
+        gate: &dyn ApprovalGate,
+    ) -> (SinkDecisionRecord, SinkEnforcementOutcome) {
+        let mut record = self.decide(action);
+        let outcome = match Self::to_evaluation(action, &record) {
             SinkEvaluation::Allow { action_sha256 } => SinkEnforcementOutcome::Allowed {
                 via_approval: false,
                 cleared_taint: false,
@@ -466,7 +618,7 @@ impl TaintEngine {
                         action_sha256,
                     },
                     ApprovalDecision::ClearTaintAndAllow => {
-                        self.clear_taint_supervisor_internal();
+                        record.cleared_state_seq = Some(self.clear_taint_supervisor_internal());
                         SinkEnforcementOutcome::Allowed {
                             via_approval: true,
                             cleared_taint: true,
@@ -483,7 +635,8 @@ impl TaintEngine {
                     },
                 }
             }
-        }
+        };
+        (record, outcome)
     }
 }
 

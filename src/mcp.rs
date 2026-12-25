@@ -11,11 +11,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::process::{Child, Command};
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
-use crate::config::{Config, McpServerConfig, TaintSinkClass, TaintSourceClass};
+use crate::config::{Config, McpServerConfig, TaintSinkClass};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::IpcClient;
 use crate::lockfile::{
     canonical_json_string, hash_mcp_tools, sha256_hex, Lockfile, McpToolDefinition,
+};
+use crate::provenance::{
+    classify_resource_read, classify_tool_read, new_ref, Classification, McpRead, SOURCE_READ_EVENT,
 };
 use crate::scrubber::ScrubRuleSet;
 use crate::taint::{SinkAction, SinkKind};
@@ -139,13 +142,9 @@ pub struct McpProxyOptions {
 
 #[derive(Debug, Clone)]
 enum PendingCall {
-    ToolsList {
-        raw_id: Value,
-    },
-    ToolsCall {
-        tool_name: String,
-        source_class: TaintSourceClass,
-    },
+    ToolsList { raw_id: Value },
+    ToolsCall { tool_name: String },
+    ResourcesRead { uri: Value },
     Other,
 }
 
@@ -191,6 +190,8 @@ impl McpProxy {
                 options.server_name
             )));
         }
+
+        let policy_sha256 = config.decision_policy_sha256()?;
 
         let cmd_vec = match &options.command_override {
             Some(v) if !v.is_empty() => v.clone(),
@@ -310,6 +311,8 @@ impl McpProxy {
 
                     let outcome = handle_child_message(
                         trimmed,
+                        &server_cfg,
+                        &policy_sha256,
                         &options,
                         &mut lockfile,
                         &mut pending,
@@ -459,7 +462,24 @@ where
     };
 
     let method = msg.get("method").and_then(Value::as_str);
-    let raw_id = msg.get("id").cloned();
+    // Only requests expect a response. A client's reply to a server request also has an id and
+    // must not be mistaken for one.
+    let raw_id = msg.get("id").filter(|_| method.is_some()).cloned();
+
+    // Reusing an id that is still in flight would make responses attributable to the wrong read.
+    if let Some(id) = &raw_id {
+        if pending.contains_key(&id_map_key(id)) {
+            write_jsonrpc_error(
+                client_out,
+                id.clone(),
+                -32600,
+                "taintlock: request id is already in flight",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
 
     match method {
         Some("tools/list") => {
@@ -490,7 +510,10 @@ where
                 return Ok(());
             }
 
-            let (source_class, sink_class) = classify_tool(server_cfg, &tool_name);
+            let sink_class = server_cfg
+                .tools
+                .get(&tool_name)
+                .map_or(server_cfg.default_sink, |policy| policy.sink);
 
             if matches!(
                 sink_class,
@@ -518,7 +541,11 @@ where
                 };
 
                 if let Some(ipc) = &options.ipc_client {
+                    let action_sha256 = action.action_sha256();
                     let check = ipc.check_sink(action).await;
+                    // Any answer means the supervisor evaluated the sink and wrote the verdict
+                    // to its own record. It is not repeated here because it is not known here.
+                    let evaluated = matches!(&check, Ok(r) if r.action_sha256.is_some());
                     let denied_reason = match check {
                         Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => None,
                         Ok(resp) => Some(resp.reason.unwrap_or_else(|| {
@@ -539,7 +566,17 @@ where
                             json!({
                                 "server": options.server_name,
                                 "tool": tool_name,
-                                "reason": reason
+                                "reason": reason,
+                                "sink_kind": sink_kind,
+                                "action_sha256": action_sha256,
+                                "pre_human_verdict": null,
+                                "policy_rule": null,
+                                "taint_state_seq": null,
+                                "evaluation_record": if evaluated {
+                                    "supervisor"
+                                } else {
+                                    "unavailable"
+                                }
                             }),
                         )?;
                         if let Some(id) = raw_id {
@@ -559,13 +596,14 @@ where
 
             if let Some(id) = raw_id {
                 let key = id_map_key(&id);
-                pending.insert(
-                    key,
-                    PendingCall::ToolsCall {
-                        tool_name,
-                        source_class,
-                    },
-                );
+                pending.insert(key, PendingCall::ToolsCall { tool_name });
+            }
+            write_raw_line(child_stdin, raw_line).await?;
+        }
+        Some("resources/read") => {
+            if let Some(id) = raw_id {
+                let uri = msg.pointer("/params/uri").cloned().unwrap_or(Value::Null);
+                pending.insert(id_map_key(&id), PendingCall::ResourcesRead { uri });
             }
             write_raw_line(child_stdin, raw_line).await?;
         }
@@ -583,6 +621,8 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn handle_child_message<W1, W2>(
     raw_line: &str,
+    server_cfg: &McpServerConfig,
+    policy_sha256: &str,
     options: &McpProxyOptions,
     lockfile: &mut Lockfile,
     pending: &mut HashMap<String, PendingCall>,
@@ -620,6 +660,14 @@ where
             return Ok(());
         }
 
+        let outbound = maybe_scrub_line(raw_line, options)?;
+        write_raw_line(client_out, &outbound).await?;
+        return Ok(());
+    }
+
+    // A server-initiated request may share an id with a client request still in flight. It is
+    // not that request's response, so the pending entry must survive it.
+    if msg.get("method").is_some() {
         let outbound = maybe_scrub_line(raw_line, options)?;
         write_raw_line(client_out, &outbound).await?;
         return Ok(());
@@ -667,41 +715,15 @@ where
             .await?;
             write_raw_line(client_out, raw_line).await?;
         }
-        Some(PendingCall::ToolsCall {
-            tool_name,
-            source_class,
-        }) => {
-            if source_class == TaintSourceClass::Untrusted {
-                let source_desc = format!("{}.{}", options.server_name, tool_name);
-                record_audit(
-                    options,
-                    "mcp_untrusted_read",
-                    OwaspTag::None,
-                    AuditDecision::Info,
-                    json!({
-                        "server": options.server_name,
-                        "tool": tool_name,
-                        "source": source_desc
-                    }),
-                )?;
-                if let Some(ipc) = &options.ipc_client {
-                    let resp = ipc
-                        .mark_untrusted(AuditSurface::Mcp, source_desc)
-                        .await
-                        .map_err(|err| {
-                            ChildViolation::Fatal(TaintLockError::Mcp(format!(
-                                "failed to propagate MCP untrusted taint to supervisor IPC: {}",
-                                err
-                            )))
-                        })?;
-                    if resp.status != 200 {
-                        return Err(ChildViolation::Fatal(TaintLockError::Mcp(format!(
-                            "supervisor IPC rejected mark_untrusted (status {})",
-                            resp.status
-                        ))));
-                    }
-                }
-            }
+        Some(PendingCall::ToolsCall { tool_name }) => {
+            let class = classify_tool_read(server_cfg, &tool_name, &msg);
+            observe_read(options, policy_sha256, Some(&tool_name), &class, &msg).await?;
+            let outbound = maybe_scrub_line(raw_line, options)?;
+            write_raw_line(client_out, &outbound).await?;
+        }
+        Some(PendingCall::ResourcesRead { uri }) => {
+            let class = classify_resource_read(server_cfg, &uri, &msg);
+            observe_read(options, policy_sha256, None, &class, &msg).await?;
             let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
@@ -711,6 +733,74 @@ where
         }
     }
 
+    Ok(())
+}
+
+/// Record a read and, when it is untrusted, taint the session. Runs before the response is
+/// forwarded, and any failure stops it from being forwarded.
+async fn observe_read(
+    options: &McpProxyOptions,
+    policy_sha256: &str,
+    tool: Option<&str>,
+    class: &Classification,
+    response: &Value,
+) -> Result<()> {
+    const RESOURCES_READ: &str = "resources/read";
+    let event_ref = new_ref("read")?;
+    let method = tool.map_or(RESOURCES_READ, |_| "tools/call");
+    let source = format!("{}.{}", options.server_name, tool.unwrap_or(RESOURCES_READ));
+    record_audit(
+        options,
+        SOURCE_READ_EVENT,
+        OwaspTag::None,
+        AuditDecision::Info,
+        McpRead {
+            event_ref: &event_ref,
+            server: &options.server_name,
+            method,
+            tool,
+            source: &source,
+            classification: class,
+            response,
+            raised_state: class.is_untrusted() && options.ipc_client.is_some(),
+            policy_sha256,
+        }
+        .details(),
+    )?;
+    if !class.is_untrusted() {
+        return Ok(());
+    }
+
+    record_audit(
+        options,
+        "mcp_untrusted_read",
+        OwaspTag::None,
+        AuditDecision::Info,
+        json!({
+            "server": options.server_name,
+            "tool": tool,
+            "method": method,
+            "source": source,
+            "event_ref": event_ref
+        }),
+    )?;
+    if let Some(ipc) = &options.ipc_client {
+        let resp = ipc
+            .mark_untrusted(AuditSurface::Mcp, source)
+            .await
+            .map_err(|err| {
+                TaintLockError::Mcp(format!(
+                    "failed to propagate MCP untrusted taint to supervisor IPC: {}",
+                    err
+                ))
+            })?;
+        if resp.status != 200 {
+            return Err(TaintLockError::Mcp(format!(
+                "supervisor IPC rejected mark_untrusted (status {})",
+                resp.status
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -867,17 +957,6 @@ pub fn parse_mcp_tools_list(msg: &Value) -> std::result::Result<Vec<McpToolDefin
         });
     }
     Ok(parsed)
-}
-
-fn classify_tool(
-    server_cfg: &McpServerConfig,
-    tool_name: &str,
-) -> (TaintSourceClass, TaintSinkClass) {
-    if let Some(policy) = server_cfg.tools.get(tool_name) {
-        (policy.source, policy.sink)
-    } else {
-        (server_cfg.default_source, server_cfg.default_sink)
-    }
 }
 
 fn spawn_mcp_child(cmd_vec: &[String]) -> Result<Child> {

@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use crate::demo::{
 };
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
+use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
 use crate::lockfile::Lockfile;
 use crate::mcp::{
     AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
@@ -61,6 +62,9 @@ pub enum Commands {
     McpProxy(McpProxyArgs),
     /// Generate a strict starter taintlock.yaml policy file.
     Init(InitArgs),
+    /// Read one workspace file and record that it was opened, returned and supplied. Opt-in:
+    /// files an agent opens directly are not observed.
+    ReadFile(ReadFileArgs),
     /// Scan a repository for risky MCP, editor task, or git hook configurations.
     CheckRepo(CheckRepoArgs),
     /// Inspect and verify hash-chained JSONL audit logs.
@@ -216,10 +220,29 @@ pub struct McpWrapArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ReadFileArgs {
+    /// Path to the strict taintlock.yaml policy manifest.
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+
+    /// File to read, relative to the policy workspace.
+    #[arg(short, long)]
+    pub path: PathBuf,
+
+    /// Optional override path for the hash-chained JSONL audit log.
+    #[arg(long)]
+    pub audit: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct LandlockExecArgs {
     /// Path to the JSON-encoded SandboxSpec written by the supervisor.
     #[arg(long)]
     pub spec: PathBuf,
+
+    /// File that receives a partial enforcement warning instead of stderr.
+    #[arg(long)]
+    pub warning_file: Option<PathBuf>,
 
     /// Target command and arguments to exec after applying Landlock rules.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -522,13 +545,15 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
         Commands::Init(args) => handle_init(args).map(|()| 0),
+        Commands::ReadFile(args) => handle_read_file(args).map(|()| 0),
         Commands::CheckRepo(args) => handle_check_repo(args).map(|()| 0),
         Commands::Audit(args) => handle_audit(args).map(|()| 0),
         Commands::Validate(args) => handle_validate(args).map(|()| 0),
         Commands::Pending(args) => handle_pending(args),
         Commands::Review(args) => handle_review(args),
         Commands::LandlockExec(args) => {
-            apply_landlock_and_exec(&args.spec, &args.command).map(|()| 0)
+            apply_landlock_and_exec(&args.spec, &args.command, args.warning_file.as_deref())
+                .map(|()| 0)
         }
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
         Commands::Demo(args) => handle_demo(args),
@@ -723,24 +748,58 @@ fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {
     Ok(())
 }
 
+fn ipc_client_from_env() -> Result<Option<IpcClient>> {
+    match (env::var(IPC_SOCK_ENV), env::var(IPC_TOKEN_ENV)) {
+        (Ok(sock), Ok(tok)) if !sock.is_empty() && !tok.is_empty() => {
+            Ok(Some(IpcClient::new(sock, tok)))
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(TaintLockError::Mcp(format!(
+            "incomplete IPC configuration: both {} and {} must be set",
+            IPC_SOCK_ENV, IPC_TOKEN_ENV
+        ))),
+        _ => Ok(None),
+    }
+}
+
+fn handle_read_file(args: ReadFileArgs) -> Result<()> {
+    let cfg = Config::from_file(&args.config)?;
+    let config_dir = config_parent(&args.config);
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    let audit_path = args
+        .audit
+        .unwrap_or_else(|| config_dir.join(&cfg.audit.path));
+    let reader = ScopedReader::new(
+        &cfg,
+        config_dir,
+        &home,
+        env::var("TAINTLOCK_SESSION_ID").unwrap_or_else(|_| "read-file".to_string()),
+        Arc::new(Mutex::new(AuditLogger::open(&audit_path)?)),
+        ipc_client_from_env()?,
+    )?;
+    eprintln!("taintlock note: {COVERAGE_NOTE}");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(TaintLockError::io_no_path)?;
+    let read = rt.block_on(reader.read(&args.path))?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&read.bytes)
+        .and_then(|()| stdout.flush())
+        .map_err(TaintLockError::io_no_path)?;
+    reader.record_supplied(&read)
+}
+
 fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
     let cfg = Config::from_file(&args.config)?;
     if args.lock.exists() {
         let _lock = Lockfile::from_file(&args.lock)?;
     }
 
-    let ipc_client = match (env::var(IPC_SOCK_ENV), env::var(IPC_TOKEN_ENV)) {
-        (Ok(sock), Ok(tok)) if !sock.is_empty() && !tok.is_empty() => {
-            Some(IpcClient::new(sock, tok))
-        }
-        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-            return Err(TaintLockError::Mcp(format!(
-                "incomplete IPC configuration: both {} and {} must be set",
-                IPC_SOCK_ENV, IPC_TOKEN_ENV
-            )));
-        }
-        _ => None,
-    };
+    let ipc_client = ipc_client_from_env()?;
 
     let audit_path = args
         .audit

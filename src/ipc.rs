@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::error::{Result, TaintLockError};
 use crate::taint::{
-    constant_time_eq, mint_random_hex_token, ApprovalGate, SinkAction, SinkEnforcementOutcome,
-    TaintEngine, TaintSnapshot,
+    constant_time_eq, mint_random_hex_token, ApprovalGate, SinkAction, SinkDecisionRecord,
+    SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
 };
 
 /// Environment variable pointing confined MCP proxies and shell shims to the supervisor UDS.
@@ -172,6 +172,7 @@ impl IpcState {
     fn deny_response(
         &self,
         action: &SinkAction,
+        record: &SinkDecisionRecord,
         action_sha256: String,
         reason: String,
     ) -> IpcResponse {
@@ -181,13 +182,13 @@ impl IpcState {
                 "taint_sink_denied",
                 OwaspTag::Asi01,
                 AuditDecision::Deny,
-                json!({
+                record.annotate(json!({
                     "target": action.target,
                     "method": action.method,
                     "path": action.path,
                     "action_sha256": action_sha256,
                     "reason": reason
-                }),
+                })),
             )
             .is_err()
         {
@@ -207,6 +208,7 @@ impl IpcState {
     fn hold_or_deny(
         &self,
         action: &SinkAction,
+        record: &SinkDecisionRecord,
         argv: Option<&[String]>,
         action_sha256: String,
         reason: String,
@@ -214,6 +216,7 @@ impl IpcState {
         let Some(hold) = self.approval_gate.pending_hold() else {
             return self.deny_response(
                 action,
+                record,
                 action_sha256,
                 format!(
                     "SIMULATED pending store unavailable: no pending store configured; {reason}"
@@ -227,6 +230,7 @@ impl IpcState {
                 Err(err) => {
                     return self.deny_response(
                         action,
+                        record,
                         action_sha256,
                         format!("SIMULATED pending store unavailable: {err}"),
                     )
@@ -237,7 +241,7 @@ impl IpcState {
             crate::pending::HELD_EVENT_TYPE,
             OwaspTag::Asi01,
             AuditDecision::Prompt,
-            json!({
+            record.annotate(json!({
                 "pending_id": receipt.pending_id,
                 "proposal_sha256": receipt.proposal_sha256,
                 "action_sha256": action_sha256,
@@ -247,7 +251,7 @@ impl IpcState {
                 "supersedes": receipt.supersedes,
                 "simulated": true,
                 "label": crate::pending::SIMULATED
-            }),
+            })),
         );
         // Require audit success when configured. Only new holds need a commit.
         let committed =
@@ -258,6 +262,7 @@ impl IpcState {
             }
             return self.deny_response(
                 action,
+                record,
                 action_sha256,
                 "SIMULATED pending store unavailable: the hold could not be audited or committed"
                     .to_string(),
@@ -411,14 +416,14 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
-            state.taint.mark_untrusted_read(surface, source.clone());
+            let state_seq = state.taint.mark_untrusted_read(surface, source.clone());
             if state
                 .record_audit(
                     surface,
                     "taint_marked_untrusted",
                     OwaspTag::None,
                     AuditDecision::Info,
-                    json!({"source": source}),
+                    json!({"source": source, "taint_state_seq": state_seq}),
                 )
                 .is_err()
             {
@@ -430,14 +435,14 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
-            state.taint.mark_sensitive_read(surface, source.clone());
+            let state_seq = state.taint.mark_sensitive_read(surface, source.clone());
             if state
                 .record_audit(
                     surface,
                     "taint_marked_sensitive",
                     OwaspTag::None,
                     AuditDecision::Info,
-                    json!({"source": source}),
+                    json!({"source": source, "taint_state_seq": state_seq}),
                 )
                 .is_err()
             {
@@ -450,16 +455,19 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                taint.enforce_sink(&action_clone, gate.as_ref())
+                taint.enforce_sink_recorded(&action_clone, gate.as_ref())
             })
             .await;
+            let Ok((record, outcome)) = outcome else {
+                return IpcResponse::err(500, "internal approval worker failure");
+            };
 
             match outcome {
-                Ok(SinkEnforcementOutcome::Allowed {
+                SinkEnforcementOutcome::Allowed {
                     via_approval,
                     cleared_taint,
                     action_sha256,
-                }) => {
+                } => {
                     if cleared_taint
                         && state
                             .record_audit(
@@ -467,7 +475,10 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                                 "taint_cleared_by_human",
                                 OwaspTag::None,
                                 AuditDecision::Allow,
-                                json!({"action_sha256": action_sha256}),
+                                json!({
+                                    "action_sha256": action_sha256,
+                                    "taint_state_seq": record.cleared_state_seq
+                                }),
                             )
                             .is_err()
                     {
@@ -483,12 +494,12 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                             },
                             OwaspTag::None,
                             AuditDecision::Allow,
-                            json!({
+                            record.annotate(json!({
                                 "target": action.target,
                                 "method": action.method,
                                 "path": action.path,
                                 "action_sha256": action_sha256
-                            }),
+                            })),
                         )
                         .is_err()
                     {
@@ -503,37 +514,42 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                         pending_id: None,
                     }
                 }
-                Ok(SinkEnforcementOutcome::Denied {
+                SinkEnforcementOutcome::Denied {
                     action_sha256,
                     reason,
-                }) => state.deny_response(&action, action_sha256, reason),
-                Ok(SinkEnforcementOutcome::Held {
+                } => state.deny_response(&action, &record, action_sha256, reason),
+                SinkEnforcementOutcome::Held {
                     action_sha256,
                     reason,
-                }) => {
+                } => {
                     let hold_state = Arc::clone(state);
                     let held = tokio::task::spawn_blocking(move || {
-                        hold_state.hold_or_deny(&action, argv.as_deref(), action_sha256, reason)
+                        hold_state.hold_or_deny(
+                            &action,
+                            &record,
+                            argv.as_deref(),
+                            action_sha256,
+                            reason,
+                        )
                     })
                     .await;
                     held.unwrap_or_else(|_| {
                         IpcResponse::err(500, "internal pending worker failure")
                     })
                 }
-                Err(_) => IpcResponse::err(500, "internal approval worker failure"),
             }
         }
         IpcOp::ClearTaint { admin_nonce } => {
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
-                Ok(()) => {
+                Ok(state_seq) => {
                     if state
                         .record_audit(
                             AuditSurface::Supervisor,
                             "taint_cleared_by_admin",
                             OwaspTag::None,
                             AuditDecision::Allow,
-                            json!({"via": "ipc_admin_nonce"}),
+                            json!({"via": "ipc_admin_nonce", "taint_state_seq": state_seq}),
                         )
                         .is_err()
                     {

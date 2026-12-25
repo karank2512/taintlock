@@ -47,24 +47,8 @@ impl SandboxSpec {
         let ipc_canon = resolve_canonical_path(ipc_sock_path);
         let ca_canon = resolve_canonical_path(ca_pem_path);
 
-        let mut deny_read = Vec::new();
-        for entry in &cfg.sandbox.deny_read {
-            let expanded = expand_path(entry, &workspace, &home_canon);
-            let resolved = resolve_canonical_path(&expanded);
-            if !deny_read.contains(&resolved) {
-                deny_read.push(resolved);
-            }
-        }
         // Seatbelt uses this deny list. Landlock grants the whole workspace.
-        for secret in &cfg.secrets {
-            if let SecretSource::EnvFile { path, .. } = &secret.source {
-                let expanded = expand_path(path, base_dir, &home_canon);
-                let resolved = resolve_canonical_path(&expanded);
-                if !deny_read.contains(&resolved) {
-                    deny_read.push(resolved);
-                }
-            }
-        }
+        let deny_read = resolved_deny_read(cfg, &workspace, base_dir, &home_canon);
 
         let mut deny_write = Vec::new();
         for entry in &cfg.sandbox.deny_write {
@@ -97,6 +81,62 @@ impl SandboxSpec {
             deny_write,
             allow_oauth_paths,
         })
+    }
+}
+
+/// Configured read denials plus every vaulted `env_file` path, canonicalized.
+pub(crate) fn resolved_deny_read(
+    cfg: &Config,
+    workspace: &Path,
+    base_dir: &Path,
+    home: &Path,
+) -> Vec<PathBuf> {
+    let configured = cfg
+        .sandbox
+        .deny_read
+        .iter()
+        .map(|entry| expand_path(entry, workspace, home));
+    let vaulted = cfg.secrets.iter().filter_map(|s| match &s.source {
+        SecretSource::EnvFile { path, .. } => Some(expand_path(path, base_dir, home)),
+        SecretSource::Keychain { .. } => None,
+    });
+    let mut out = Vec::new();
+    for path in configured.chain(vaulted) {
+        let resolved = resolve_canonical_path(&path);
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+/// File in the private session directory where the Landlock launcher leaves a warning for the
+/// supervisor. The launcher's own stderr is the child's PTY, which becomes the child's output.
+const LANDLOCK_WARNING_FILE: &str = "landlock-warning.txt";
+
+/// Take the launcher's warning, if it left one. The confined child cannot write this file: it
+/// is outside the paths Landlock grants.
+pub(crate) fn take_launcher_warning(session_dir: &Path) -> Option<String> {
+    let path = session_dir.join(LANDLOCK_WARNING_FILE);
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Describe what a partially enforced ruleset is missing, from the Landlock ABI the kernel
+/// reported. TCP rules arrived with ABI v4 in Linux 6.7, so only an older ABI may be blamed on
+/// the kernel version.
+#[cfg(any(target_os = "linux", test))]
+fn partial_enforcement_warning(abi: i32) -> String {
+    if abi < 4 {
+        format!(
+            "taintlock warning: Linux kernel < 6.7 detected (Landlock ABI v{abi}); Landlock filesystem confinement is active, while raw TCP socket blocking requires Linux 6.7+ (Landlock ABI v4) or a network namespace"
+        )
+    } else {
+        format!(
+            "taintlock warning: Landlock ABI v{abi} supports filesystem and TCP rules, but not every requested right was enforced; treat confinement as partial"
+        )
     }
 }
 
@@ -206,10 +246,13 @@ pub fn prepare_sandboxed_command(
             })?,
         };
 
-        let mut args = Vec::with_capacity(cmd.len() + 4);
+        let mut args = Vec::with_capacity(cmd.len() + 6);
         args.push("__landlock-exec".to_string());
         args.push("--spec".to_string());
         args.push(spec_path.to_string_lossy().into_owned());
+        let warning_path = session_dir.join(LANDLOCK_WARNING_FILE);
+        args.push("--warning-file".to_string());
+        args.push(warning_path.to_string_lossy().into_owned());
         args.push("--".to_string());
         args.extend(cmd.iter().cloned());
 
@@ -230,14 +273,19 @@ pub fn prepare_sandboxed_command(
 }
 
 /// Request Landlock ABI v4 filesystem and network rights, then exec the command
-/// after full or partial enforcement. Reject an unenforced ruleset.
+/// after full or partial enforcement. Reject an unenforced ruleset. A partial enforcement
+/// warning goes to `warning_path` when the supervisor supplies one, otherwise to stderr.
 #[cfg(target_os = "linux")]
-pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
+pub fn apply_landlock_and_exec(
+    spec_path: &Path,
+    cmd: &[String],
+    warning_path: Option<&Path>,
+) -> Result<()> {
     use std::os::unix::process::CommandExt;
 
     use landlock::{
-        Access, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetStatus, ABI,
+        Access, AccessFs, AccessNet, LandlockStatus, NetPort, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
     };
 
     if cmd.is_empty() {
@@ -263,6 +311,14 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
 
     let read_access = AccessFs::from_read(abi);
     let rw_access = AccessFs::from_all(abi);
+    // Directory-only rights do not apply to a file. Requesting them anyway makes the library
+    // report partial enforcement on every kernel, hiding whether anything is really missing.
+    let file_access = AccessFs::from_file(abi);
+    // Open before restricting: the session directory is not writable afterwards.
+    let mut warning_out: Box<dyn Write> = match warning_path {
+        Some(path) => Box::new(open_private_file(path)?),
+        None => Box::new(std::io::stderr()),
+    };
 
     // Read-only system roots (intentionally excluding /home and /root).
     for sys_dir in [
@@ -288,8 +344,9 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
         let p = Path::new(dev_path);
         if p.exists() {
             if let Ok(fd) = PathFd::new(p) {
+                let access = if p.is_dir() { rw_access } else { file_access };
                 ruleset = ruleset
-                    .add_rule(PathBeneath::new(fd, rw_access))
+                    .add_rule(PathBeneath::new(fd, access))
                     .map_err(|err| {
                         TaintLockError::Sandbox(format!(
                             "landlock add device rule for {} failed: {}",
@@ -306,7 +363,7 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
             TaintLockError::Sandbox(format!("landlock CA path open failed: {}", err))
         })?;
         ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, read_access))
+            .add_rule(PathBeneath::new(fd, read_access & file_access))
             .map_err(|err| TaintLockError::Sandbox(format!("landlock CA rule failed: {}", err)))?;
     }
 
@@ -315,7 +372,7 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
     if let Ok(self_exe) = std::env::current_exe() {
         if let Ok(fd) = PathFd::new(&self_exe) {
             ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, read_access))
+                .add_rule(PathBeneath::new(fd, read_access & file_access))
                 .map_err(|err| {
                     TaintLockError::Sandbox(format!("landlock self_exe rule failed: {}", err))
                 })?;
@@ -326,8 +383,13 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
     for oauth_path in &spec.allow_oauth_paths {
         if oauth_path.exists() {
             if let Ok(fd) = PathFd::new(oauth_path) {
+                let access = if oauth_path.is_dir() {
+                    read_access
+                } else {
+                    read_access & file_access
+                };
                 ruleset = ruleset
-                    .add_rule(PathBeneath::new(fd, read_access))
+                    .add_rule(PathBeneath::new(fd, access))
                     .map_err(|err| {
                         TaintLockError::Sandbox(format!(
                             "landlock oauth read rule failed for {}: {}",
@@ -374,9 +436,15 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
     match status.ruleset {
         RulesetStatus::FullyEnforced => {}
         RulesetStatus::PartiallyEnforced => {
-            eprintln!(
-                "taintlock warning: Linux kernel < 6.7 detected; Landlock filesystem confinement is active, while raw TCP socket blocking requires Linux 6.7+ (Landlock ABI v4) or a network namespace"
-            );
+            let abi = match status.landlock {
+                LandlockStatus::Available {
+                    effective_abi,
+                    kernel_abi,
+                } => kernel_abi.unwrap_or(effective_abi as i32),
+                _ => 0,
+            };
+            writeln!(warning_out, "{}", partial_enforcement_warning(abi))
+                .map_err(TaintLockError::io_no_path)?;
         }
         RulesetStatus::NotEnforced => {
             return Err(TaintLockError::Sandbox(
@@ -394,7 +462,11 @@ pub fn apply_landlock_and_exec(spec_path: &Path, cmd: &[String]) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_landlock_and_exec(_spec_path: &Path, _cmd: &[String]) -> Result<()> {
+pub fn apply_landlock_and_exec(
+    _spec_path: &Path,
+    _cmd: &[String],
+    _warning_path: Option<&Path>,
+) -> Result<()> {
     Err(TaintLockError::Sandbox(
         "__landlock-exec is only supported on Linux".to_string(),
     ))
@@ -472,7 +544,7 @@ fn escape_sbpl(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+fn open_private_file(path: &Path) -> Result<fs::File> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -480,13 +552,49 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|err| TaintLockError::io(path, err))?;
+    opts.open(path).map_err(|err| TaintLockError::io(path, err))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = open_private_file(path)?;
     file.write_all(bytes)
         .map_err(|err| TaintLockError::io(path, err))?;
     file.flush().map_err(|err| TaintLockError::io(path, err))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod landlock_warning_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_abi_without_tcp_rules_is_blamed_on_the_kernel_version() {
+        for abi in [1, 2, 3] {
+            let text = partial_enforcement_warning(abi);
+            assert!(text.contains("Linux kernel < 6.7 detected"));
+            assert!(text.contains(&format!("ABI v{abi}")));
+        }
+        for abi in [4, 5, 8] {
+            let text = partial_enforcement_warning(abi);
+            assert!(!text.contains("< 6.7"));
+            assert!(text.contains(&format!("ABI v{abi}")));
+        }
+    }
+
+    #[test]
+    fn launcher_warning_is_taken_once_and_empty_means_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(take_launcher_warning(dir.path()), None);
+        let path = dir.path().join(LANDLOCK_WARNING_FILE);
+        write_private_file(&path, b"").unwrap();
+        assert_eq!(take_launcher_warning(dir.path()), None);
+        write_private_file(&path, b"fixture\n").unwrap();
+        assert_eq!(
+            take_launcher_warning(dir.path()).as_deref(),
+            Some("fixture")
+        );
+        assert_eq!(take_launcher_warning(dir.path()), None);
+    }
 }
 
 #[cfg(test)]

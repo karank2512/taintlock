@@ -93,6 +93,9 @@ cargo run -- wrap codex --config profiles/codex-cli.yaml --dry-run
 cargo run -- mcp-wrap --file .mcp.json --config taintlock.yaml --lock taintlock.lock
 cargo run -- mcp-wrap --file .mcp.json --rollback
 
+# Opt-in: read one workspace file and record that it was opened, returned and supplied
+cargo run -- read-file --config taintlock.yaml --path README.md
+
 # Verify the SHA-256 hash chain of an audit log
 cargo run -- audit verify .taintlock/audit.jsonl
 ```
@@ -294,10 +297,40 @@ How to read it, and its limits:
 
 The harness has its own tests ([tests/bench_selftest.rs](tests/bench_selftest.rs)): scenario validation, verdict logic (including that a regression where enforcement stops working is reported as a failure), report determinism, and secret redaction.
 
+## Source Tracking
+
+Every read TaintLock observes is written to the audit log as `source_read_observed`, for trusted and untrusted sources alike, with the policy entry that classified it. The fields live inside the record's `details` (`schema: taintlock.provenance.v1`), so the audit record format is unchanged.
+
+| Channel | Observed when | Identity recorded |
+|---|---|---|
+| `mcp_tool`, `mcp_resource` | `tools/call` or `resources/read` passes through `taintlock mcp-proxy` | server and tool or method, plus the origin of the matching rule |
+| `http` | a response arrives from a host in `intercept_hosts` | host and method only |
+| `local_file` | a file is read with `taintlock read-file` | path relative to the workspace |
+
+Files an agent opens directly, `tunnel_hosts` traffic and other MCP methods such as `prompts/get` are not observed. A record shows that bytes were supplied to a client, not that a model read or understood them.
+
+By default an MCP read is classified by its tool or server. `resource_rules` classify by resource instead, so one tool can return both trusted and untrusted documents:
+
+```yaml
+mcp_servers:
+  - name: docs
+    # command, require_lock, defaults and tools as usual
+    resource_rules:
+      - id: handbook
+        origin: "docs://handbook/"   # trailing slash: everything below; otherwise exact
+        source: trusted
+        tools: [read_document]       # tools/call: needs result._meta.taintlock_origin
+        resources_read: true         # resources/read: requested and returned URIs
+```
+
+Once a rule covers a tool or `resources/read`, a response whose origin is missing, malformed or matches no rule is `untrusted`. Text inside a document is never used as its origin. A `trusted` rule trusts the pinned server to report origins honestly, so do not write one for a server that copies `_meta` from remote content.
+
+`session_start` records `policy_sha256` (a hash of the settings that decide classifications and verdicts, not of the policy file) and `evaluator_version`. Each sink record carries `pre_human_verdict`, `policy_rule`, `sink_kind` and `taint_state_seq`, which keeps the policy verdict separate from what a human then decided.
+
 ## Threat Model and Honest Boundaries
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for trust boundaries, in-scope threats (`T1` through `T5`), and explicit non-goals. Key operational notes:
-* **Linux kernel & verification boundary:** Landlock filesystem rules target Linux 5.15+ and TCP connect restrictions target ABI v4 (Linux 6.7+). The launcher warns on partial enforcement and rejects an unenforced ruleset. Hosted Linux CI covers unit and policy/schema tests. Standalone package and live host confinement remain unverified.
+* **Linux kernel & verification boundary:** Landlock filesystem rules target Linux 5.15+ and TCP connect restrictions target ABI v4 (Linux 6.7+). `taintlock run` warns on stderr about partial enforcement, naming the Landlock ABI the kernel reported, and rejects an unenforced ruleset. Hosted Linux CI covers unit and policy/schema tests. Standalone package and live host confinement remain unverified.
 * **Reserved policy field:** `taint.sensitive_paths` is accepted and validated but not enforced: listing a path there does not block reads of it or taint the session. Use `sandbox.deny_read` to block reads of a file. On Linux, the Landlock rules grant the whole workspace and do not carve denied files out of it, so workspace files such as `.env` are kernel-denied on macOS only. See [THREAT_MODEL.md](THREAT_MODEL.md).
 * **Auth modes & live vendor limits:** No live vendor subscription or authenticated model completion is shipped or verified. `api-key` mode vaults configured API keys as opaque handles in local offline fixtures. `oauth-compat` mode is experimental and **unsupported for live fresh login and token renewal** inside TaintLock's current read-only confinement and minimal host allowlist; local signed-in status alone does not establish live wrapped compatibility, and `doctor` / `wrap --dry-run` emit an explicit warning without checking credentials or accounts.
 * **Native vendor hook/approval interfaces:** Documented native interfaces (e.g., Codex CLI, Antigravity CLI) have fail-open failure modes, do not by themselves prove vendor-side enforcement via local hooks alone, and no live vendor adapter ships in this repository.
