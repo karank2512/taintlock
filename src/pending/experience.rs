@@ -928,43 +928,45 @@ fn safe_session(v: &Value) -> String {
     }
 }
 
-/// Known subcommand words only. Every other argument may carry private text.
+/// What a shell action would do, in words. Built from known subcommands only, because every
+/// other argument may carry private text, and never spelled as a command someone could run.
 fn safe_operation(tool: &str, args: &[&str]) -> String {
-    const GH: [&str; 8] = [
-        "issue", "pr", "release", "repo", "api", "workflow", "gist", "run",
-    ];
-    const GH_VERBS: [&str; 10] = [
-        "comment", "create", "edit", "close", "merge", "delete", "reopen", "review", "upload",
-        "view",
-    ];
-    const GIT: [&str; 7] = [
-        "push",
-        "fetch",
-        "pull",
-        "clone",
-        "remote",
-        "ls-remote",
-        "submodule",
-    ];
-    let known: Vec<&str> = match tool {
-        "gh" => match args {
-            [a, b, ..] if GH.contains(a) && GH_VERBS.contains(b) => vec![a, b],
-            [a, ..] if GH.contains(a) => vec![a],
-            _ => vec![],
-        },
-        "git" => args
-            .iter()
-            .take(1)
-            .copied()
-            .filter(|a| GIT.contains(a))
-            .collect(),
-        _ => vec![],
+    let first = args.first().copied().unwrap_or_default();
+    let fixed = match (tool, first) {
+        ("gh", "api") => "call the GitHub API",
+        ("gh", _) => return github_operation(first, args.get(1).copied().unwrap_or_default()),
+        ("git", "push") => "push to a Git remote",
+        ("git", "fetch") => "fetch from a Git remote",
+        ("git", "pull") => "pull from a Git remote",
+        ("git", "clone") => "clone a Git repository",
+        ("git", "ls-remote") => "list references on a Git remote",
+        ("git", "remote") => "manage Git remotes",
+        ("git", "submodule") => "manage Git submodules",
+        ("git", _) => "Git network operation",
+        _ => "network shell operation",
     };
-    if known.is_empty() {
-        "[operation omitted]".to_string()
-    } else {
-        known.join(" ")
-    }
+    fixed.to_string()
+}
+
+fn github_operation(noun: &str, verb: &str) -> String {
+    let noun = match noun {
+        "issue" => "GitHub issue",
+        "pr" => "GitHub pull request",
+        "release" => "GitHub release",
+        "repo" => "GitHub repository",
+        "workflow" => "GitHub workflow",
+        "run" => "GitHub workflow run",
+        "gist" => "GitHub gist",
+        _ => return "GitHub network operation".to_string(),
+    };
+    let verb = match verb {
+        "comment" => "comment on",
+        "upload" => "upload files to",
+        "create" | "edit" | "close" | "merge" | "delete" | "reopen" | "review" | "view" => verb,
+        // A held event records only the first argument.
+        _ => return format!("{noun} operation"),
+    };
+    format!("{verb} a {noun}")
 }
 
 fn safe_sources(sources: &Value) -> Vec<Value> {
@@ -1473,8 +1475,7 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
     push_rule(out, &needs["policy_rule"]);
     if !needs["action"].is_null() {
         out.push(format!(
-            "   Action    {} {} ({} arguments omitted)",
-            shown(&needs["action"]["tool"]),
+            "   Action    {} ({} arguments omitted)",
             shown(&needs["action"]["operation"]),
             needs["action"]["argument_count"]
         ));
@@ -1493,11 +1494,15 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
             push_sources(out, array(&s["observed_sources"]));
             let decisions = array(&s["decisions"]);
             for d in decisions.iter().take(MAX_TEXT_ROWS) {
+                // A shell operation already names its service. Printing the tool in front of
+                // it would start to look like a command line.
+                let action = match d["surface"].as_str() {
+                    Some("shell") => shown(&d["operation"]),
+                    _ => format!("{} {}", shown(&d["target"]), shown(&d["operation"])),
+                };
                 out.push(format!(
-                    "   Decision  {} {} {} (audit #{})",
+                    "   Decision  {}: {action} (audit #{})",
                     shown(&d["outcome"]),
-                    shown(&d["target"]),
-                    shown(&d["operation"]),
                     d["audit_seq"]
                 ));
             }

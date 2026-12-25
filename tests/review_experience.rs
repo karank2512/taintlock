@@ -821,7 +821,7 @@ async fn handoff_is_redacted_and_carries_no_authority() {
     );
     let needs = &v["still_needs_review"];
     assert_eq!(needs["needed"], true);
-    assert_eq!(needs["action"]["operation"], "issue comment");
+    assert_eq!(needs["action"]["operation"], "comment on a GitHub issue");
     assert_eq!(needs["action"]["argument_count"], 5);
     let source = &needs["observed_sources"][0];
     let alias = format!("mcp:source-{}", &sha256_hex(SOURCE.as_bytes())[..8]);
@@ -838,6 +838,94 @@ async fn handoff_is_redacted_and_carries_no_authority() {
     let hash = needs["proposal_sha256"].as_str().unwrap();
     pending::approve(&store, &id, hash, &op(&fx)).unwrap();
     assert!(text(&fx, &item).contains(NO_COMPLETION));
+}
+
+#[test]
+fn handoff_describes_operations_without_spelling_a_command() {
+    let fx = fixture();
+    let g = gate(&fx, now());
+    let cases = [
+        (
+            "gh",
+            "issue comment 42 --body x",
+            "comment on a GitHub issue",
+        ),
+        ("gh", "issue edit 42", "edit a GitHub issue"),
+        ("gh", "pr create --title x", "create a GitHub pull request"),
+        ("gh", "repo x", "GitHub repository operation"),
+        ("gh", "api repos/x", "call the GitHub API"),
+        ("gh", "secret-extension x", "GitHub network operation"),
+        ("git", "push origin main", "push to a Git remote"),
+        ("git", "fetch origin", "fetch from a Git remote"),
+        ("git", "-C secret push", "Git network operation"),
+        ("ssh", "host.example.test", "network shell operation"),
+    ];
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    let mut ids = Vec::new();
+    for (tool, line, _) in cases {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let mut action = action(&argv);
+        action.target = tool.to_string();
+        action.summary = format!("{tool} {line}");
+        let hash = action.action_sha256();
+        let snapshot = TaintSnapshot {
+            clean: false,
+            untrusted_read: true,
+            sensitive_read: false,
+            sources: vec![],
+        };
+        let receipt = g
+            .create_held("sess-one", &action, &hash, Some(&argv), &snapshot)
+            .unwrap();
+        g.commit(&receipt.pending_id).unwrap();
+        ids.push(receipt.pending_id);
+        logger
+            .lock()
+            .unwrap()
+            .append(AuditEvent {
+                session_id: SESSION.into(),
+                surface: AuditSurface::Shell,
+                event_type: "taint_sink_denied".into(),
+                owasp_tag: OwaspTag::None,
+                decision: AuditDecision::Deny,
+                details: json!({"target": tool, "method": argv[0], "path": line}),
+                timestamp: None,
+            })
+            .unwrap();
+    }
+    drop(logger);
+    let store = ["--pending-store", p(&fx.pending), "--handoff", "--id"];
+    let audit = ["--audit", p(&fx.audit), "--handoff"];
+    let decisions = json_of(&fx, &audit)["sessions"][0]["decisions"].clone();
+    let sessions = text(&fx, &audit);
+    let mut outputs = vec![sessions.clone(), decisions.to_string()];
+    for (i, (_, _, expected)) in cases.iter().enumerate() {
+        let args = [&store[..], &[ids[i].as_str()]].concat();
+        let v = json_of(&fx, &args);
+        assert_eq!(v["still_needs_review"]["action"]["operation"], *expected);
+        assert_eq!(decisions[i]["operation"], *expected);
+        assert!(sessions.contains(&format!("denied: {expected} (audit #")));
+        let screen = text(&fx, &args);
+        assert!(screen.contains(&format!("   Action    {expected} (")));
+        outputs.extend([screen, v.to_string()]);
+    }
+    for out in &outputs {
+        for command in [
+            "gh issue",
+            "gh pr",
+            "gh repo",
+            "gh api",
+            "git push",
+            "git fetch",
+            "git clone",
+            "ssh ",
+            "secret",
+            "example.test",
+            "origin",
+        ] {
+            assert!(!out.contains(command), "{command:?} in\n{out}");
+        }
+    }
 }
 
 #[test]
@@ -1196,7 +1284,7 @@ async fn handoff_replaces_every_private_name_and_adds_safe_guidance() {
             )
         })
         .collect();
-    assert_eq!(shown[0], ("gh", "issue"));
+    assert_eq!(shown[0], ("gh", "GitHub issue operation"));
     assert!(shown[1].0.starts_with("mcp:server-") && shown[1].1.starts_with("tool-"));
     assert!(shown[2].0.starts_with("mcp:server-") && shown[2].1.starts_with("tool-"));
     assert!(shown[3].0.starts_with("http:host-") && shown[3].1 == "POST");
