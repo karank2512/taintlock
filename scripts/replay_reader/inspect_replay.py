@@ -160,6 +160,79 @@ class Session:
         return None
 
 
+def by_origin(rules, covering, body):
+    """The class the resource rules give. A record names the rule that matched, not the origin itself."""
+    if body["origin_status"] in ("missing", "invalid", "unmatched"):
+        return "untrusted"
+    rule = body["rule"]
+    if body["origin_status"] != "matched" or rule is None or not rule.startswith("rule:p"):
+        return None
+    order = int(rule.partition(".")[2])
+    if order >= len(rules):
+        return None
+    matched = rules[order]
+
+    def class_of(origin):
+        return next(r["source"] for r in rules if r["origin"] == origin)
+
+    if class_of(matched["origin"]) == "untrusted":
+        return "untrusted"
+    # A response can combine origins and only the deciding one is recorded. A read recorded as
+    # trusted had only trusted origins. Any other needs every covering rule to be trusted.
+    others = [r for r in covering if r["origin"] != matched["origin"]]
+    if body["classification"] == "trusted":
+        others = [r for r in others if r["source"] == "trusted"]
+    return "trusted" if all(class_of(r["origin"]) == "trusted" for r in others) else None
+
+
+def classify(policy, body, aliases_usable):
+    """The class the recorded policy gives a read, or None if the export does not settle it."""
+    channel = body["channel"]
+    need(channel in ("local_file", "http", "mcp_tool", "mcp_resource"), "an unknown source channel")
+    if body["session_policy"] is False:
+        return None
+    if channel == "local_file":
+        return "untrusted"
+    # Every other class depends on a name, and aliases numbered by another policy name nothing here.
+    if not aliases_usable:
+        return None
+    if channel == "http":
+        if body["host"] is None:
+            return None
+        return "trusted" if body["host"] in policy["llm_hosts"] + policy["trusted_read_hosts"] else "untrusted"
+    server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
+    if server is None or (channel == "mcp_tool" and tool is None):
+        return None
+    rules = sorted(server["resource_rules"].values(), key=lambda r: r["order"])
+    covering = [r for r in rules if (tool in r["tools"] if channel == "mcp_tool" else r["resources_read"])]
+    if covering:
+        return by_origin(rules, covering, body)
+    if channel == "mcp_tool" and tool in server["tools"]:
+        return server["tools"][tool]["source"]
+    return server["default_source"]
+
+
+def check_reads(bundle, sessions):
+    """Classify every recorded read again and sort it into match, mismatch or not compared."""
+    policy = bundle["baseline_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == policy["policy_sha256"]
+    out = {"total": 0, "matches": 0, "not_compared": 0, "mismatches": []}
+    for e in bundle["events"]:
+        body, start = e["event"], sessions[e["session"]].start
+        if body["type"] != "source":
+            continue
+        out["total"] += 1
+        was, now = body["classification"], classify(policy, body, usable)
+        same_policy = start is not None and start["event"]["policy_sha256"] == policy["policy_sha256"]
+        if not same_policy or was is None or now is None:
+            out["not_compared"] += 1
+        elif was == now:
+            out["matches"] += 1
+        else:
+            out["mismatches"].append({"event_ref": f"evt:{e['seq']}", "expected": was, "actual": now})
+    return out
+
+
 def refs(seqs):
     return [f"evt:{n}" for n in seqs]
 
@@ -236,8 +309,8 @@ def verify_summary(bundle, sessions, proposals, results):
     kinds = tally(e["event"]["type"] for e in events)
     outcomes = tally(r[0] for r in results.values())
     matches, mismatches = outcomes.get("match", 0), outcomes.get("mismatch", 0)
-    sources = refs(e["seq"] for e in events if e["event"]["type"] == "source")
-    misread = [r["event_ref"] for r in f["reads"]["mismatches"]]
+    reads = check_reads(bundle, sessions)
+    misread = [r["event_ref"] for r in reads["mismatches"]]
     apart = [kinds.get(k, 0) for k in ("sink_proposal", "duplicate", "non_decision", "gap")]
     actions = {(e["session"], e["event"]["action"]) for e in proposals if e["event"]["action"]}
     seqs = [int(ref[4:]) for ref, r in results.items() if r[0] == "mismatch"] + [int(ref[4:]) for ref in misread]
@@ -263,13 +336,7 @@ def verify_summary(bundle, sessions, proposals, results):
         "duplicate_holds": sum(e["event"]["duplicate_hold"] for e in proposals),
         "repeated_proposals": sum(bool(e["event"]["action"]) for e in proposals) - len(actions),
     }, "faithfulness")
-    # Reads are not classified again here, but they have to add up.
-    problems += differing(f["reads"], {
-        "total": len(sources),
-        "matches": len(sources) - f["reads"]["not_compared"] - len(misread),
-    }, "faithfulness.reads")
-    if f["reads"]["not_compared"] < 0 or f["reads"]["matches"] < 0 or misread != [r for r in sources if r in misread]:
-        problems.append("faithfulness.reads does not match the recorded reads")
+    problems += differing(f["reads"], reads, "faithfulness.reads")
     c = bundle["comparison"]
     why = MISMATCHED if seqs else None if matches else NO_EVIDENCE
     if c["status"] == "compared" and why:
@@ -277,7 +344,6 @@ def verify_summary(bundle, sessions, proposals, results):
     elif c["status"] == "refused" and c["why"] != why:
         problems.append("the comparison is refused for another reason than the decisions give")
     return problems
-    return results, problems
 
 
 def candidate_reads(session, raises, e, revision):

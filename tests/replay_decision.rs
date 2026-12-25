@@ -862,6 +862,55 @@ fn the_reader_refuses_to_show_a_bundle_with_any_false_summary() {
 }
 
 #[test]
+fn the_reader_classifies_reads_itself_instead_of_trusting_the_read_totals() {
+    let dir = tempdir().unwrap();
+    let bundle = dir.path().join("bundle.json");
+    let inspect = |bundle_value: &Value| {
+        let path = dir.path().join("forged.json");
+        fs::write(&path, bundle_value.to_string()).unwrap();
+        reader(&[path.to_str().unwrap()])
+    };
+    let rejects = |clean: &Value, reads: Value| {
+        let mut forged = clean.clone();
+        assert_ne!(forged["faithfulness"]["reads"], reads);
+        forged["faithfulness"]["reads"] = reads;
+        let out = inspect(&forged);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{error}");
+        assert!(out.stdout.is_empty(), "nothing false is shown");
+        assert!(error.contains("integrity mismatch"), "{error}");
+        assert!(error.contains("faithfulness.reads.matches"), "{error}");
+        assert!(error.contains("faithfulness.reads.not_compared"), "{error}");
+    };
+    let compared = json!({"total": 1, "matches": 1, "not_compared": 0, "mismatches": []});
+    let not_compared = json!({"total": 1, "matches": 0, "not_compared": 1, "mismatches": []});
+
+    let more = ["--export-redacted", bundle.to_str().unwrap()];
+    compare_with(&fixture("F2/2003"), "shell-deny", &more);
+    assert_reader_accepts(&bundle);
+    let clean: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+    assert_eq!(clean["faithfulness"]["reads"], compared);
+    assert_eq!(inspect(&clean).status.code(), Some(0));
+    // Both totals move together, so they still add up.
+    rejects(&clean, not_compared.clone());
+
+    // The same read without the evidence to classify it is honestly not compared.
+    let mut lines = exported("F2/2003");
+    let read = lines
+        .iter_mut()
+        .find(|l| l["event"]["type"] == "source")
+        .unwrap();
+    read["event"]["session_policy"] = json!(false);
+    let bundle = dir.path().join("unsettled.json");
+    let more = ["--export-redacted", bundle.to_str().unwrap()];
+    compare_with(&write_trace(&dir, &lines), "shell-deny", &more);
+    assert_reader_accepts(&bundle);
+    let unsettled: Value = serde_json::from_slice(&fs::read(&bundle).unwrap()).unwrap();
+    assert_eq!(unsettled["faithfulness"]["reads"], not_compared);
+    rejects(&unsettled, compared);
+}
+
+#[test]
 fn the_standalone_redaction_checker_needs_no_other_file() {
     let dir = tempdir().unwrap();
     let script = dir.path().join("check_redaction.py");

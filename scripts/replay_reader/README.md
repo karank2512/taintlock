@@ -1,0 +1,48 @@
+# Replay export reader
+
+Two Python 3 scripts, standard library only, that check a `taintlock replay` export without
+TaintLock. They read one file, run nothing and contact nothing.
+
+```bash
+python3 -I -S inspect_replay.py replay.json     # explain and re-check a bundle
+python3 -I -S check_redaction.py replay.json    # look for values that are not redacted
+```
+
+`inspect_replay.py` needs `check_redaction.py` next to it. Exit codes: `0` consistent, `2` not a
+version 1 export (or, for `inspect_replay.py`, one with a value that is not redacted), `3` the
+results disagree with the events, `5` the redaction check failed.
+
+## What is recomputed
+
+Every total, every recorded decision's verdict and every candidate verdict is recomputed before
+anything is shown. On a difference standard output stays empty and the disagreement goes to
+standard error.
+
+Each `source` event is classified again under `baseline_policy`. `faithfulness.reads` must state
+exactly the resulting `total`, `matches`, `not_compared` and `mismatches`.
+
+## When a read is not compared
+
+A read is `not_compared` if any of these holds. Otherwise it is a match or a mismatch.
+
+* Its session has no start, or its start names no policy or another policy than `baseline_policy`.
+* The event has no `classification`, or `session_policy` is `false`: the component that classified
+  it used another policy.
+* It is not a `local_file` read, and the header's `alias_policy_sha256` is not `baseline_policy`.
+  The aliases then number the names of some other policy.
+* An `http` read has no `host`.
+* An MCP read has no `server` or one that is not in the policy, or a tool read has no `tool`.
+* A resource rule covers the tool or `resources/read`, and the event has no `origin_status`, or it
+  is `matched` without naming one of the policy's rules.
+* It matched a trusted rule but was not recorded as trusted, and another covering rule is
+  untrusted. The response may have combined both origins, and only one is recorded.
+
+A `local_file` read is always untrusted. A host or tool that the policy does not name is not
+missing evidence: the host is untrusted and the tool gets the server's default class.
+
+## What is taken as given
+
+The reader shows that a bundle agrees with itself, not that its events happened. How the
+candidate policy classifies each read (`comparison.reads`), its other inputs (`candidate_input`)
+and the settings listed for each decision come from the bundle. They can depend on names that an
+export leaves out.

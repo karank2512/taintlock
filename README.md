@@ -262,9 +262,11 @@ python3 -I -S scripts/replay_reader/check_redaction.py replay.json
   it back. Some questions, such as trusting a new host, need the original audit log.
 * An export must be a new file outside the directory that holds the trace, at any depth.
   Otherwise nothing is written.
-* `inspect_replay.py` recomputes every total from the events before it shows anything. If one is
-  wrong it prints only the disagreement (exit `3`). Keep `check_redaction.py` next to it; that
-  checker also works alone and exits `5` if it finds a value that is not redacted.
+* `inspect_replay.py` recomputes every total from the events before it shows anything, and
+  classifies every recorded read again. If a result is wrong it prints only the disagreement
+  (exit `3`). Keep `check_redaction.py` next to it; that checker also works alone and exits `5`
+  if it finds a value that is not redacted. The [reader's notes](scripts/replay_reader/README.md)
+  say when a read counts as not compared and what the reader takes as given.
 * `fixtures/replay-v1` holds fictional generated cases with their seeds and expected results.
 
 ## Run the Deterministic Three-Scenario Harness Locally
