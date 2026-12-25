@@ -38,6 +38,8 @@ ENV_ALLOW = [
     "SSL_CERT_FILE",
 ]
 
+LICENSE_NAME = re.compile(r"(un)?licen[cs]e|notice|copying|copyright", re.IGNORECASE)
+
 
 def fail(message):
     raise SystemExit(f"FAIL: {message}")
@@ -59,10 +61,15 @@ def preview_version(cargo_version):
     return cargo_version if "-" in cargo_version else f"{cargo_version}-preview"
 
 
-def build_binary(target_dir):
+def cargo_env(target_dir):
     env = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["LC_ALL"] = "C"
+    return env
+
+
+def build_binary(target_dir):
+    env = cargo_env(target_dir)
     cargo_home = Path(env.get("CARGO_HOME") or Path(env["HOME"]) / ".cargo").resolve()
     sysroot = run(["rustc", "--print", "sysroot"], env=env)
     # Local paths would otherwise be embedded in panic messages and C asserts.
@@ -112,6 +119,86 @@ def inspect_abi(binary):
     # Load addresses vary per run and library paths per distribution; keep the names.
     libraries = sorted({Path(line.split()[0]).name for line in ldd.splitlines() if line.strip()})
     return ".".join(str(p) for p in max(versions)), libraries
+
+
+def compiled_packages(metadata):
+    """Packages reachable from the root through normal and build dependencies."""
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    root = metadata["resolve"]["root"]
+    seen, queue = {root}, [root]
+    while queue:
+        for dep in nodes[queue.pop()]["deps"]:
+            shipped = any(kind["kind"] != "dev" for kind in dep["dep_kinds"])
+            if shipped and dep["pkg"] not in seen:
+                seen.add(dep["pkg"])
+                queue.append(dep["pkg"])
+    packages = [p for p in metadata["packages"] if p["id"] in seen - {root}]
+    return sorted(packages, key=lambda p: (p["name"], p["version"], p["id"]))
+
+
+def license_files(package):
+    """License and notice files anywhere in one crate package, by relative path."""
+    root = Path(package["manifest_path"]).parent
+    found = {p for p in root.rglob("*") if LICENSE_NAME.match(p.name)}
+    if package["license_file"]:
+        found.add(root / package["license_file"])
+    texts = []
+    for path in sorted(found, key=lambda p: p.relative_to(root).as_posix()):
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        texts.append((path.relative_to(root).as_posix(), text.strip("\n") + "\n"))
+    return texts
+
+
+def render_notices(packages):
+    """One entry per crate, then every distinct license text once, in order of first use."""
+    # Cargo's older `MIT/Apache-2.0` form means OR; it is written as a valid SPDX expression.
+    entries, texts = [], {}
+    for package in packages:
+        files = [(name, texts.setdefault(text, len(texts) + 1))
+                 for name, text in license_files(package)]
+        listed = [f"  {name}: text {number}" for name, number in files]
+        entries.append("\n".join([
+            f"{package['name']} {package['version']}",
+            f"  License: {(package['license'] or 'not declared').replace('/', ' OR ')}",
+            f"  Repository: {package['repository'] or 'not declared'}",
+            *(listed or ["  The crate package contains no license file."]),
+        ]))
+    rule = "=" * 78
+    bodies = [f"{rule}\nText {number}\n{rule}\n{text}" for text, number in texts.items()]
+    return "\n".join([
+        "THIRD-PARTY NOTICES",
+        "",
+        "Rust crates resolved for the TaintLock binary, including crates that run only while",
+        "it is built. Fields and texts come from the published crate packages. The Rust",
+        "standard library is not listed; see https://www.rust-lang.org/policies/licenses.",
+        "",
+        f"Crates: {len(packages)}",
+        "",
+        "\n\n".join(entries),
+        "",
+        "LICENSE TEXTS",
+        "",
+        "\n".join(bodies),
+    ])
+
+
+def third_party_notices(target_dir):
+    env = cargo_env(target_dir)
+    # The build fetched only what it compiles, while `cargo metadata` also reads
+    # dev-dependencies. Fetch those first so that the listing itself is offline.
+    run(["cargo", "fetch", "--locked", "--target", TARGET], env=env)
+    metadata = json.loads(run(
+        ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+         "--filter-platform", TARGET], env=env))
+    notices = render_notices(compiled_packages(metadata))
+    cargo_home = Path(env.get("CARGO_HOME") or Path(env["HOME"]) / ".cargo")
+    private = {str(p) for base in (REPO, target_dir, cargo_home, Path.home())
+               for p in (base, base.resolve())}
+    if any(path in notices for path in private):
+        fail("THIRD_PARTY_NOTICES.txt contains a local path")
+    return notices.encode()
 
 
 def read_optional(path):
@@ -167,6 +254,7 @@ def main():
     cargo_version = tomllib.loads((REPO / "Cargo.toml").read_text())["package"]["version"]
     target_dir = (args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target"))
     binary, binary_data, toolchain = build_binary(target_dir.resolve())
+    notices = third_party_notices(target_dir.resolve())
     if run(["git", "status", "--porcelain", "--untracked-files=all"]) or run(
         ["git", "rev-parse", "HEAD"]
     ) != commit:
@@ -192,6 +280,7 @@ def main():
     members = {
         "taintlock": (0o755, binary_data),
         "LICENSE": (0o644, (REPO / "LICENSE").read_bytes()),
+        "THIRD_PARTY_NOTICES.txt": (0o644, notices),
         "README.md": (0o644, (REPO / "README.md").read_bytes()),
         "install.sh": (0o755, (HERE / "install.sh").read_bytes()),
         "uninstall.sh": (0o755, (HERE / "uninstall.sh").read_bytes()),

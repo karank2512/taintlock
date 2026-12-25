@@ -52,6 +52,10 @@ scripts/preview_package/verify_clean_install.py --bundle-dir ../preview-bundle \
 The output directory must be new or empty and outside the repository. It receives the
 tarball, its `.sha256` file and `candidate-manifest.json`.
 
+The bundle includes `THIRD_PARTY_NOTICES.txt`, generated from `cargo metadata` for the
+locked dependencies: each crate's name, version, license expression and repository, and the
+license files shipped in its package. It does not cover the Rust standard library.
+
 To check reproducibility, build the same commit from a second clone with a separate
 `CARGO_TARGET_DIR`, then compare the tarball digests. Expect a match only with the same
 Rust toolchain, C compiler, linker and Python zlib.
@@ -79,7 +83,5 @@ The manifest is not edited after the build. The verifier writes a separate repor
 ## Known gaps
 
 * Only Linux x86_64 is packaged. macOS arm64 is queued and unverified.
-* The bundle has TaintLock's `LICENSE` but no notices for the Rust crates compiled into
-  the binary. Add them before publishing a binary.
 * The bundled `README.md` is the repository's own file, so its relative links do not
   resolve inside the bundle.

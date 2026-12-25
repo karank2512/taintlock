@@ -26,8 +26,8 @@ import tempfile
 import time
 from pathlib import Path
 
-BUNDLE_FILES = {"taintlock", "LICENSE", "README.md", "install.sh", "uninstall.sh",
-                "BUNDLE-INFO", "SHA256SUMS"}
+BUNDLE_FILES = {"taintlock", "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md", "install.sh",
+                "uninstall.sh", "BUNDLE-INFO", "SHA256SUMS"}
 LEDGER = "mock-sink-ledger.jsonl"
 PENDING_ID = re.compile(r"pend_[0-9a-f]{32}")
 
