@@ -1,0 +1,84 @@
+# One MCP tool, two origins: reading the team handbook keeps the session clean, while reading
+# an external issue through the same tool marks it untrusted.
+#
+# The decision uses the origin the MCP server reports in protocol metadata, never the document
+# text. For `tools/call` the server must return the origin as a string:
+#
+#   "result": { "content": [...], "_meta": { "taintlock_origin": "docs://handbook/style" } }
+#
+# Most MCP servers do not send this field today. Without it, every read covered by a rule is
+# untrusted. A `trusted` rule trusts the pinned server to report origins honestly, so do not
+# write one for a server that copies `_meta` from remote content.
+#
+# Copy to your project root as `taintlock.yaml`, then run
+# `taintlock validate --config taintlock.yaml`.
+version: 1
+
+profile:
+  name: mcp-resource-rules
+  auth_mode: api-key
+
+egress:
+  intercept_hosts:
+    - api.github.com
+  tunnel_hosts: []
+  llm_hosts: []
+
+secrets: []
+
+taint:
+  on_untrusted_read:
+    external_write: prompt
+    mcp_external_write: prompt
+    mcp_exec: deny
+    shell_network_write: prompt
+  trusted_read_hosts: []
+
+sandbox:
+  workspace: "."
+  # See minimal-local-dev.yaml: entries inside the workspace are enforced on macOS only.
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - taintlock.yaml
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
+
+mcp_servers:
+  # Hypothetical server: replace the name, command and tools with your own.
+  - name: docs
+    command: ["python3", "tools/docs_server.py"]
+    require_lock: true
+    default_source: untrusted
+    default_sink: none
+    tools:
+      read_document: { source: untrusted, sink: local_read }
+    resource_rules:
+      - id: handbook
+        origin: "docs://handbook/"            # trailing slash: everything below it
+        source: trusted
+        tools: [read_document]                # tools/call, using _meta.taintlock_origin
+        resources_read: true                  # resources/read, using the requested/returned URIs
+      - id: external-issues
+        origin: "issues://external/"
+        source: untrusted
+        tools: [read_document]
+        resources_read: true
+      # The longest matching origin wins, so one page can be excluded from a trusted tree.
+      - id: handbook-guestbook
+        origin: "docs://handbook/guestbook"   # no trailing slash: this URI only
+        source: untrusted
+        tools: [read_document]
+        resources_read: true
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true

@@ -1,0 +1,64 @@
+# Minimal policy for supervising local commands in one project.
+#
+# Copy this file to your project root as `taintlock.yaml`. Relative paths, including
+# `workspace: "."`, resolve against the directory that holds the policy file.
+#
+#   taintlock validate --config taintlock.yaml
+#   taintlock run --enable-shims -- sh -c 'ls'
+#
+# No secret is vaulted, so `run` works without a keychain entry. `taintlock init` writes
+# policies that do need one.
+version: 1
+
+profile:
+  name: minimal-local-dev
+  auth_mode: api-key
+
+egress:
+  # Exact hostnames only; wildcards are rejected. Proxied requests to any other host get 403.
+  # Traffic to these hosts is inspected, and a GET response counts as an untrusted read.
+  intercept_hosts:
+    - api.github.com
+  # Opaque TLS. Traffic is neither inspected nor recorded, so list only what a build needs:
+  #   - index.crates.io
+  #   - static.crates.io
+  #   - registry.npmjs.org
+  tunnel_hosts: []
+  llm_hosts: []
+
+secrets: []
+
+taint:
+  # What happens to outbound actions AFTER the session has recorded an untrusted read.
+  # Only `prompt` and `deny` are valid; `allow` is rejected.
+  on_untrusted_read:
+    external_write: prompt        # HTTP writes such as POST through the proxy
+    mcp_external_write: deny      # MCP tools with `sink: external_write`
+    mcp_exec: deny                # MCP tools with `sink: exec`
+    shell_network_write: prompt   # git push, gh writes and ssh; needs --enable-shims
+  trusted_read_hosts: []
+
+sandbox:
+  workspace: "."
+  # Enforced by Seatbelt on macOS. On Linux, Landlock grants the whole workspace, so `.env`,
+  # `.git/hooks` and `taintlock.yaml` below stay readable and writable to the command.
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - taintlock.yaml
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
+
+mcp_servers: []
+
+audit:
+  path: .taintlock/audit.jsonl    # add `.taintlock/` to .gitignore
+  fail_closed: true               # `false` is rejected

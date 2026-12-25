@@ -1,0 +1,68 @@
+# Strict policy: after an untrusted read, refuse every gated outbound action.
+#
+# `deny` never asks and never creates a pending record, so there is nothing to approve later,
+# even under `--non-interactive hold`. A refused shell command exits 126. Use `prompt` instead
+# if you want to review held actions.
+#
+# Copy to your project root as `taintlock.yaml`, then:
+#
+#   taintlock validate --config taintlock.yaml
+#   taintlock run --enable-shims --non-interactive deny -- <command>
+version: 1
+
+profile:
+  name: strict-shell-deny
+  auth_mode: api-key
+
+egress:
+  intercept_hosts:
+    - api.github.com
+  tunnel_hosts: []
+  llm_hosts: []
+
+secrets: []
+
+taint:
+  on_untrusted_read:
+    external_write: deny
+    mcp_external_write: deny
+    mcp_exec: deny
+    # Covers `git push`, `gh` writes and `ssh`, and only when the session runs with
+    # --enable-shims. The shims are found through PATH: calling /usr/bin/git directly skips
+    # them, and OS confinement is then the only remaining limit.
+    shell_network_write: deny
+  trusted_read_hosts: []
+
+sandbox:
+  workspace: "."
+  # See minimal-local-dev.yaml: entries inside the workspace are enforced on macOS only.
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - taintlock.yaml
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
+
+mcp_servers:
+  # Hypothetical server: replace the name, command and tools with your own.
+  - name: build
+    command: ["node", "tools/build-server.js"]
+    require_lock: true            # tools/list is pinned in taintlock.lock; `false` is rejected
+    default_source: untrusted     # tools not listed below count as untrusted reads
+    default_sink: exec            # and are refused after an untrusted read
+    tools:
+      read_build_log: { source: untrusted, sink: local_read }
+      run_task: { source: trusted, sink: exec }
+      publish_report: { source: trusted, sink: external_write }
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true
