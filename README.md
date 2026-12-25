@@ -209,12 +209,15 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   proof that it influenced the model or caused the action.
 * `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or
   `ws/`. An optional `review-bundle.json` can name `pending_store`, `audit` and
-  `workspace` by paths inside that directory. Records stay bound to their original
-  location, so a moved store is reported as unverified.
+  `workspace` by paths inside that directory. Without `--dir`, `--pending-store` or
+  `--audit`, the current directory is searched the same way. Links that leave the
+  directory are refused, and two different matches for one role are an error, not a guess.
+  Records stay bound to their original location, so a moved store is reported as unverified.
 * `--json` and `--handoff --json` carry `"review_schema_version": 1`.
-* `--handoff` omits file contents, command arguments, URL paths and absolute paths, and
-  redacts secret-like tokens. File, tool and host names remain, and token detection is
-  heuristic, so read it before you share it.
+* `--handoff` omits file contents, command arguments, URLs and paths. Names of files,
+  sources, servers, tools and hosts become labels such as `file-01` or
+  `mcp:source-<hash>`, and the project becomes `project-<hash>`. The hashes are short and
+  unsalted, so someone who already guesses a name can confirm it.
 
 ## Run the Deterministic Three-Scenario Harness Locally
 

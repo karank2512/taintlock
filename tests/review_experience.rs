@@ -637,6 +637,10 @@ async fn handoff_is_redacted_and_carries_no_authority() {
             "--body",
             "taintlock pending",
             "mock-sink",
+            "docs/README.md",
+            "docs.example.test",
+            SOURCE,
+            "demo_notes",
         ] {
             assert!(!out.contains(private), "handoff leaked {private:?}\n{out}");
         }
@@ -646,14 +650,24 @@ async fn handoff_is_redacted_and_carries_no_authority() {
     assert_eq!(v["execution_authority"], "none");
     assert_eq!(v["pending_id"], id.as_str());
     let edits = v["what_changed"]["edited_paths"].to_string();
-    assert!(edits.contains("docs/README.md") && edits.contains("[redacted]"));
+    assert_eq!(
+        edits,
+        r#"[{"change":"modified","path":"file-01"},{"change":"added","path":"file-02"}]"#
+    );
     let needs = &v["still_needs_review"];
     assert_eq!(needs["needed"], true);
     assert_eq!(needs["action"]["operation"], "issue comment");
     assert_eq!(needs["action"]["argument_count"], 5);
-    assert_eq!(needs["observed_sources"][0]["source"], SOURCE);
+    let source = &needs["observed_sources"][0];
+    let alias = format!("mcp:source-{}", &sha256_hex(SOURCE.as_bytes())[..8]);
+    assert_eq!(source["source"], alias.as_str());
+    assert_eq!(source["surface"], "mcp");
+    assert_eq!(source["event_type"], "mcp_untrusted_read");
+    assert_eq!(source["audit_seq"], 1);
+    assert_eq!(source["label"], "UNTRUSTED_READ");
+    assert!(source["timestamp"].is_string());
     assert_eq!(needs["proposal_sha256"].as_str().unwrap().len(), 64);
-    assert!(outputs[1].contains("https://docs.example.test/[path omitted]"));
+    assert!(outputs[1].contains("\"http:source-"));
 
     let store = PendingStore::open(&fx.pending).unwrap();
     let hash = needs["proposal_sha256"].as_str().unwrap();
@@ -855,4 +869,192 @@ fn an_unavailable_ledger_is_never_described_as_no_append() {
     check();
     fs::remove_dir_all(&fx.sink).unwrap();
     check();
+}
+
+/// Forms a leaked name could take in text or JSON.
+fn encodings(name: &str) -> Vec<String> {
+    let json = serde_json::to_string(name).unwrap();
+    let hex = |sep: &str| {
+        let bytes: Vec<String> = name.bytes().map(|b| format!("{sep}{b:02x}")).collect();
+        bytes.concat()
+    };
+    let mut out = vec![
+        name.to_lowercase(),
+        json.trim_matches('"').to_lowercase(),
+        name.escape_default().to_string().to_lowercase(),
+        name.escape_unicode().to_string().to_lowercase(),
+        name.replace(' ', "%20").to_lowercase(),
+        name.replace('/', "\\/").to_lowercase(),
+        hex(""),
+        hex("%"),
+    ];
+    out.extend(name.split(['/', '.', ' ']).map(str::to_lowercase));
+    out.retain(|form| form.len() > 4);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_replaces_every_private_name_and_adds_safe_guidance() {
+    let fx = fixture();
+    let gate = gate(&fx, now());
+    let files = [
+        "zephyrine-merger/acquisition plan.docx",
+        "zephyrine-merger/caf\u{e9}-payroll.csv",
+        "quillon_roadmap.md",
+    ];
+    fs::create_dir(fx.ws.join("zephyrine-merger")).unwrap();
+    for file in files {
+        fs::write(fx.ws.join(file), "fictional\n").unwrap();
+    }
+    let id = session(&fx, Arc::new(gate), "fictional status")
+        .await
+        .unwrap();
+    let sources = [
+        ("mcp_untrusted_read", "acmecorp_crm.fetch_salaries"),
+        ("taint_marked_untrusted", "GET https://wiki.velmont.test/hr"),
+        ("taint_marked_sensitive", "ledgerly-export"),
+    ];
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    for (kind, source) in sources {
+        log(&logger, SESSION, kind, json!({ "source": source }));
+    }
+    for (surface, kind, details) in [
+        (
+            AuditSurface::Mcp,
+            "mcp_sink_denied",
+            json!({"server": "brindle_payouts", "tool": "wire_funds"}),
+        ),
+        // An MCP server may borrow the name of a known tool.
+        (
+            AuditSurface::Mcp,
+            "taint_sink_denied",
+            json!({"target": "gh", "method": "hidden_tool", "path": "issue comment"}),
+        ),
+        (
+            AuditSurface::Http,
+            "egress_denied",
+            json!({"host": "vault.velmont.test", "method": "POST", "path": "/tenant/ninefold"}),
+        ),
+        (
+            AuditSurface::Shell,
+            "taint_sink_denied",
+            json!({"target": "custom-deployer", "method": "ship-it", "path": "ship-it ninefold"}),
+        ),
+        (AuditSurface::Sandbox, "private_event_name", json!({})),
+    ] {
+        logger
+            .lock()
+            .unwrap()
+            .append(AuditEvent {
+                session_id: SESSION.into(),
+                surface,
+                event_type: kind.into(),
+                owasp_tag: OwaspTag::None,
+                decision: AuditDecision::Deny,
+                details,
+                timestamp: None,
+            })
+            .unwrap();
+    }
+    drop(logger);
+
+    let root = fs::canonicalize(&fx.ws).unwrap();
+    let project = format!("project-{}", &sha256_hex(p(&root).as_bytes())[..12]);
+    let item = [
+        "--pending-store",
+        p(&fx.pending),
+        "--audit",
+        p(&fx.audit),
+        "--handoff",
+    ];
+    let audit_only = ["--audit", p(&fx.audit), "--handoff"];
+    let record_only = ["--pending-store", p(&fx.pending), "--handoff"];
+    let mut private: Vec<&str> = files.to_vec();
+    private.extend(sources.map(|(_, source)| source));
+    private.extend([
+        "docs/README.md",
+        SOURCE,
+        SESSION,
+        "brindle_payouts",
+        "wire_funds",
+        "hidden_tool",
+        "vault.velmont.test",
+        "ninefold",
+        "custom-deployer",
+        "ship-it",
+        "private_event_name",
+        "fictional-person",
+        FILE_BODY,
+    ]);
+    // The unmodified review does show these names, so the checks below are not vacuous.
+    let full = json_of(&fx, &item[..4]).to_string();
+    for name in files.iter().chain(&["acmecorp_crm", "brindle_payouts"]) {
+        assert!(full.contains(name), "fixture lost {name:?}");
+    }
+    let clean = |out: &str| {
+        let lower = out.to_lowercase();
+        for form in private.iter().flat_map(|name| encodings(name)) {
+            assert!(!lower.contains(&form), "handoff leaked {form:?}\n{out}");
+        }
+        for command in ["--", "taintlock pending", "taintlock review", "`", p(&root)] {
+            assert!(!out.contains(command), "handoff has {command:?}\n{out}");
+        }
+    };
+    for (args, expected) in [
+        (&item[..], project.as_str()),
+        (&record_only[..], project.as_str()),
+        (&audit_only[..], "project-unknown"),
+    ] {
+        let v = json_of(&fx, args);
+        clean(&v.to_string());
+        assert_eq!(v["project_ref"], expected);
+        let step = v["next_step"].as_str().unwrap();
+        assert!(step.contains("operator"));
+        let screen = text(&fx, args);
+        clean(&screen);
+        assert!(screen.contains(&format!("PROJECT  {expected}\n")));
+        assert!(screen.contains(&format!("Next step\n   {step}\n")));
+    }
+
+    let v = json_of(&fx, &item);
+    assert_eq!(
+        v["what_changed"]["edited_paths"].as_array().unwrap().len(),
+        4
+    );
+    let decisions = v["sessions"][0]["decisions"].as_array().unwrap();
+    let shown: Vec<(&str, &str)> = decisions
+        .iter()
+        .map(|d| {
+            (
+                d["target"].as_str().unwrap(),
+                d["operation"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(shown[0], ("gh", "issue"));
+    assert!(shown[1].0.starts_with("mcp:server-") && shown[1].1.starts_with("tool-"));
+    assert!(shown[2].0.starts_with("mcp:server-") && shown[2].1.starts_with("tool-"));
+    assert!(shown[3].0.starts_with("http:host-") && shown[3].1 == "POST");
+    assert!(shown[4].0.starts_with("target-") && shown[4].1 == "[operation omitted]");
+    assert_eq!(decisions[5]["event_type"], "other_event");
+
+    // The guidance follows the state and never becomes a command.
+    let mut steps = vec![v["next_step"].clone()];
+    let mut step = |expected: &str| {
+        let v = json_of(&fx, &record_only);
+        clean(&v.to_string());
+        clean(&text(&fx, &record_only));
+        assert_eq!(v["status"], expected);
+        assert!(!steps.contains(&v["next_step"]), "{expected}");
+        steps.push(v["next_step"].clone());
+    };
+    let store = PendingStore::open(&fx.pending).unwrap();
+    let hash = v["still_needs_review"]["proposal_sha256"].as_str().unwrap();
+    pending::approve(&store, &id, hash, &op(&fx)).unwrap();
+    step("approved");
+    pending::resume(&store, &id, &op(&fx)).unwrap();
+    step("applied");
+    let proposal = fx.pending.join("records").join(&id).join("proposal.json");
+    fs::write(proposal, "{}").unwrap();
+    step("unknown");
 }

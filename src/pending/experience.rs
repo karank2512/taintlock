@@ -445,12 +445,22 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
     })
 }
 
+/// Stable project label that does not show the path. It is a hash, so someone who already
+/// guesses the exact path can confirm it.
+fn project_ref(root: Option<&str>) -> String {
+    match root.filter(|r| !r.is_empty()) {
+        Some(root) => format!("project-{}", &sha256_hex(root.as_bytes())[..12]),
+        None => "project-unknown".to_string(),
+    }
+}
+
 fn envelope(kind: &str, status: &str, headline: String, answers: Value) -> Value {
     json!({
         "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": "taintlock.review",
         "view": kind, "label": SIMULATED, "simulated": true, "read_only": true,
         "status": status, "headline": headline, "answers": answers,
         "pending_id": null, "session_id": null, "item": null, "provenance": null,
+        "project_ref": project_ref(None),
     })
 }
 
@@ -673,6 +683,11 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
             _ => no_item(&req, &audit, &sessions, store.is_some(), &ids)?,
         }
     };
+    let supplied = workspace.and_then(|w| fs::canonicalize(w).ok());
+    let supplied = supplied.as_ref().map(|w| w.to_string_lossy());
+    v["project_ref"] = json!(project_ref(
+        v["item"]["project"].as_str().or(supplied.as_deref())
+    ));
     v["pending_store"] = json!(match (&store, &req.store) {
         (Some(_), _) => "read",
         (None, Some(_)) => "not found",
@@ -795,77 +810,61 @@ fn no_item(
 // Handoff: built field by field from an allow-list, never by filtering the full review
 // ---------------------------------------------------------------------------------------
 
-fn looks_secret(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    const PREFIXES: [&str; 12] = [
-        "sk-",
-        "sk_",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xox",
-        "npm_",
-        "eyj",
-    ];
-    const WORDS: [&str; 6] = [
-        "bearer", "password", "passwd", "apikey", "api_key", "secret",
-    ];
-    PREFIXES.iter().any(|p| {
-        lower.starts_with(p)
-            || lower.contains(&format!("_{p}"))
-            || lower.contains(&format!("-{p}"))
-            || lower.contains(&format!(".{p}"))
-    }) || WORDS.iter().any(|w| lower.contains(w))
-        || token
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|run| {
-                run.len() >= 32
-                    || (run.len() >= 16
-                        && run.bytes().any(|b| b.is_ascii_digit())
-                        && run.bytes().any(|b| b.is_ascii_alphabetic()))
-            })
-}
-
-fn safe_token(text: &str) -> &str {
-    let plain = !text.is_empty()
-        && text.len() <= 80
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if plain && !looks_secret(text) {
-        text
-    } else {
-        OMITTED
-    }
-}
-
-fn safe_path(path: &str) -> String {
-    if path.starts_with(['/', '~']) {
+/// Opaque stand-in for a private name. Equal names in the same role share one alias.
+fn alias(role: &str, name: &str) -> String {
+    if name.is_empty() {
         return OMITTED.to_string();
     }
-    path.split('/')
-        .map(safe_token)
-        .collect::<Vec<_>>()
-        .join("/")
+    format!("{role}-{}", &sha256_hex(name.as_bytes())[..8])
 }
 
-/// `server.tool` names pass; URLs keep only method, scheme and host.
-fn safe_source(source: &str) -> String {
-    let Some((head, rest)) = source.split_once("://") else {
-        return safe_token(source).to_string();
+fn safe_source(s: &Value) -> String {
+    let source = s["source"].as_str().unwrap_or_default();
+    let role = match s["surface"].as_str() {
+        Some("mcp") => "mcp:source",
+        Some("http") => "http:source",
+        _ if source.contains("://") => "http:source",
+        _ => "source",
     };
-    let (method, scheme) = head.split_once(' ').unwrap_or(("", head));
-    let host = rest.split('/').next().unwrap_or_default();
-    format!(
-        "{} {}://{}/[path omitted]",
-        safe_token(method),
-        safe_token(scheme),
-        safe_token(host)
-    )
+    alias(role, source)
+}
+
+/// Event names TaintLock itself writes for reads and decisions.
+fn safe_event(v: &Value) -> &'static str {
+    const KNOWN: [&str; 21] = [
+        HELD_EVENT_TYPE,
+        "egress_denied",
+        "http_body_too_large",
+        "http_upgrade_denied",
+        "ipc_auth_denied",
+        "mcp_oversized_response_killed",
+        "mcp_rug_pull_killed",
+        "mcp_schema_pin_denied",
+        "mcp_sink_denied",
+        "mcp_untrusted_read",
+        "plaintext_secret_denied",
+        "recorded_in_pending_record",
+        "secret_injection_denied",
+        "taint_clear_denied",
+        "taint_cleared_by_admin",
+        "taint_cleared_by_human",
+        "taint_marked_sensitive",
+        "taint_marked_untrusted",
+        "taint_sink_allowed",
+        "taint_sink_approved_once",
+        "taint_sink_denied",
+    ];
+    KNOWN.into_iter().find(|k| v == k).unwrap_or("other_event")
+}
+
+fn safe_rule(rule: &Value) -> Value {
+    if rule.is_null() {
+        return Value::Null;
+    }
+    json!({
+        "trigger": rule["trigger"], "rule": rule["rule"], "value": rule["value"],
+        "basis": "inferred from the recorded event",
+    })
 }
 
 fn safe_hash(v: &Value) -> &str {
@@ -886,7 +885,11 @@ fn safe_session(v: &Value) -> String {
     let minted = id
         .strip_prefix("sess_")
         .is_some_and(|x| x.len() == 16 && x.bytes().all(|b| b.is_ascii_hexdigit()));
-    if minted { id } else { safe_token(id) }.to_string()
+    if minted {
+        id.to_string()
+    } else {
+        alias("session", id)
+    }
 }
 
 /// Known subcommand words only. Every other argument may carry private text.
@@ -935,9 +938,8 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
         .flatten()
         .map(|s| {
             json!({
-                "surface": s["surface"].as_str().map(safe_token),
-                "source": safe_source(s["source"].as_str().unwrap_or_default()),
-                "event_type": s["event_type"].as_str().map(safe_token),
+                "surface": s["surface"], "source": safe_source(s),
+                "event_type": safe_event(&s["event_type"]),
                 "timestamp": safe_time(&s["timestamp"]), "audit_seq": s["audit_seq"].as_u64(),
                 "label": s["label"].as_str().filter(|l| l.split(", ").all(|x| matches!(x, "UNTRUSTED_READ" | "SENSITIVE_READ"))),
             })
@@ -946,21 +948,66 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
 }
 
 fn safe_decision(d: &Value) -> Value {
+    const HTTP_METHODS: [&str; 9] = [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE",
+    ];
     let surface = d["surface"].as_str().unwrap_or_default();
-    let target = d["target"].as_str().unwrap_or_default();
-    let operation = if surface == "shell" {
-        let args: Vec<&str> = str_at(d, "/path").split_whitespace().collect();
-        safe_operation(target, &args)
-    } else {
-        safe_token(str_at(d, "/method")).to_string()
+    let (target, method) = (str_at(d, "/target"), str_at(d, "/method"));
+    let (target, operation) = match surface {
+        "shell" if SHIMMED_TOOLS.contains(&target) => {
+            // A held event records only the first argument, as the method.
+            let mut args: Vec<&str> = str_at(d, "/path").split_whitespace().collect();
+            if args.is_empty() {
+                args.push(method);
+            }
+            (target.to_string(), safe_operation(target, &args))
+        }
+        "mcp" => (alias("mcp:server", target), alias("tool", method)),
+        "http" => (
+            alias("http:host", target),
+            if HTTP_METHODS.contains(&method) {
+                method.to_string()
+            } else {
+                "[operation omitted]".to_string()
+            },
+        ),
+        _ => (alias("target", target), "[operation omitted]".to_string()),
     };
     json!({
-        "outcome": d["outcome"], "event_type": safe_token(str_at(d, "/event_type")),
-        "surface": surface, "target": safe_token(target), "operation": operation,
+        "outcome": d["outcome"], "event_type": safe_event(&d["event_type"]),
+        "surface": surface, "target": target, "operation": operation,
         "timestamp": safe_time(&d["timestamp"]), "audit_seq": d["audit_seq"],
-        "policy_rule": d["policy_rule"], "observed_source_seqs": d["observed_source_seqs"],
+        "policy_rule": safe_rule(&d["policy_rule"]), "observed_source_seqs": d["observed_source_seqs"],
         "pending_id": d["pending_id"].as_str().filter(|id| is_valid_pending_id(id)),
     })
+}
+
+/// Plain guidance for the reader. It names no command, option or location.
+fn handoff_step(v: &Value) -> &'static str {
+    let item = &v["item"];
+    let status = v["status"].as_str().unwrap_or("unknown");
+    if item.is_null() {
+        return match status {
+            "none" => "Nothing is waiting for a decision here. Check the local changes before treating the task as done.",
+            _ => "Do not rely on this item yet. Ask the operator to find and verify the original record before anyone decides.",
+        };
+    }
+    if ledger_unavailable(item) {
+        return "Ask the operator to restore or verify the mock ledger before relying on any outcome. An open item should not be approved until then; refusing it is safe.";
+    }
+    let blocked = item["next"].as_str().is_some_and(|n| n.starts_with("none"))
+        || item["audit"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("UNVERIFIED"));
+    match status {
+        "pending" | "approved" if blocked => "Ask the operator to resolve the missing evidence first. Until then the item should not be approved or applied; refusing it is safe.",
+        "pending" => "Ask the operator to review the exact proposal and its sources, then approve or refuse it before the window closes.",
+        "approved" => "Ask the operator to either apply the simulated local append or revoke the approval. Approval alone has sent nothing.",
+        "applied" => "Nothing is left to decide. The evidence covers one simulated local append, not external delivery.",
+        "refused" | "cancelled" => "Nothing is left to decide. The local edits were kept; repeat the task only if the action is still wanted.",
+        "expired" | "stale" => "This item can no longer be approved. Review the current local changes and repeat the task if the action is still wanted.",
+        _ => "Do not approve or apply this item. Ask the operator to inspect the original record, because its outcome is unverified.",
+    }
 }
 
 /// Minimal teammate summary. It carries no path to the store and no command to run.
@@ -986,8 +1033,19 @@ pub(crate) fn handoff(v: &Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|e| json!({ "path": safe_path(e["path"].as_str().unwrap_or_default()), "change": e["change"] }))
+        .enumerate()
+        .map(|(i, e)| json!({ "path": format!("file-{:02}", i + 1), "change": e["change"] }))
         .collect();
+    // The detail of a failed check stays with the operator.
+    let unverified = v["view"] == "item" && v["item"].is_null();
+    let (headline, missing) = if unverified {
+        (
+            json!("unknown — unverified: the record did not verify"),
+            json!(["Record integrity: the record did not verify."]),
+        )
+    } else {
+        (v["headline"].clone(), a["missing_evidence"].clone())
+    };
     let sessions: Vec<Value> = v["audit"]["sessions"]
         .as_array()
         .into_iter()
@@ -1006,7 +1064,8 @@ pub(crate) fn handoff(v: &Value) -> Value {
         "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": "taintlock.review-handoff",
         "label": SIMULATED, "simulated": true, "read_only": true, "execution_authority": "none",
         "notice": "Information only. This summary cannot approve, resume or send anything. Decisions belong to the operator who holds the pending store.",
-        "status": v["status"], "headline": v["headline"], "pending_id": v["pending_id"],
+        "project_ref": v["project_ref"], "status": v["status"], "headline": headline,
+        "next_step": handoff_step(v), "pending_id": v["pending_id"],
         "session_id": v["session_id"].as_str().map(|_| safe_session(&v["session_id"])),
         "what_changed": {
             "text": changed["text"], "drift": changed["drift"], "note": changed["note"],
@@ -1018,7 +1077,7 @@ pub(crate) fn handoff(v: &Value) -> Value {
             "action_sha256": needs["action_sha256"].as_str().map(|_| safe_hash(&needs["action_sha256"])),
             "proposal_sha256": needs["proposal_sha256"].as_str().map(|_| safe_hash(&needs["proposal_sha256"])),
             "expires_at": safe_time(&needs["expires_at"]),
-            "policy_rule": v["provenance"]["policy_rule"],
+            "policy_rule": safe_rule(&v["provenance"]["policy_rule"]),
             "observed_sources": safe_sources(&v["provenance"]["observed_sources"]),
             "scope": v["provenance"]["scope"],
         },
@@ -1026,9 +1085,9 @@ pub(crate) fn handoff(v: &Value) -> Value {
             "text": after["text"], "approved_at": after["approved_at"],
             "completion_evidence": after["completion_evidence"],
         },
-        "missing_evidence": a["missing_evidence"], "audit_status": v["audit"]["status"],
+        "missing_evidence": missing, "audit_status": v["audit"]["status"],
         "sessions": sessions,
-        "omitted": "File contents, command arguments, URL paths, absolute paths and secret-like tokens are left out. Names of files, tools and hosts remain; check them before sharing.",
+        "omitted": "File names, file contents, command arguments, URLs, paths, and the names of sources, servers, tools and hosts are left out. Labels such as file-01, source-<hash> and project-<hash> stand in for them; a short hash can confirm a name the reader already guesses.",
     })
 }
 
@@ -1067,7 +1126,7 @@ fn array(v: &Value) -> &[Value] {
 fn push_more(out: &mut Vec<String>, total: usize) {
     if total > MAX_TEXT_ROWS {
         out.push(format!(
-            "   ... {} more (use --json)",
+            "   ... {} more in the JSON output",
             total - MAX_TEXT_ROWS
         ));
     }
@@ -1321,6 +1380,7 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         format!("STATUS   {}", shown(&h["headline"])),
     ];
     let out = &mut out;
+    out.push(format!("PROJECT  {}", shown(&h["project_ref"])));
     if !h["pending_id"].is_null() {
         out.push(format!(
             "ITEM     {} | session {}",
@@ -1390,6 +1450,8 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
     out.push(format!("   {}", shown(&h["after_approval"]["text"])));
     out.push("\nMissing evidence".to_string());
     push_lines(out, &h["missing_evidence"]);
+    out.push("\nNext step".to_string());
+    out.push(format!("   {}", shown(&h["next_step"])));
     out.push(format!(
         "\n{}\n{}",
         shown(&h["notice"]),
