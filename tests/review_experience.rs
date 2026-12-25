@@ -764,3 +764,95 @@ fn discovery_rejects_ambiguity_and_links_that_leave_the_directory() {
     fs::write(&bundle, r#"{"workspace": "escape"}"#).unwrap();
     both_fail("\"workspace\" is missing or outside");
 }
+
+#[test]
+fn an_unavailable_ledger_is_never_described_as_no_append() {
+    let fx = fixture();
+    let g = gate(&fx, now());
+    let (waiting, _) = hold(&g, "sess-one", "one");
+    let (approved, hash) = hold(&g, "sess-one", "two");
+    let (refused, _) = hold(&g, "sess-one", "three");
+    let store = PendingStore::open(&fx.pending).unwrap();
+    pending::approve(&store, &approved, &hash, &op(&fx)).unwrap();
+    pending::refuse(&store, &refused, &op(&fx)).unwrap();
+    let ledger = fx.sink.join(LEDGER_FILE);
+
+    let check = || {
+        for (id, status) in [
+            (&waiting, "pending"),
+            (&approved, "approved"),
+            (&refused, "refused"),
+        ] {
+            let args = ["--pending-store", p(&fx.pending), "--id", id];
+            let v = json_of(&fx, &args);
+            assert_eq!(v["status"], status);
+            assert_eq!(v["item"]["ledger_lines_for_effect"], Value::Null);
+            let a = &v["answers"];
+            assert_eq!(a["after_approval"]["completion_evidence"], false);
+            assert_eq!(
+                a["after_approval"]["outcome"],
+                "UNKNOWN (ledger unavailable)"
+            );
+            let mut agree = vec![
+                v["headline"].to_string(),
+                a["after_approval"]["text"].to_string(),
+                a["missing_evidence"].to_string(),
+            ];
+            if status != "refused" {
+                agree.push(a["needs_review"]["text"].to_string());
+                assert!(a["next_steps"].to_string().contains("pending refuse"));
+            }
+            for text in agree {
+                let text = text.to_lowercase();
+                assert!(text.contains("ledger") && text.contains("cannot be confirmed"));
+            }
+            assert!(a["next_steps"].to_string().contains("verify its ledger"));
+
+            let legacy = |format: &str| {
+                let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+                    .args(["pending", "review", "--pending-store", p(&fx.pending)])
+                    .args(["--id", id, "--format", format])
+                    .env("TMPDIR", &fx.tmp)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let handoff = [&args[..], &["--handoff"]].concat();
+            for out in [
+                v.to_string(),
+                text(&fx, &args),
+                text(&fx, &handoff),
+                json_of(&fx, &handoff).to_string(),
+                legacy("json"),
+                legacy("text"),
+            ] {
+                for wrong in [
+                    "no effect claim",
+                    "receipt exists",
+                    "No simulated append",
+                    "nothing sent",
+                    "never applied",
+                    "Apply it or revoke it",
+                    "was not applied",
+                    "pending resume",
+                    "pending approve",
+                    "no matching local effect",
+                ] {
+                    assert!(!out.contains(wrong), "{status}: {wrong:?} in\n{out}");
+                }
+            }
+        }
+        let list = text(&fx, &["--pending-store", p(&fx.pending), "--list"]);
+        assert_eq!(list.matches("CANNOT be confirmed").count(), 3);
+    };
+    fs::remove_file(&ledger).unwrap();
+    check();
+    fs::create_dir(&ledger).unwrap();
+    check();
+    fs::remove_dir(&ledger).unwrap();
+    fs::write(&ledger, "not json\n").unwrap();
+    check();
+    fs::remove_dir_all(&fx.sink).unwrap();
+    check();
+}

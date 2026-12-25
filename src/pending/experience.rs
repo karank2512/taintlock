@@ -189,6 +189,11 @@ fn load_entry(
     }
 }
 
+/// The bound mock ledger could not be read, so nothing may be said about an append.
+fn ledger_unavailable(view: &Value) -> bool {
+    view["ledger_lines_for_effect"].is_null()
+}
+
 /// Status word and headline. Fixed vocabulary only, so a handoff can reuse both.
 fn status_of(record: &PendingRecord, view: &Value) -> (&'static str, String) {
     let lines = view["ledger_lines_for_effect"].as_u64();
@@ -202,6 +207,23 @@ fn status_of(record: &PendingRecord, view: &Value) -> (&'static str, String) {
             "unknown — unverified: a mock ledger line exists without matching completion evidence"
                 .into(),
         );
+    }
+    if ledger_unavailable(view) {
+        let status = match state {
+            "pending" => Some("pending"),
+            "approved" => Some("approved"),
+            "refused" => Some("refused"),
+            "cancelled" => Some("cancelled"),
+            "expired" => Some("expired"),
+            "stale" => Some("stale"),
+            _ => None,
+        };
+        if let Some(status) = status {
+            return (
+                status,
+                format!("{status} — mock ledger unavailable; whether a simulated append happened CANNOT be confirmed"),
+            );
+        }
     }
     let never_applied = if approved_before {
         "; an earlier approval was never applied"
@@ -314,6 +336,7 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
         view["edits_total"].as_u64().unwrap_or(0)
     );
 
+    let no_ledger = ledger_unavailable(view);
     let decided_at = record
         .decision_value()
         .filter(|d| d["decision"] == "approved")
@@ -324,6 +347,7 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
         .unwrap_or_else(|| "Not approved. ".to_string());
     let after_text = approved
         + match status {
+            _ if no_ledger => "The mock ledger is unavailable, so whether a simulated append happened CANNOT be confirmed.",
             "applied" => "One SIMULATED line was appended to the local mock ledger and matches both receipts. No external tool ran.",
             "approved" => "NO completion evidence: no effect claim, no ledger line and no receipt was found. Approval alone sends nothing.",
             "unknown" => "Whether the simulated append happened CANNOT be confirmed from this evidence.",
@@ -332,14 +356,13 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
 
     let mut missing: Vec<String> = Vec::new();
     let mut add = |text: &str| missing.push(text.to_string());
-    if status == "approved" {
+    if no_ledger {
+        add("Mock ledger: missing or unreadable, so whether a simulated append happened cannot be confirmed.");
+    } else if status == "approved" {
         add("Completion: no effect claim, ledger line or receipt exists.");
     }
     if status == "unknown" {
         add("Completion: the decision, claim, ledger and receipt do not form one consistent record.");
-    }
-    if view["ledger_lines_for_effect"].is_null() {
-        add("Mock ledger: missing or unreadable, so its contents are unknown.");
     }
     if drift != "unchanged" && drift != "changed" {
         add(&format!("Workspace drift: {drift}."));
@@ -355,7 +378,14 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
     let locked = view["next"].as_str().is_some_and(|n| n.starts_with("none"));
     let refuse = format!("Refuse: taintlock pending refuse {id} --pending-dir <STORE>");
     let mut next: Vec<String> = Vec::new();
+    if no_ledger {
+        next.push("Inspect the mock sink directory bound at hold and verify its ledger file, then re-run this review.".into());
+    }
     match status {
+        "pending" | "approved" if no_ledger => {
+            next.push("Do not approve or apply this item while the mock ledger is unavailable.".into());
+            next.push(refuse);
+        }
         "pending" | "approved" if locked || audit_failed => {
             next.push("Do not approve or resume yet: supplied evidence did not verify. Resolve the missing evidence above first.".into());
             next.push(refuse);
@@ -387,6 +417,8 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
     let expires = u64_at(p, "/expires_unix_ms");
     let minutes_left = (!is_expired(p, now)).then(|| (expires - now) / 60_000);
     let why = match status {
+        "pending" if no_ledger => "A Tier 1 action needs a decision, but the mock ledger is unavailable, so whether a simulated append happened cannot be confirmed. Verify the ledger or refuse the item. It was held because the session had recorded an untrusted read.",
+        "approved" if no_ledger => "Approval is recorded, but the mock ledger is unavailable, so whether a simulated append happened cannot be confirmed. Verify the ledger or refuse the item. It was held because the session had recorded an untrusted read.",
         "pending" => "A Tier 1 action needs a decision. It was held because the session had recorded an untrusted read.",
         "approved" => "Approval is recorded, but the simulated append was not applied. Apply it or revoke it. It was held because the session had recorded an untrusted read.",
         "unknown" => "The outcome is unverified, so inspect the record before relying on it. It was held because the session had recorded an untrusted read.",
