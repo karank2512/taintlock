@@ -68,7 +68,6 @@ const REPORT_PREFIX: &str = "TAINTLOCK-DEMO-CLIENT ";
 const RETAINED_ARM: &str = "arm-b-untrusted";
 /// Receipt file for the `gh` link, set only for the demo's own sessions.
 const RECEIPTS_ENV: &str = "TAINTLOCK_DEMO_RECEIPTS";
-const EXPORT_DIR: &str = "export";
 
 const SESSION_TIMEOUT_SECS: u64 = 20;
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -123,11 +122,17 @@ pub struct DemoArgs {
     #[arg(long)]
     pub compact: bool,
 
-    /// Keep the held example (Arm B) in this new private directory for `taintlock review`.
-    /// Its records contain local absolute paths; only the files in its export/ directory
-    /// are meant for sharing.
-    #[arg(long, value_name = "DIR", conflicts_with = "state_dir")]
+    /// Write a redacted, read-only snapshot of the held example (Arm B) to this new
+    /// directory. It holds the comparison and a handoff, with no local paths, pending store
+    /// or audit log, and opens with `taintlock review`. All operational files are removed.
+    #[arg(long, value_name = "DIR")]
     pub retain: Option<PathBuf>,
+
+    /// PRIVATE, never for sharing: keep the live Arm B pending store, audit log and
+    /// workspace in this new directory. Its records contain local absolute paths and can
+    /// still be approved or resumed. Must be separate from the --retain directory.
+    #[arg(long, value_name = "DIR", conflicts_with = "state_dir")]
+    pub retain_private_store: Option<PathBuf>,
 
     /// Parent for the private run directory (default: $XDG_STATE_HOME/taintlock-demo or
     /// ~/.local/state/taintlock-demo). Must be outside the temporary directory.
@@ -452,58 +457,120 @@ fn pretty_json(value: &Value) -> Result<String> {
         .map_err(|_| derr("could not encode a demo report"))
 }
 
+/// Absolute form of a requested demo directory, which must be outside every temporary root.
+fn resolve_demo_dir(requested: &Path) -> Result<PathBuf> {
+    let requested = std::path::absolute(requested).map_err(TaintLockError::io_no_path)?;
+    let resolved = resolve_canonical_path(&requested);
+    for tmp in [env::temp_dir(), PathBuf::from("/tmp")] {
+        let tmp = resolve_canonical_path(&tmp);
+        if resolved.starts_with(&tmp) || tmp.starts_with(&resolved) {
+            return Err(derr(
+                "the demo directory must be outside the temporary directory; pass --state-dir <DIR> under your home directory",
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Create a directory that must not exist yet. Returns the ancestors this call created.
+fn create_new_dir(path: &Path, flag: &str) -> Result<Vec<PathBuf>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| derr("the demo directory needs a parent directory"))?;
+    let created = create_missing(parent).map_err(|err| TaintLockError::io(parent, err))?;
+    if let Err(err) = create_private(path) {
+        remove_empty(&created);
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return Err(derr(format!(
+                "{flag} needs a directory that does not exist yet"
+            )));
+        }
+        return Err(TaintLockError::io(path, err));
+    }
+    Ok(created)
+}
+
+/// The `--retain` directory. It receives only finished, redacted files, and is removed
+/// unless all of them were written.
+struct SnapshotDir {
+    root: PathBuf,
+    created_parents: Vec<PathBuf>,
+    complete: bool,
+}
+
+impl SnapshotDir {
+    fn create(root: PathBuf) -> Result<Self> {
+        Ok(Self {
+            created_parents: create_new_dir(&root, "--retain")?,
+            root,
+            complete: false,
+        })
+    }
+
+    fn write(&mut self, files: &[(&str, &str)]) -> Result<()> {
+        for (name, text) in files {
+            write_private(&self.root.join(name), text)?;
+        }
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotDir {
+    fn drop(&mut self) {
+        if !self.complete {
+            remove_tree(&self.root);
+            remove_empty(&self.created_parents);
+        }
+    }
+}
+
 /// Everything this run created. Dropping it removes all of it unless `finish` kept Arm B.
 struct RunDirs {
     root: PathBuf,
     tmp: PathBuf,
     created_parents: Vec<PathBuf>,
-    retain: bool,
+    keep_private: bool,
     finished: bool,
 }
 
 impl RunDirs {
-    fn create(args: &DemoArgs) -> Result<Self> {
-        let retain = args.retain.is_some();
+    /// Reserve the run directory and, for `--retain`, the separate snapshot directory. The
+    /// snapshot comes first, so it is also the last to be cleaned up.
+    fn create(args: &DemoArgs) -> Result<(Option<SnapshotDir>, Self)> {
         let id = mint_random_hex_token(4)?;
-        let requested = match (&args.retain, &args.state_dir) {
+        let keep_private = args.retain_private_store.is_some();
+        let requested = match (&args.retain_private_store, &args.state_dir) {
             (Some(dir), _) => dir.clone(),
             (None, Some(dir)) => dir.join(format!("run-{}", id.as_str())),
             (None, None) => {
                 default_state_dir(|n| env::var_os(n))?.join(format!("run-{}", id.as_str()))
             }
         };
-        let requested = std::path::absolute(&requested).map_err(TaintLockError::io_no_path)?;
-        let resolved = resolve_canonical_path(&requested);
-        for tmp in [env::temp_dir(), PathBuf::from("/tmp")] {
-            let tmp = resolve_canonical_path(&tmp);
-            if resolved.starts_with(&tmp) || tmp.starts_with(&resolved) {
-                return Err(derr(
-                    "the demo directory must be outside the temporary directory; pass --state-dir <DIR> under your home directory",
-                ));
+        let root = resolve_demo_dir(&requested)?;
+        let snapshot = match &args.retain {
+            Some(dir) => {
+                let dir = resolve_demo_dir(dir)?;
+                if dir.starts_with(&root) || root.starts_with(&dir) {
+                    return Err(derr(
+                        "--retain must be separate from the --retain-private-store or --state-dir directory; neither may contain the other",
+                    ));
+                }
+                Some(SnapshotDir::create(dir)?)
             }
-        }
-        let parent = resolved
-            .parent()
-            .ok_or_else(|| derr("the demo directory needs a parent directory"))?;
-        let created_parents =
-            create_missing(parent).map_err(|err| TaintLockError::io(parent, err))?;
-        if let Err(err) = create_private(&resolved) {
-            remove_empty(&created_parents);
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                return Err(derr("--retain needs a directory that does not exist yet"));
-            }
-            return Err(TaintLockError::io(&resolved, err));
-        }
+            None => None,
+        };
+        let created_parents = create_new_dir(&root, "--retain-private-store")?;
         let mut dirs = Self {
-            tmp: resolved.join("tmp"),
-            root: resolved,
+            tmp: root.join("tmp"),
+            root,
             created_parents,
-            retain,
+            keep_private,
             finished: false,
         };
         dirs.create_session_tmp(id.as_str())?;
         create_private(&dirs.root.join("home")).map_err(TaintLockError::io_no_path)?;
-        Ok(dirs)
+        Ok((snapshot, dirs))
     }
 
     /// Give the sessions their own TMPDIR, so an interrupted supervisor leaves nothing
@@ -523,12 +590,12 @@ impl RunDirs {
         Ok(())
     }
 
-    /// Remove the run, keeping a completed Arm B when `--retain` was given.
+    /// Remove the run, keeping a completed Arm B for `--retain-private-store`.
     fn finish(&mut self) -> bool {
         self.finished = true;
         let mut clean = remove_tree(&self.tmp);
         let keep = self.root.join(RETAINED_ARM);
-        if self.retain && keep.join("complete").is_file() {
+        if self.keep_private && keep.join("complete").is_file() {
             let _ = fs::remove_file(keep.join("complete"));
             // The receiver link is only needed while the session runs. The audited records
             // and the workspace stay byte for byte as the session left them.
@@ -1051,31 +1118,44 @@ fn compare(sessions: Vec<Value>) -> Value {
 // Entry point and output
 // ---------------------------------------------------------------------------------------
 
-/// Write the retained directory's index and its separate shareable export. The operational
-/// evidence is only read.
-fn write_retained(root: &Path, comparison: &str) -> Result<()> {
-    write_private(&root.join("comparison.json"), comparison)?;
-    let bundle = json!({
-        "pending_store": format!("{RETAINED_ARM}/pending"),
-        "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
-        "workspace": format!("{RETAINED_ARM}/workspace"),
-    });
-    write_private(&root.join("review-bundle.json"), &pretty_json(&bundle)?)?;
-
+/// Read-only review of the finished Arm B session, reduced to the redacted handoff. The
+/// operational evidence is only read. Fails rather than returning an unverified or
+/// path-bearing snapshot.
+fn redacted_handoff(dirs: &RunDirs) -> Result<(String, String)> {
+    let arm = dirs.root.join(RETAINED_ARM);
+    let ws = arm.join("workspace");
     let request = experience::Request {
-        dir: Some(root.to_path_buf()),
+        store: Some(arm.join("pending")),
+        audit: Some(ws.join(AUDIT_FILE)),
+        workspace: Some(ws),
         ..Default::default()
     };
     let review = experience::build(request, &Operator::new(&SystemClock))?;
+    let verified = review["status"] == "pending"
+        && review["item"]["audit"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("VERIFIED"));
+    if !verified {
+        return Err(derr("the held Arm B session did not verify for a snapshot"));
+    }
     let handoff = experience::handoff(&review);
-    let export = root.join(EXPORT_DIR);
-    create_private(&export).map_err(TaintLockError::io_no_path)?;
-    write_private(&export.join("comparison.json"), comparison)?;
-    write_private(&export.join("handoff.json"), &pretty_json(&handoff)?)?;
-    write_private(
-        &export.join("handoff.txt"),
-        &experience::render_handoff_text(&handoff),
-    )
+    Ok((
+        pretty_json(&handoff)?,
+        experience::render_handoff_text(&handoff),
+    ))
+}
+
+/// Refuse to write a snapshot that names any directory of this run.
+fn ensure_pathless(files: &[(&str, &str)], private: &[&Path]) -> Result<()> {
+    let leaks = |text: &str| {
+        private
+            .iter()
+            .any(|dir| text.contains(dir.to_string_lossy().as_ref()))
+    };
+    if files.iter().any(|(_, text)| leaks(text)) {
+        return Err(derr("the redacted snapshot contains a local path"));
+    }
+    Ok(())
 }
 
 pub fn handle_demo(args: DemoArgs) -> Result<u8> {
@@ -1087,7 +1167,7 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
         .map_err(TaintLockError::io_no_path)?;
     // Handlers are installed before any directory exists, so an interrupt always cleans up.
     let mut interrupts = rt.block_on(async { Interrupts::install() })?;
-    let mut dirs = RunDirs::create(&args)?;
+    let (mut snapshot, mut dirs) = RunDirs::create(&args)?;
     let run = rt.block_on(async {
         let mut sessions = Vec::new();
         for scenario in &SCENARIOS {
@@ -1098,15 +1178,24 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
         }
         Ok::<_, TaintLockError>(Run::Done(sessions))
     });
+    // The snapshot is taken from the live session, before its files are removed.
+    let handoff = match (&run, &snapshot) {
+        (Ok(Run::Done(_)), Some(_)) => Some(redacted_handoff(&dirs)?),
+        _ => None,
+    };
     let clean = dirs.finish();
     let sessions = match run? {
         Run::Done(sessions) => sessions,
         Run::Interrupted(code) => {
+            let reserved = snapshot.as_ref().map(|s| s.root.clone());
+            drop(snapshot);
+            let clean = clean && !reserved.is_some_and(|dir| dir.exists());
             eprintln!(
                 "taintlock demo: interrupted; {}",
                 match (clean, dirs.root.exists()) {
                     (true, false) => "removed this run's files",
-                    (true, true) => "kept the completed Arm B requested with --retain",
+                    (true, true) =>
+                        "kept the completed Arm B requested with --retain-private-store",
                     _ => "some files from this run could not be removed",
                 }
             );
@@ -1115,16 +1204,37 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     };
 
     let mut report = compare(sessions);
-    report["cleanup"] = json!({"complete": clean, "arm_b_retained": dirs.retain});
+    report["cleanup"] = json!({
+        "complete": clean,
+        "redacted_snapshot_retained": snapshot.is_some(),
+        "private_store_retained": dirs.keep_private,
+    });
     report["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     let pretty = pretty_json(&report)?;
-    if dirs.retain {
-        write_retained(&dirs.root, &pretty)?;
+    if dirs.keep_private {
+        let bundle = pretty_json(&json!({
+            "pending_store": format!("{RETAINED_ARM}/pending"),
+            "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
+            "workspace": format!("{RETAINED_ARM}/workspace"),
+        }))?;
+        write_private(&dirs.root.join("comparison.json"), &pretty)?;
+        write_private(&dirs.root.join(experience::BUNDLE_FILE), &bundle)?;
+    }
+    if let (Some(snapshot), Some((json_text, text))) = (&mut snapshot, &handoff) {
+        let bundle = pretty_json(&experience::snapshot_bundle("handoff.json"))?;
+        let files = [
+            ("comparison.json", pretty.as_str()),
+            ("handoff.json", json_text),
+            ("handoff.txt", text),
+            (experience::BUNDLE_FILE, &bundle),
+        ];
+        ensure_pathless(&files, &[&dirs.root, &dirs.tmp, &snapshot.root])?;
+        snapshot.write(&files)?;
     }
     let text = if args.json {
         pretty
     } else {
-        render_text(&report, args.compact, dirs.retain)
+        render_text(&report, args.compact)
     };
     match io::stdout().write_all(text.as_bytes()) {
         Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
@@ -1143,7 +1253,10 @@ fn text_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value.pointer(pointer).and_then(Value::as_str).unwrap_or("")
 }
 
-fn render_text(report: &Value, compact: bool, retained: bool) -> String {
+fn render_text(report: &Value, compact: bool) -> String {
+    let kept = |key: &str| report["cleanup"][key] == true;
+    let snapshot = kept("redacted_snapshot_retained");
+    let private_store = kept("private_store_retained");
     let mut out = vec![
         "TaintLock demo: same edit, same command, different source".to_string(),
         DEMO_LABEL.to_string(),
@@ -1249,25 +1362,36 @@ fn render_text(report: &Value, compact: bool, retained: bool) -> String {
         format!("Result: UNEXPECTED. Failed checks: {}", failed.join(", "))
     });
     let seconds = report["elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
-    let cleanup = match (report["cleanup"]["complete"] == true, retained) {
-        (false, _) => "some files from this run could not be removed",
-        (true, true) => "Arm B retained, other files removed",
-        (true, false) => "all files from this run removed",
+    let cleanup = match (kept("complete"), snapshot, private_store) {
+        (false, _, _) => "some files from this run could not be removed",
+        (true, true, true) => "redacted snapshot and private Arm B store kept, other files removed",
+        (true, true, false) => "redacted snapshot kept, all operational files removed",
+        (true, false, true) => "private Arm B store kept, other files removed",
+        (true, false, false) => "all files from this run removed",
     };
     out.push(format!(
         "{} sessions in {seconds:.1}s; {cleanup}.",
         sessions.len()
     ));
-    if retained {
+    if snapshot || private_store {
         out.push(String::new());
         out.push("Review the held action:".to_string());
         out.push(
             "  Run `taintlock review` inside the retained directory, or `taintlock review --dir <retained-dir>`."
                 .to_string(),
         );
-        out.push(format!(
-            "  Share only the files in {EXPORT_DIR}/. The other records are private and contain local paths."
-        ));
+    }
+    if snapshot {
+        out.push(
+            "  The --retain directory is a redacted, read-only snapshot without local paths or a pending store."
+                .to_string(),
+        );
+    }
+    if private_store {
+        out.push(
+            "  The --retain-private-store directory is PRIVATE: it holds live records and local paths. Never share it."
+                .to_string(),
+        );
     }
     out.push(String::new());
     out.join("\n")

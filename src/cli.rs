@@ -355,6 +355,7 @@ pub struct ReviewArgs {
     /// Directory holding a retained run. Finds `pending/` (or `pending-store/`),
     /// `audit.jsonl` and `workspace/` (or `ws/`), or the relative paths named by an optional
     /// `review-bundle.json` (`pending_store`, `audit`, `workspace`). Explicit flags win.
+    /// Also opens the redacted, read-only snapshot written by `taintlock demo --retain`.
     /// Without --dir, --pending-store or --audit, the current directory is searched.
     #[arg(long)]
     pub dir: Option<PathBuf>,

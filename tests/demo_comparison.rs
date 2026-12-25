@@ -261,19 +261,14 @@ fn observed_source_changes_the_decision_and_everything_is_removed() {
 }
 
 #[test]
-fn retained_arm_b_opens_in_a_fresh_review_process() {
+fn private_store_opens_in_a_fresh_review_process() {
     let fx = fixture();
     let keep = fx.path("kept");
     let keep_arg = keep.to_str().unwrap();
-    let report = fx.json(&["demo", "--json", "--retain", keep_arg]);
+    let report = fx.json(&["demo", "--json", "--retain-private-store", keep_arg]);
     assert_eq!(
         names(&keep),
-        [
-            "arm-b-untrusted",
-            "comparison.json",
-            "export",
-            "review-bundle.json"
-        ]
+        ["arm-b-untrusted", "comparison.json", "review-bundle.json"]
     );
     assert_eq!(
         names(&keep.join("arm-b-untrusted")),
@@ -305,33 +300,6 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
         !saved.contains(fx.state.path().to_str().unwrap()),
         "no local paths"
     );
-
-    // The export is a separate copy for sharing: no path, pointer, private name or script.
-    let export = keep.join("export");
-    assert_eq!(
-        names(&export),
-        ["comparison.json", "handoff.json", "handoff.txt"]
-    );
-    let exported = |name: &str| fs::read_to_string(export.join(name)).unwrap();
-    assert_eq!(exported("comparison.json"), saved);
-    let state = fx.state.path().to_str().unwrap();
-    for name in names(&export) {
-        let text = exported(&name);
-        for private in [state, "arm-b-untrusted/", "/workspace", "mock-bin", "#!/"] {
-            assert!(!text.contains(private), "{private:?} in {name}");
-        }
-    }
-    for name in ["handoff.json", "handoff.txt"] {
-        let text = exported(name);
-        assert!(text.contains("project-") && !text.contains("project-unknown"));
-        for private in ["README.md", "demo_notes", "read_external_issue", "--"] {
-            assert!(!text.contains(private), "{private:?} in {name}");
-        }
-    }
-    let handoff: Value = serde_json::from_str(&exported("handoff.json")).unwrap();
-    assert_eq!(handoff["kind"], "taintlock.review-handoff");
-    assert_eq!(handoff["status"], "pending");
-    assert!(handoff["next_step"].is_string());
 
     // Check the files themselves, not only the report.
     let arm = keep.join("arm-b-untrusted");
@@ -405,13 +373,201 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     assert!(verify.status.success());
 
     // An existing directory is never reused or changed.
-    let again = fx.run(&["demo", "--retain", keep_arg]);
+    let again = fx.run(&["demo", "--retain-private-store", keep_arg]);
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("does not exist yet"));
     assert_eq!(
         fs::read_to_string(keep.join("comparison.json")).unwrap(),
         saved
     );
+}
+
+/// Every regular file below `root` with its bytes and modification time.
+fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    tree(root)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            (path.clone(), fs::read(&path).unwrap(), modified)
+        })
+        .collect()
+}
+
+#[test]
+fn retained_snapshot_is_redacted_and_still_opens_as_a_review() {
+    let fx = fixture();
+    let keep = fx.path("CANARY-private-location");
+    let keep_arg = keep.to_str().unwrap();
+    let out = fx.run(&["demo", "--json", "--retain", keep_arg]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["cleanup"]["complete"], true);
+    assert_eq!(report["cleanup"]["redacted_snapshot_retained"], true);
+    assert_eq!(report["cleanup"]["private_store_retained"], false);
+
+    // Only the four documented files, private and not executable. Nothing else survives.
+    let files = [
+        "comparison.json",
+        "handoff.json",
+        "handoff.txt",
+        "review-bundle.json",
+    ];
+    assert_eq!(names(&keep), files);
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&keep), 0o700);
+    assert!(names(&fx.path("home")).is_empty() && names(fx.tmp.path()).is_empty());
+    assert_eq!(
+        names(fx.state.path()),
+        ["CANARY-private-location", "home", "user-bin"]
+    );
+    let read = |name: &str| fs::read_to_string(keep.join(name)).unwrap();
+    let state = fx.state.path().to_str().unwrap();
+    let tmp = fx.tmp.path().to_str().unwrap();
+    for name in files {
+        let path = keep.join(name);
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(mode(&path), 0o600);
+        for private in [
+            "CANARY",
+            state,
+            tmp,
+            "/home/",
+            "taintlock-demo/run-",
+            "arm-b-untrusted/",
+            "/workspace",
+            "mock-bin",
+            "#!/",
+        ] {
+            assert!(!read(name).contains(private), "{private:?} in {name}");
+        }
+    }
+    assert!(!stdout.contains("CANARY") && !stdout.contains(state) && out.stderr.is_empty());
+    assert_eq!(read("comparison.json"), stdout);
+    for name in ["handoff.json", "handoff.txt"] {
+        let text = read(name);
+        assert!(text.contains("project-") && !text.contains("project-unknown"));
+        assert!(text.contains("comment on a GitHub issue"));
+        for private in ["README.md", "demo_notes", "read_external_issue", "--"] {
+            assert!(!text.contains(private), "{private:?} in {name}");
+        }
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&read("review-bundle.json")).unwrap(),
+        json!({"mode": "redacted_snapshot", "handoff": "handoff.json"})
+    );
+
+    // It opens with --dir, from inside, and from a moved copy, without writing anything.
+    let id = session(&report, "arm-b-untrusted")["pending"]["pending_id"].clone();
+    let before = contents(&keep);
+    let moved = fx.path("moved");
+    fs::create_dir(&moved).unwrap();
+    for name in files {
+        fs::copy(keep.join(name), moved.join(name)).unwrap();
+    }
+    let review = |dir: &Path, bare: bool, extra: &[&str]| {
+        let mut cmd = fx.taintlock();
+        cmd.arg("review");
+        if bare {
+            cmd.current_dir(dir);
+        } else {
+            cmd.arg("--dir").arg(dir);
+        }
+        let out = cmd.args(extra).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("no local pending store"), "{text}");
+        assert!(!text.contains("CANARY") && !text.contains(state));
+        text
+    };
+    let mut seen = Vec::new();
+    for (dir, bare) in [(&keep, false), (&keep, true), (&moved, false)] {
+        let v: Value = serde_json::from_str(&review(dir, bare, &["--json"])).unwrap();
+        assert_eq!(v["kind"], "taintlock.review");
+        assert_eq!(v["view"], "redacted_snapshot");
+        assert_eq!(v["read_only"], true);
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["pending_id"], id);
+        assert_eq!(v["answers"]["needs_review"]["needed"], true);
+        assert_eq!(v["answers"]["what_changed"]["edits_total"], 1);
+        assert_eq!(v["answers"]["after_approval"]["completion_evidence"], false);
+        let screen = review(dir, bare, &[]);
+        assert!(screen.contains("STATUS   pending") && screen.contains(id.as_str().unwrap()));
+        assert!(screen.contains("comment on a GitHub issue"));
+        assert_eq!(review(dir, bare, &["--handoff"]), screen);
+        let handoff: Value =
+            serde_json::from_str(&review(dir, bare, &["--handoff", "--json"])).unwrap();
+        assert_eq!(handoff["kind"], "taintlock.review-handoff");
+        assert_eq!(handoff["execution_authority"], "none");
+        seen.push((v, screen, handoff));
+    }
+    assert!(seen.iter().all(|s| s == &seen[0]));
+    assert_eq!(contents(&keep), before);
+    assert_eq!(names(&keep), files);
+
+    // It is not a store, so nothing can be decided from it.
+    let list = fx.run(&["pending", "list", "--pending-dir", keep_arg]);
+    assert!(!list.status.success());
+    // An existing directory is never reused or changed.
+    let again = fx.run(&["demo", "--retain", keep_arg]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("does not exist yet"));
+    assert_eq!(contents(&keep), before);
+}
+
+#[test]
+fn snapshot_and_private_store_stay_separate() {
+    let fx = fixture();
+    let (a, b) = (fx.path("shared"), fx.path("private"));
+    let inside = a.join("nested");
+    for (retain, private) in [(&a, &a), (&inside, &a), (&a, &inside)] {
+        let out = fx.run(&[
+            "demo",
+            "--retain",
+            retain.to_str().unwrap(),
+            "--retain-private-store",
+            private.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("must be separate"));
+        fx.assert_untouched();
+    }
+    let report = fx.json(&[
+        "demo",
+        "--json",
+        "--retain",
+        a.to_str().unwrap(),
+        "--retain-private-store",
+        b.to_str().unwrap(),
+    ]);
+    assert_eq!(report["cleanup"]["redacted_snapshot_retained"], true);
+    assert_eq!(report["cleanup"]["private_store_retained"], true);
+    assert_eq!(names(&a).len(), 4);
+    assert!(b.join("arm-b-untrusted/pending").is_dir());
+    let id = |dir: &Path| {
+        let v = fx.json(&["review", "--json", "--dir", dir.to_str().unwrap()]);
+        assert_eq!(v["status"], "pending");
+        v["pending_id"].clone()
+    };
+    assert_eq!(id(&a), id(&b));
+    for (path, bytes, _) in contents(&a) {
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains(fx.state.path().to_str().unwrap()),
+            "{}",
+            path.display()
+        );
+    }
+
+    let help = fx.run(&["demo", "--help"]);
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("--retain-private-store") && help.contains("never for sharing"));
 }
 
 #[test]
@@ -441,15 +597,32 @@ fn text_output_is_labelled_in_both_layouts() {
     fx.assert_untouched();
 
     // The retained location is never printed, in either layout.
-    for (name, layout) in [("kept-text", None), ("kept-compact", Some("--compact"))] {
+    for (name, flag, layout, kept) in [
+        (
+            "kept-text",
+            "--retain",
+            None,
+            "redacted snapshot kept, all operational files removed",
+        ),
+        (
+            "kept-compact",
+            "--retain-private-store",
+            Some("--compact"),
+            "private Arm B store kept, other files removed",
+        ),
+    ] {
         let keep = fx.path(name);
-        let mut args = vec!["demo", "--retain", keep.to_str().unwrap()];
+        let mut args = vec!["demo", flag, keep.to_str().unwrap()];
         args.extend(layout);
         let out = fx.run(&args);
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("taintlock review --dir <retained-dir>"));
-        assert!(text.contains("Arm B retained, other files removed"));
+        assert!(text.contains(kept));
+        assert_eq!(
+            text.contains("Never share it"),
+            flag == "--retain-private-store"
+        );
         assert!(!text.contains(fx.state.path().to_str().unwrap()) && !text.contains(name));
         assert!(out.stderr.is_empty());
     }
@@ -459,7 +632,7 @@ fn text_output_is_labelled_in_both_layouts() {
 fn directories_under_the_temporary_root_are_refused() {
     let fx = fixture();
     let inside = fx.tmp.path().join("state");
-    for flag in ["--state-dir", "--retain"] {
+    for flag in ["--state-dir", "--retain", "--retain-private-store"] {
         let out = fx.run(&["demo", flag, inside.to_str().unwrap()]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("outside the temporary directory"));
@@ -499,6 +672,7 @@ fn interrupts_remove_only_this_runs_files() {
         let child = fx
             .taintlock()
             .args(["demo", "--state-dir", state.to_str().unwrap()])
+            .args(["--retain", fx.path("snapshot").to_str().unwrap()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -515,6 +689,7 @@ fn interrupts_remove_only_this_runs_files() {
         assert_eq!(out.status.code(), Some(code));
         assert!(String::from_utf8_lossy(&out.stderr).contains("removed this run's files"));
         assert_eq!(names(&state), ["existing.txt"]);
+        assert!(!fx.path("snapshot").exists());
         assert!(names(fx.tmp.path()).is_empty());
         assert!(!fx.path("user-gh-ran").exists());
     }

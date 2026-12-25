@@ -217,6 +217,11 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   `--audit`, the current directory is searched the same way. Links that leave the
   directory are refused, and two different matches for one role are an error, not a guess.
   Records stay bound to their original location, so a moved store is reported as unverified.
+* `taintlock demo --retain <DIR>` writes a redacted, read-only snapshot: `comparison.json`,
+  `handoff.json`, `handoff.txt` and a `review-bundle.json` with `"mode": "redacted_snapshot"`.
+  `taintlock review --dir <DIR>` shows it, but a snapshot has no pending store or audit log,
+  so nothing in it can be verified or approved. To keep the live records instead, use
+  `--retain-private-store <DIR>`. They contain local absolute paths and are not for sharing.
 * `--json` and `--handoff --json` carry `"review_schema_version": 1`.
 * `--handoff` omits file contents, command arguments, URLs and paths. Names of files,
   sources, servers, tools and hosts become labels such as `file-01` or

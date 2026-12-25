@@ -957,6 +957,70 @@ fn locators_are_discovered_in_a_bundle_and_errors_are_helpful() {
 }
 
 #[test]
+fn a_redacted_snapshot_is_read_as_untrusted_data() {
+    let fx = fixture();
+    let (id, _) = hold(&gate(&fx, now()), "sess-one", "one");
+    let handoff = json_of(&fx, &["--pending-store", p(&fx.pending), "--handoff"]);
+    let dir = fx.root.path().join("shared");
+    fs::create_dir(&dir).unwrap();
+    let write = |name: &str, v: &Value| fs::write(dir.join(name), v.to_string()).unwrap();
+    let bundle = json!({"mode": "redacted_snapshot", "handoff": "handoff.json"});
+    write("review-bundle.json", &bundle);
+    write("handoff.json", &handoff);
+    let args = ["--dir", p(&dir)];
+    let v = json_of(&fx, &args);
+    assert_eq!(v["view"], "redacted_snapshot");
+    assert_eq!(v["pending_id"], id.as_str());
+    let by_id = [&args[..], &["--id", id.as_str()]].concat();
+    assert_eq!(json_of(&fx, &by_id), v);
+    let screen = text(&fx, &args);
+    assert!(
+        screen.contains("SNAPSHOT Read-only redacted snapshot. There is no local pending store")
+    );
+
+    // Options that need local records are refused rather than ignored.
+    let other = format!("pend_{}", "0".repeat(32));
+    for extra in [
+        vec!["--list"],
+        vec!["--workspace", "."],
+        vec!["--id", &other],
+    ] {
+        assert!(fails(&fx, &[&args[..], &extra].concat()).contains("redacted snapshot"));
+    }
+    // Text from the file cannot control the terminal.
+    let mut hostile = handoff.clone();
+    hostile["headline"] = json!("x\u{1b}[2J");
+    hostile["still_needs_review"]["action"]["argument_count"] = json!("\u{9b}2J");
+    write("handoff.json", &hostile);
+    assert!(!text(&fx, &args).contains(['\u{1b}', '\u{9b}']));
+
+    for (key, wrong) in [
+        ("kind", json!("other")),
+        ("review_schema_version", json!(2)),
+        ("execution_authority", json!("operator")),
+        ("simulated", json!(false)),
+    ] {
+        let mut bad = handoff.clone();
+        bad[key] = wrong;
+        write("handoff.json", &bad);
+        assert!(fails(&fx, &args).contains("not a readable TaintLock handoff"));
+    }
+    write("handoff.json", &handoff);
+    for bad in [
+        json!({"mode": "other", "handoff": "handoff.json"}),
+        json!({"mode": "redacted_snapshot", "handoff": "handoff.json", "audit": "a"}),
+    ] {
+        write("review-bundle.json", &bad);
+        assert!(fails(&fx, &args).contains("unsupported"));
+    }
+    write(
+        "review-bundle.json",
+        &json!({"mode": "redacted_snapshot", "handoff": "../home"}),
+    );
+    assert!(fails(&fx, &args).contains("outside --dir"));
+}
+
+#[test]
 fn discovery_rejects_ambiguity_and_links_that_leave_the_directory() {
     use std::os::unix::fs::symlink;
     let fx = fixture();

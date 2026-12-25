@@ -11,11 +11,16 @@ use super::*;
 
 pub(crate) const REVIEW_SCHEMA_VERSION: u64 = 1;
 /// Optional file inside `--dir` naming the retained parts by relative path.
-const BUNDLE_FILE: &str = "review-bundle.json";
+pub(crate) const BUNDLE_FILE: &str = "review-bundle.json";
+/// `mode` of a bundle that holds one redacted handoff and no local records.
+const SNAPSHOT_MODE: &str = "redacted_snapshot";
+const SNAPSHOT_NOTE: &str = "Read-only redacted snapshot. There is no local pending store or audit log here, so nothing can be verified, approved or resumed from it. It shows the state when it was written, not the current state.";
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 const MAX_JSON_SESSIONS: usize = 50;
 const MAX_TEXT_ROWS: usize = 10;
 const MAX_TEXT_SESSIONS: usize = 5;
 const OMITTED: &str = "[redacted]";
+const HANDOFF_KIND: &str = "taintlock.review-handoff";
 
 #[derive(Debug, Default)]
 pub(crate) struct Request {
@@ -32,11 +37,12 @@ pub(crate) struct Request {
 
 impl Request {
     /// Fill locators that were not given explicitly from `--dir`, or from the current
-    /// directory when no locator was given at all. Explicit paths win.
-    fn locate(&mut self) -> Result<()> {
+    /// directory when no locator was given at all. Explicit paths win. Returns the handoff
+    /// when the directory is a redacted snapshot instead of local records.
+    fn locate(&mut self) -> Result<Option<Value>> {
         let implicit = self.dir.is_none() && self.store.is_none() && self.audit.is_none();
         if self.dir.is_none() && !implicit {
-            return Ok(());
+            return Ok(None);
         }
         let (dir, place) = match &self.dir {
             Some(dir) => (dir.clone(), "--dir"),
@@ -47,6 +53,11 @@ impl Request {
             .filter(|d| d.is_dir())
             .ok_or_else(|| perr(format!("{place} is not a readable directory")))?;
         let bundle = Bundle::read(root, place)?;
+        if self.store.is_none() && self.audit.is_none() {
+            if let Some(handoff) = bundle.snapshot()? {
+                return Ok(Some(handoff));
+            }
+        }
         if self.store.is_none() {
             self.store = bundle.find(
                 "pending_store",
@@ -67,7 +78,7 @@ impl Request {
         if self.workspace.is_none() {
             self.workspace = bundle.find("workspace", &["workspace", "ws"], "--workspace")?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -94,6 +105,50 @@ impl Bundle {
                 .ok_or_else(|| perr(format!("{BUNDLE_FILE} in {place} is not a JSON object")))?;
         }
         Ok(bundle)
+    }
+
+    /// The handoff of a redacted snapshot, or `None` for a bundle of local records. The file
+    /// may come from someone else, so only a bounded, contained handoff is accepted.
+    fn snapshot(&self) -> Result<Option<Value>> {
+        let place = self.place;
+        if self.listed["mode"].is_null() {
+            return Ok(None);
+        }
+        let local = ["pending_store", "audit", "workspace"];
+        if self.listed["mode"] != SNAPSHOT_MODE
+            || local.iter().any(|key| !self.listed[*key].is_null())
+        {
+            return Err(perr(format!(
+                "{BUNDLE_FILE} in {place} has an unsupported \"mode\", or mixes a snapshot with local records"
+            )));
+        }
+        let path = self.listed["handoff"]
+            .as_str()
+            .and_then(|rel| self.contained(rel))
+            .ok_or_else(|| {
+                perr(format!(
+                    "{BUNDLE_FILE}: \"handoff\" is missing or outside {place}"
+                ))
+            })?;
+        let small_file =
+            fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SNAPSHOT_BYTES);
+        small_file
+            .then(|| fs::read(&path).ok())
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|h| {
+                h["kind"] == HANDOFF_KIND
+                    && h["review_schema_version"] == REVIEW_SCHEMA_VERSION
+                    && h["simulated"] == true
+                    && h["read_only"] == true
+                    && h["execution_authority"] == "none"
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                perr(format!(
+                    "the handoff named by {BUNDLE_FILE} in {place} is not a readable TaintLock handoff"
+                ))
+            })
     }
 
     /// Canonical path of `rel`, or `None` if it does not resolve strictly inside the root.
@@ -546,9 +601,46 @@ fn attach_audit(v: &mut Value, audit: &AuditLog, sessions: &[&SessionLog], limit
     });
 }
 
+/// Contents of a `review-bundle.json` naming a handoff by relative path.
+pub(crate) fn snapshot_bundle(handoff: &str) -> Value {
+    json!({ "mode": SNAPSHOT_MODE, "handoff": handoff })
+}
+
+/// Present a stored handoff. It is shown as recorded and never treated as local evidence.
+fn snapshot_view(mut handoff: Value, req: &Request) -> Result<Value> {
+    if req.workspace.is_some() || req.list || req.minutes.is_some() {
+        return Err(perr(
+            "a redacted snapshot holds one recorded item and no local records; omit --workspace, --list and --window-minutes",
+        ));
+    }
+    let matches = |wanted: &Option<String>, key: &str| {
+        wanted.as_ref().is_none_or(|w| handoff[key] == w.as_str())
+    };
+    if !matches(&req.id, "pending_id") || !matches(&req.session, "session_id") {
+        return Err(perr("the redacted snapshot holds a different item"));
+    }
+    handoff["snapshot_note"] = json!(SNAPSHOT_NOTE);
+    Ok(json!({
+        "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": "taintlock.review",
+        "view": SNAPSHOT_MODE, "label": SIMULATED, "simulated": true, "read_only": true,
+        "status": handoff["status"], "headline": handoff["headline"],
+        "answers": {
+            "what_changed": handoff["what_changed"], "needs_review": handoff["still_needs_review"],
+            "after_approval": handoff["after_approval"],
+            "missing_evidence": handoff["missing_evidence"], "next_steps": [handoff["next_step"]],
+        },
+        "pending_id": handoff["pending_id"], "session_id": handoff["session_id"],
+        "item": null, "provenance": null, "project_ref": handoff["project_ref"],
+        "pending_store": "none (redacted snapshot)", "snapshot_note": SNAPSHOT_NOTE,
+        "snapshot": handoff,
+    }))
+}
+
 /// Build the whole review. Every input is only read.
 pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
-    req.locate()?;
+    if let Some(handoff) = req.locate()? {
+        return snapshot_view(handoff, &req);
+    }
     let now = op.clock.now_unix_ms();
     let audit = AuditLog::load(req.audit.as_deref());
     if req.store.is_none() && audit.records().is_none() {
@@ -1057,6 +1149,9 @@ fn handoff_step(v: &Value) -> &'static str {
 
 /// Minimal teammate summary. It carries no path to the store and no command to run.
 pub(crate) fn handoff(v: &Value) -> Value {
+    if v["view"] == SNAPSHOT_MODE {
+        return v["snapshot"].clone();
+    }
     let a = &v["answers"];
     let changed = &a["what_changed"];
     let needs = &a["needs_review"];
@@ -1106,7 +1201,7 @@ pub(crate) fn handoff(v: &Value) -> Value {
         })
         .collect();
     json!({
-        "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": "taintlock.review-handoff",
+        "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": HANDOFF_KIND,
         "label": SIMULATED, "simulated": true, "read_only": true, "execution_authority": "none",
         "notice": "Information only. This summary cannot approve, resume or send anything. Decisions belong to the operator who holds the pending store.",
         "project_ref": v["project_ref"], "status": v["status"], "headline": headline,
@@ -1286,6 +1381,9 @@ fn push_lines(out: &mut Vec<String>, lines: &Value) {
 }
 
 pub(crate) fn render_text(v: &Value) -> String {
+    if v["view"] == SNAPSHOT_MODE {
+        return render_handoff_text(&v["snapshot"]);
+    }
     let mut out = vec![
         "TAINTLOCK REVIEW | read-only | SIMULATED workflow".to_string(),
         format!("STATUS   {}", shown(&v["headline"])),
@@ -1443,6 +1541,9 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         format!("STATUS   {}", shown(&h["headline"])),
     ];
     let out = &mut out;
+    if h["snapshot_note"].is_string() {
+        out.push(format!("SNAPSHOT {}", shown(&h["snapshot_note"])));
+    }
     out.push(format!("PROJECT  {}", shown(&h["project_ref"])));
     if !h["pending_id"].is_null() {
         out.push(format!(
@@ -1477,7 +1578,7 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         out.push(format!(
             "   Action    {} ({} arguments omitted)",
             shown(&needs["action"]["operation"]),
-            needs["action"]["argument_count"]
+            shown(&needs["action"]["argument_count"])
         ));
         out.push(format!(
             "   Proposal  sha256 {}",
@@ -1503,7 +1604,7 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
                 out.push(format!(
                     "   Decision  {}: {action} (audit #{})",
                     shown(&d["outcome"]),
-                    d["audit_seq"]
+                    shown(&d["audit_seq"])
                 ));
             }
             push_more(out, decisions.len());
