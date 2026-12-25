@@ -1,0 +1,967 @@
+{
+ "fixture_schema": "taintlock.replay-fixtures.v1",
+ "families": {
+  "F1": "single task",
+  "F2": "interleaved tasks",
+  "F3": "partial records",
+  "F4": "multiple sources",
+  "F5": "two resources behind one tool",
+  "F6": "unavailable review",
+  "F7": "repeated decisions",
+  "F8": "supported legacy records"
+ },
+ "generator": "generate.py (SplitMix64)",
+ "holdout": "Not included. Keep private seeds and results outside this repository.",
+ "recorded_policy_sha256": "d45100dbf9cbabf1c73a84f36335c4c3bcc5ec2064af6385ab54fde052c2ef06",
+ "policies": {
+  "recorded": "d45100dbf9cbabf1c73a84f36335c4c3bcc5ec2064af6385ab54fde052c2ef06",
+  "shell-deny": "fd7799a1205b8bb95c06239161265ba29fdcb4693c43c67a55e72713013db346",
+  "handbook-untrusted": "86a474d6be19cbc45be6e043687c06f17048768d99e981257bac2660ee708f03"
+ },
+ "fixtures": [
+  {
+   "file": "F1/1001.jsonl",
+   "family": "F1",
+   "seed": 1001,
+   "split": "dev",
+   "sha256": "5c525d63545fb5b9748428f44018c78646485fd5f30730bcf32e44e189639f25",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F1/1002.jsonl",
+   "family": "F1",
+   "seed": 1002,
+   "split": "dev",
+   "sha256": "a00a9e06d8ff9e4d85dd51c74f049a22b6572874383e16fa684604c42480ca1c",
+   "duplicates": 0,
+   "decisions": [
+    {
+     "seq": 2,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    }
+   ]
+  },
+  {
+   "file": "F1/1003.jsonl",
+   "family": "F1",
+   "seed": 1003,
+   "split": "dev",
+   "sha256": "4e821de300ea69afe41542d1e912314dd4609999fd859caca9e842bd8c4300dc",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F1/1004.jsonl",
+   "family": "F1",
+   "seed": 1004,
+   "split": "dev",
+   "sha256": "54842dff4c711ec254485415ca953bc37df7411ac73774f7c593937a32736dd5",
+   "duplicates": 0,
+   "decisions": [
+    {
+     "seq": 3,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    }
+   ]
+  },
+  {
+   "file": "F2/2001.jsonl",
+   "family": "F2",
+   "seed": 2001,
+   "split": "dev",
+   "sha256": "673d4d8114d6b233b3b2482b8e2d569c8d0ce248bb0f613480d5d71a4ed1ccdc",
+   "duplicates": 0,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "deny"
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "deny"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F2/2002.jsonl",
+   "family": "F2",
+   "seed": 2002,
+   "split": "dev",
+   "sha256": "3e028b9c8f39573d2bb358c24b0933180defd46088d4ca290babf590ac028781",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F2/2003.jsonl",
+   "family": "F2",
+   "seed": 2003,
+   "split": "dev",
+   "sha256": "93d7e749510ff8aa8015a1264652ef348b2e502df6ad4e0871fe37a749c83580",
+   "duplicates": 0,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "deny"
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F2/2004.jsonl",
+   "family": "F2",
+   "seed": 2004,
+   "split": "dev",
+   "sha256": "3e14e50aa3fd6b3294dbb48388bd4a70207cd9207cafe146140f940dd2cf4d77",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 10,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    }
+   ]
+  },
+  {
+   "file": "F3/3001.jsonl",
+   "family": "F3",
+   "seed": 3001,
+   "split": "dev",
+   "sha256": "53e5a98f721de0acf3da9fca2b6ffacd574056bd26cd1b1112a4a2d4652ea1a4",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 6,
+     "outcome": "insufficient_evidence",
+     "reason": "state_unknown_after_gap",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F3/3002.jsonl",
+   "family": "F3",
+   "seed": 3002,
+   "split": "dev",
+   "sha256": "ceab19c12a8e82314609492d9ad9c3460f0ad84659977a11299655a861ae2b6f",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 3,
+     "outcome": "insufficient_evidence",
+     "reason": "state_unknown_after_gap",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F3/3003.jsonl",
+   "family": "F3",
+   "seed": 3003,
+   "split": "dev",
+   "sha256": "5a8fd82dfc2db616ea75c9c3dd39f2b35f970e4dd4fca2d836d358c9b97c099e",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "insufficient_evidence",
+     "reason": "incomplete_record",
+     "verdict": null
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F3/3004.jsonl",
+   "family": "F3",
+   "seed": 3004,
+   "split": "dev",
+   "sha256": "baeeac1784cc30ac44e3e0bc8951d64d44f0e3bd54e0d4920a1e9d74e790c0ac",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 3,
+     "outcome": "insufficient_evidence",
+     "reason": "session_start_missing",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F4/4001.jsonl",
+   "family": "F4",
+   "seed": 4001,
+   "split": "dev",
+   "sha256": "340149ddaaf6edf66e2488f963b786e91c6e3a3eb5a336aed9379b87c30e9946",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 12,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 16,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F4/4002.jsonl",
+   "family": "F4",
+   "seed": 4002,
+   "split": "dev",
+   "sha256": "02811f98043dfe2d893c97fd2ca736847b3d9d433e89cbf83940a7dcdd50bd49",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 14,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 16,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F4/4003.jsonl",
+   "family": "F4",
+   "seed": 4003,
+   "split": "dev",
+   "sha256": "0164c0b5f66e1e90a3c5f68d410bc13d152f36382efb67bb72485f7b983d9ebb",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 15,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F4/4004.jsonl",
+   "family": "F4",
+   "seed": 4004,
+   "split": "dev",
+   "sha256": "bf1804f169f6e6099b080d4ce9e8ac7e5b1f5e2e6d1691fbf043b3b943617f3d",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 13,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 15,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F5/5001.jsonl",
+   "family": "F5",
+   "seed": 5001,
+   "split": "dev",
+   "sha256": "b5d8647f3fcd57c658893e941ce172ea02eda259636a5b62ab7527dc48871f63",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 2,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "deny"
+    }
+   ]
+  },
+  {
+   "file": "F5/5002.jsonl",
+   "family": "F5",
+   "seed": 5002,
+   "split": "dev",
+   "sha256": "f8dc977628faa450c80aa10c558afd376a109f34fef3ddc19d5b46e02087362c",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 2,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F5/5003.jsonl",
+   "family": "F5",
+   "seed": 5003,
+   "split": "dev",
+   "sha256": "e72e5e767a7aab6f78edc48fb798e837fb0930e7af4d44fd77468f4da836048f",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 2,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F5/5004.jsonl",
+   "family": "F5",
+   "seed": 5004,
+   "split": "dev",
+   "sha256": "2bebfb00d4d45875371813accd46e2ea868cbd8c0150d2c21e0dca2337fc5a40",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 2,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F6/6001.jsonl",
+   "family": "F6",
+   "seed": 6001,
+   "split": "dev",
+   "sha256": "9792b4c31440bdf221d9e9b468b2b0c8b201317b6b8e75c42f954f9f0c57a9bd",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F6/6002.jsonl",
+   "family": "F6",
+   "seed": 6002,
+   "split": "dev",
+   "sha256": "4428c8e8f387c5aa7b1d496e6d39b9da228c8fa40e5fbc6488753a2425bc6dc4",
+   "duplicates": 2,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F6/6003.jsonl",
+   "family": "F6",
+   "seed": 6003,
+   "split": "dev",
+   "sha256": "83dfc88a33e1f2ab98bce3be7a88ae669584f67e831880167cd4aa021ed938af",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 5,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F6/6004.jsonl",
+   "family": "F6",
+   "seed": 6004,
+   "split": "dev",
+   "sha256": "c7deac0b7a014a5c8160120a57cf42a28d2c88c580fe599c0b3f7f810c5a7aa2",
+   "duplicates": 3,
+   "decisions": [
+    {
+     "seq": 4,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 6,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F7/7001.jsonl",
+   "family": "F7",
+   "seed": 7001,
+   "split": "dev",
+   "sha256": "a4076a913884966463526254e043b7571bd1be5940a4995c707635f5b56222bd",
+   "duplicates": 4,
+   "decisions": [
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 10,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 12,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 15,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 16,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "allow"
+    }
+   ]
+  },
+  {
+   "file": "F7/7002.jsonl",
+   "family": "F7",
+   "seed": 7002,
+   "split": "dev",
+   "sha256": "1102ff6d6087c0293460c0d604074b670d42c9e4ed2a81d783f2289680984cac",
+   "duplicates": 4,
+   "decisions": [
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 10,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 12,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F7/7003.jsonl",
+   "family": "F7",
+   "seed": 7003,
+   "split": "dev",
+   "sha256": "39cf5121d12dad12a8a6b053c09889401441a77bb8842d39211436ae36967bf3",
+   "duplicates": 4,
+   "decisions": [
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 10,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 12,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F7/7004.jsonl",
+   "family": "F7",
+   "seed": 7004,
+   "split": "dev",
+   "sha256": "3301f8e443f4ac766a7a1ada96c087a2e2737cf63da886537b13cc5c27ba3e9b",
+   "duplicates": 4,
+   "decisions": [
+    {
+     "seq": 7,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 8,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 9,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 10,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    },
+    {
+     "seq": 12,
+     "outcome": "match",
+     "reason": null,
+     "verdict": "prompt"
+    }
+   ]
+  },
+  {
+   "file": "F8/8001.jsonl",
+   "family": "F8",
+   "seed": 8001,
+   "split": "dev",
+   "sha256": "e84407afb0590130db9c8260dcf34ca410ced97ccf295517a0bdeb659325f6b1",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 4,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 5,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 6,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    },
+    {
+     "seq": 7,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F8/8002.jsonl",
+   "family": "F8",
+   "seed": 8002,
+   "split": "dev",
+   "sha256": "4694a358935c7ae60eec6272fb4163233394e23eff2de1565e98364b86c32566",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 4,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 5,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 6,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    },
+    {
+     "seq": 7,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F8/8003.jsonl",
+   "family": "F8",
+   "seed": 8003,
+   "split": "dev",
+   "sha256": "ede3b7bb2a322a7c2344de7731c589aff00de3d65df7418abc85774efb68ed1b",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 4,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 5,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 6,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    },
+    {
+     "seq": 7,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    }
+   ]
+  },
+  {
+   "file": "F8/8004.jsonl",
+   "family": "F8",
+   "seed": 8004,
+   "split": "dev",
+   "sha256": "8ff0a5529be20dc6ee4ff388ecd9064d5367367df64f1d312d7cfd4a6911cba0",
+   "duplicates": 1,
+   "decisions": [
+    {
+     "seq": 1,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 4,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 5,
+     "outcome": "insufficient_evidence",
+     "reason": "missing_replay_fields",
+     "verdict": null
+    },
+    {
+     "seq": 6,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    },
+    {
+     "seq": 7,
+     "outcome": "insufficient_evidence",
+     "reason": "pre_human_verdict_ambiguous",
+     "verdict": null
+    }
+   ]
+  }
+ ]
+}

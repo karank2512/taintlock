@@ -228,6 +228,36 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   `mcp:source-<hash>`, and the project becomes `project-<hash>`. The hashes are short and
   unsalted, so someone who already guesses a name can confirm it.
 
+### Replay recorded decisions against another policy (experimental)
+
+`taintlock replay` answers "which recorded decisions would this other policy have changed?" It
+reads files, applies the runtime's own policy evaluator, and runs, sends and approves nothing.
+
+```bash
+# Does the recorded policy reproduce the recorded verdicts?
+taintlock replay --trace .taintlock/audit.jsonl --policy taintlock.yaml
+# What would a candidate change? Write a redacted bundle for a teammate.
+taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml \
+  --candidate-policy stricter.yaml --export-redacted replay.json
+# Inspect and re-check that bundle without TaintLock (Python 3 standard library only).
+python3 scripts/replay_reader/inspect_replay.py replay.json
+python3 scripts/replay_reader/inspect_replay.py --check-redaction replay.json
+```
+
+* The first check comes first: if a recorded verdict is not reproduced, the comparison is
+  refused (exit `3`). `--inspect-mismatches` shows it anyway, counts those decisions as
+  unknown, and still exits `3`. Exit `4` means no decision had enough evidence.
+* Every record is accounted for. Logs written before the pre-human verdict was recorded are
+  listed as `insufficient_evidence`, never as agreement.
+* The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate. After a session's first changed
+  decision, later ones count as unknown unless the action ran under neither policy. It is not
+  evidence of avoided incidents, saved time or better completion.
+* Exports (`--export-redacted`, or `--export-trace` for the JSONL trace alone) replace names
+  with aliases and omit paths, payloads, action hashes, session ids and times. `host:p0` is
+  position 0 in the recorded policy's sorted hosts, so only someone with that policy can read
+  it back. Some questions, such as trusting a new host, need the original audit log.
+* `fixtures/replay-v1` holds fictional generated cases with their seeds and expected results.
+
 ## Run the Deterministic Three-Scenario Harness Locally
 
 One command reproduces three local scenarios and runs a bundled coding smoke test with no false denies (zero external network, zero real keys, zero paid LLM calls, isolated fixture `HOME` directories):

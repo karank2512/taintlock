@@ -1,0 +1,772 @@
+//! Offline decision replay. Inputs are the fictional generated fixtures, plus one log written
+//! by the real supervisor during `taintlock demo`. Nothing here uses the network.
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+use taintlock::config::Config;
+use taintlock::lockfile::sha256_hex;
+use taintlock::replay::{analyze, load_trace, HYPOTHETICAL};
+use tempfile::{tempdir, TempDir};
+
+const RECORDED: &str = "recorded";
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replay-v1")
+}
+
+fn policy_path(name: &str) -> String {
+    let path = root().join(format!("policies/{name}.yaml"));
+    path.to_str().unwrap().to_string()
+}
+
+fn policy(name: &str) -> Config {
+    Config::from_file(Path::new(&policy_path(name))).unwrap()
+}
+
+/// The recorded policy with one edit.
+fn edited_policy(edit: impl Fn(&mut Config)) -> Config {
+    let mut cfg = policy(RECORDED);
+    edit(&mut cfg);
+    cfg.validate().unwrap();
+    cfg
+}
+
+fn manifest() -> Vec<Value> {
+    let text = fs::read_to_string(root().join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&text).unwrap();
+    manifest["fixtures"].as_array().unwrap().clone()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    root().join(format!("{name}.jsonl"))
+}
+
+fn replay(trace: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .arg("replay")
+        .arg("--trace")
+        .arg(trace)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json_out(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+}
+
+fn check(trace: &Path) -> (Value, i32) {
+    let out = replay(trace, &["--policy", &policy_path(RECORDED), "--json"]);
+    (json_out(&out), out.status.code().unwrap())
+}
+
+fn compare_with(trace: &Path, candidate: &str, more: &[&str]) -> (Value, i32) {
+    let (baseline, candidate) = (policy_path(RECORDED), policy_path(candidate));
+    let mut args = vec![
+        "--baseline-policy",
+        &baseline,
+        "--candidate-policy",
+        &candidate,
+        "--json",
+    ];
+    args.extend(more);
+    let out = replay(trace, &args);
+    (json_out(&out), out.status.code().unwrap())
+}
+
+/// Analyse in-process with an edited candidate policy.
+fn analyze_with(trace: &[u8], candidate: &Config) -> Value {
+    let baseline = policy(RECORDED);
+    let trace = load_trace(trace, &baseline).unwrap();
+    analyze(&trace, &baseline, Some(candidate), false)
+        .unwrap()
+        .0
+}
+
+fn reader(args: &[&str]) -> Output {
+    Command::new("python3")
+        .args(["-I", "-S"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/replay_reader/inspect_replay.py"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn assert_reader_accepts(bundle: &Path) -> String {
+    let bundle = bundle.to_str().unwrap();
+    let redaction = reader(&["--check-redaction", bundle]);
+    let text = String::from_utf8(redaction.stdout).unwrap();
+    assert_eq!(redaction.status.code(), Some(0), "{text}");
+    let out = reader(&[bundle]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{text}{errors}");
+    text
+}
+
+fn decision<'a>(report: &'a Value, section: &str, seq: u64) -> &'a Value {
+    let rows = report[section]["decisions"].as_array().unwrap();
+    let wanted = format!("evt:{seq}");
+    rows.iter().find(|r| r["event_ref"] == wanted).unwrap()
+}
+
+/// A fixture exported as a redacted trace, one JSON value per line.
+fn exported(name: &str) -> Vec<Value> {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("trace.jsonl");
+    let args = [
+        "--policy",
+        &policy_path(RECORDED),
+        "--export-trace",
+        out.to_str().unwrap(),
+    ];
+    assert!(replay(&fixture(name), &args).status.code().is_some());
+    fs::read_to_string(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn jsonl(lines: &[Value]) -> String {
+    let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+    lines.join("\n") + "\n"
+}
+
+fn write_trace(dir: &TempDir, lines: &[Value]) -> PathBuf {
+    let path = dir.path().join("edited.jsonl");
+    fs::write(&path, jsonl(lines)).unwrap();
+    path
+}
+
+/// Content, modification time and inode of every file below `dir`.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, (String, i64, i64, u64)> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(tree(&path));
+        } else {
+            let m = fs::metadata(&path).unwrap();
+            let hash = sha256_hex(&fs::read(&path).unwrap());
+            out.insert(path, (hash, m.mtime(), m.mtime_nsec(), m.ino()));
+        }
+    }
+    out
+}
+
+#[test]
+fn every_fixture_family_gets_exactly_the_expected_classification() {
+    let mut families = BTreeSet::new();
+    for case in manifest() {
+        let file = case["file"].as_str().unwrap();
+        families.insert(case["family"].as_str().unwrap().to_string());
+        assert_eq!(
+            sha256_hex(&fs::read(root().join(file)).unwrap()),
+            case["sha256"].as_str().unwrap()
+        );
+        let (report, code) = check(&root().join(file));
+        let f = &report["faithfulness"];
+
+        let expected = case["decisions"].as_array().unwrap();
+        let actual = f["decisions"].as_array().unwrap();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{file}: no decision is dropped"
+        );
+        for (got, want) in actual.iter().zip(expected) {
+            assert_eq!(got["event_ref"], format!("evt:{}", want["seq"]), "{file}");
+            assert_eq!(got["outcome"], want["outcome"], "{file} {got}");
+            assert_eq!(got["reason"], want["reason"], "{file} {got}");
+            if want["outcome"] == "match" {
+                assert_eq!(got["actual"]["verdict"], want["verdict"], "{file} {got}");
+            }
+        }
+        assert_eq!(f["mismatches"], 0, "{file}");
+        assert_eq!(f["reads"]["mismatches"], json!([]), "{file}");
+        assert_eq!(report["trace"]["duplicates"], case["duplicates"], "{file}");
+        assert_eq!(code, if f["matches"] == 0 { 4 } else { 0 }, "{file}");
+
+        let t = &report["trace"];
+        let parts = [
+            "decisions",
+            "duplicates",
+            "without_decision",
+            "gaps",
+            "source_and_state",
+        ];
+        let sum: u64 = parts.iter().map(|k| t[k].as_u64().unwrap()).sum();
+        assert_eq!(t["records"], sum, "{file}: every record is accounted for");
+    }
+    let all: Vec<String> = (1..=8).map(|n| format!("F{n}")).collect();
+    assert_eq!(families.into_iter().collect::<Vec<_>>(), all);
+}
+
+#[test]
+fn fixtures_regenerate_identically_and_accept_private_seeds() {
+    let generate = |args: &[&str]| {
+        Command::new("python3")
+            .args(["-I", "-S"])
+            .arg(root().join("generate.py"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let checked = generate(&["--check"]);
+    let text = String::from_utf8_lossy(&checked.stdout).into_owned();
+    assert!(checked.status.success(), "{text}");
+
+    let dir = tempdir().unwrap();
+    let out = dir.path().to_str().unwrap();
+    // An arbitrary seed that is not in the committed set.
+    let made = generate(&["--out", out, "--split", "holdout", "--seed", "F7:987654321"]);
+    assert!(made.status.success());
+    let (report, code) = check(&dir.path().join("F7/987654321.jsonl"));
+    assert_eq!(
+        (code, &report["faithfulness"]["status"]),
+        (0, &json!("faithful"))
+    );
+}
+
+#[test]
+fn a_mismatch_is_shown_blocks_the_comparison_and_stays_visible_when_inspected() {
+    let mut lines = exported("F5/5001");
+    // Event 2 was allowed in a clean session. Claim that it was refused.
+    let recorded = &mut lines[3]["event"]["recorded"];
+    assert_eq!(recorded["verdict"], "allow");
+    recorded["verdict"] = json!("deny");
+    recorded["rule"] = json!("untrusted_sink_deny");
+    let dir = tempdir().unwrap();
+    let trace = write_trace(&dir, &lines);
+
+    let (report, code) = check(&trace);
+    assert_eq!(code, 3);
+    let f = &report["faithfulness"];
+    assert_eq!((&f["matches"], &f["mismatches"]), (&json!(2), &json!(1)));
+    let row = decision(&report, "faithfulness", 2);
+    assert_eq!(row["outcome"], "mismatch");
+    assert_eq!(row["expected"]["verdict"], "deny");
+    assert_eq!(
+        row["actual"],
+        json!({"verdict": "allow", "rule": "clean_session_allow"})
+    );
+    let text = replay(&trace, &["--policy", &policy_path(RECORDED)]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("MISMATCH  evt:2"), "{text}");
+    assert!(text.contains("NOT FAITHFUL"), "{text}");
+
+    let (report, code) = compare_with(&trace, "shell-deny", &[]);
+    assert_eq!(
+        (code, &report["comparison"]["status"]),
+        (3, &json!("refused"))
+    );
+    assert!(report["comparison"].get("decisions").is_none());
+
+    let bundle = dir.path().join("bundle.json");
+    let more = [
+        "--inspect-mismatches",
+        "--export-redacted",
+        bundle.to_str().unwrap(),
+    ];
+    let (report, code) = compare_with(&trace, "shell-deny", &more);
+    assert_eq!(code, 3);
+    assert_eq!(
+        report["comparison"]["status"],
+        "compared_despite_mismatches"
+    );
+    let row = decision(&report, "comparison", 2);
+    assert_eq!(
+        (&row["status"], &row["reason"]),
+        (&json!("unknown"), &json!("baseline_mismatch"))
+    );
+    assert_eq!(report["comparison"]["counts"]["unknown"], 3);
+    assert!(assert_reader_accepts(&bundle).contains("MISMATCH"));
+}
+
+#[test]
+fn a_policy_other_than_the_recorded_one_proves_nothing() {
+    let out = replay(
+        &fixture("F1/1001"),
+        &["--policy", &policy_path("shell-deny"), "--json"],
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let report = json_out(&out);
+    assert_eq!(
+        report["faithfulness"]["excluded_by_reason"],
+        json!({"policy_hash_mismatch": 1})
+    );
+}
+
+#[test]
+fn legacy_records_are_listed_as_insufficient_evidence_never_as_agreement() {
+    let (report, code) = compare_with(&fixture("F8/8001"), "shell-deny", &[]);
+    assert_eq!(code, 4);
+    let f = &report["faithfulness"];
+    assert_eq!(f["coverage"], "0/5 (0.0%)");
+    assert_eq!(
+        f["excluded_by_reason"],
+        json!({"missing_replay_fields": 3, "pre_human_verdict_ambiguous": 2})
+    );
+    // The verdict an old event name implies is shown apart from the agreement count.
+    let rows = f["decisions"].as_array().unwrap();
+    let consistent = rows.iter().filter(|r| r["consistent_not_exact"] == true);
+    assert_eq!(consistent.count(), 3);
+    assert_eq!(report["comparison"]["status"], "refused");
+}
+
+#[test]
+fn a_changed_source_class_truncates_everything_after_the_first_divergence() {
+    // One tool, two resources: only the handbook resource changes class.
+    let (report, code) = compare_with(&fixture("F5/5001"), "handbook-untrusted", &[]);
+    assert_eq!(code, 0);
+    let c = &report["comparison"];
+    assert_eq!(c["estimate_label"], HYPOTHETICAL);
+    assert_eq!(c["first_divergence"]["event_ref"], "evt:2");
+    assert_eq!(c["first_divergence"]["change"], "allow->prompt");
+    let changed = c["changed_settings"].as_array().unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(
+        changed[0],
+        json!({
+            "setting": "mcp_servers.srv:p0.resource_rules.rule:p0.0.source",
+            "baseline": "trusted", "candidate": "untrusted", "supporting_events": ["evt:2"],
+        })
+    );
+    assert_eq!(
+        decision(&report, "comparison", 2)["candidate_input"]["evidence"],
+        json!(["evt:1"])
+    );
+    for seq in [6, 7] {
+        let row = decision(&report, "comparison", seq);
+        assert_eq!(row["status"], "unknown");
+        assert_eq!(row["basis"], "truncated");
+        assert_eq!(row["reason"], "dependent_on_divergent_path");
+        assert!(row.get("candidate").is_none());
+    }
+    assert_eq!(
+        c["counts"],
+        json!({"changed": 1, "unchanged": 0, "unknown": 2})
+    );
+    let prefix = &c["verdicts"]["recorded_prefix"];
+    assert_eq!(prefix["review_required"]["delta"], 1);
+    assert_eq!(prefix["permitted"]["delta"], -1);
+}
+
+#[test]
+fn estimates_continue_only_while_the_action_ran_under_neither_policy() {
+    let (report, code) = compare_with(&fixture("F7/7001"), "shell-deny", &[]);
+    assert_eq!(code, 0);
+    let c = &report["comparison"];
+    let basis = |seq| decision(&report, "comparison", seq)["basis"].clone();
+    // Held, then denied: nothing ran either way, so later rows are labelled estimates.
+    assert_eq!(c["first_divergence"]["event_ref"], "evt:7");
+    assert_eq!(basis(7), "recorded_prefix");
+    for seq in [8, 9, 10, 12, 15] {
+        assert_eq!(basis(seq), HYPOTHETICAL);
+    }
+    // Event 15 was approved and cleared the taint. A denial could have done neither.
+    assert_eq!(basis(16), "truncated");
+    assert_eq!(
+        c["counts"],
+        json!({"changed": 4, "unchanged": 2, "unknown": 1})
+    );
+    assert_eq!(
+        c["verdicts"]["recorded_prefix"]["review_required"]["delta"],
+        -1
+    );
+    assert_eq!(c["verdicts"][HYPOTHETICAL]["refused"]["delta"], 3);
+}
+
+#[test]
+fn a_divergence_in_one_session_does_not_affect_another() {
+    let (report, _) = compare_with(&fixture("F2/2002"), "shell-deny", &[]);
+    let rows = report["comparison"]["decisions"].as_array().unwrap();
+    for row in rows.iter().filter(|r| r["session"] == "session:1") {
+        assert_eq!(row["basis"], "recorded_prefix");
+        assert_eq!(row["status"], "unchanged");
+    }
+}
+
+#[test]
+fn identical_policies_change_nothing() {
+    for case in manifest() {
+        let (report, code) =
+            compare_with(&root().join(case["file"].as_str().unwrap()), RECORDED, &[]);
+        if code != 0 {
+            continue;
+        }
+        let c = &report["comparison"];
+        assert_eq!(c["counts"]["changed"], 0);
+        assert_eq!(c["first_divergence"], Value::Null);
+        assert_eq!(c["changed_settings"], json!([]));
+        // An excluded decision ends the usable evidence of its session, even here.
+        if report["faithfulness"]["insufficient_evidence"] == 0 {
+            assert_eq!(c["counts"]["unchanged"], report["faithfulness"]["matches"]);
+        }
+    }
+}
+
+#[test]
+fn duplicates_repeats_and_holds_are_counted_separately() {
+    let (report, _) = check(&fixture("F7/7001"));
+    let f = &report["faithfulness"];
+    // Two reads and two refusals were each logged twice.
+    assert_eq!(report["trace"]["duplicates"], 4);
+    assert_eq!(f["decisions_total"], 7);
+    assert_eq!(f["duplicate_holds"], 2);
+    // `same` through the shell four times and as a comment twice.
+    assert_eq!(f["repeated_proposals"], 4);
+}
+
+#[test]
+fn state_follows_recorded_revisions_not_line_order() {
+    // The supervisor marks taint before it writes the record, so a decision can be logged first.
+    let mut lines = exported("F1/1001");
+    let at = |lines: &[Value], kind: &str| {
+        lines
+            .iter()
+            .position(|l| l["event"]["type"] == kind)
+            .unwrap()
+    };
+    let (mark, sink) = (at(&lines, "taint_mark"), at(&lines, "sink_proposal"));
+    let moved = lines[mark]["event"].take();
+    lines[mark]["event"] = lines[sink]["event"].take();
+    lines[sink]["event"] = moved;
+    // Events between the two may refer to neither, so only their order changed.
+    let dir = tempdir().unwrap();
+    let (report, code) = check(&write_trace(&dir, &lines));
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["faithfulness"]["matches"], 1);
+
+    // Without the mark the state at that revision is unknown, not clean.
+    lines.remove(sink);
+    lines[0]["records"] = json!(lines.len() - 1);
+    let (report, code) = check(&write_trace(&dir, &lines));
+    assert_eq!(code, 4);
+    assert_eq!(
+        report["faithfulness"]["excluded_by_reason"],
+        json!({"state_unknown_after_gap": 1})
+    );
+}
+
+#[test]
+fn a_candidate_that_needs_unrecorded_facts_is_unknown_not_unchanged() {
+    // F4 reads status.example.test, which the recorded policy never names.
+    let trust_new_host = edited_policy(|c| {
+        c.taint
+            .trusted_read_hosts
+            .push("status.example.test".into());
+    });
+    let raw = fs::read(fixture("F4/4001")).unwrap();
+    let text = jsonl(&exported("F4/4001"));
+    let class = |report: &Value| {
+        let reads = report["comparison"]["reads"].as_array().unwrap();
+        reads
+            .iter()
+            .map(|r| r["candidate_class"].clone())
+            .collect::<Vec<_>>()
+    };
+    let with_names = class(&analyze_with(&raw, &trust_new_host));
+    let redacted = class(&analyze_with(text.as_bytes(), &trust_new_host));
+    assert!(!with_names.contains(&Value::Null));
+    assert_eq!(redacted.iter().filter(|c| c.is_null()).count(), 1);
+
+    // An origin that the recorded policy did not ask about was not recorded either.
+    let new_rules = edited_policy(|c| {
+        let mut rule = c.mcp_servers[0].resource_rules[0].clone();
+        rule.tools = vec!["read_issue".into()];
+        c.mcp_servers[1].resource_rules.push(rule);
+    });
+    let report = analyze_with(&fs::read(fixture("F6/6001")).unwrap(), &new_rules);
+    assert_eq!(
+        report["comparison"]["unknown_by_reason"]["candidate_input_not_recorded"],
+        1
+    );
+    assert_eq!(report["comparison"]["counts"]["unchanged"], 0);
+}
+
+#[test]
+fn a_newly_gated_tool_call_is_reported_although_it_left_no_decision() {
+    let gate_reads = edited_policy(|c| {
+        let tool = c.mcp_servers[1].tools.get_mut("read_issue").unwrap();
+        tool.sink = taintlock::config::TaintSinkClass::Exec;
+    });
+    // The second read happens while the session is already tainted by the first.
+    let report = analyze_with(&fs::read(fixture("F7/7001")).unwrap(), &gate_reads);
+    let c = &report["comparison"];
+    assert_eq!(c["first_divergence"]["kind"], "unrecorded_sink_call");
+    assert_eq!(c["first_divergence"]["event_ref"], "evt:4");
+    assert_eq!(c["counts"]["unknown"], 7);
+}
+
+#[test]
+fn exports_are_redacted_and_an_independent_reader_reaches_the_same_results() {
+    let dir = tempdir().unwrap();
+    for case in manifest() {
+        let input = root().join(case["file"].as_str().unwrap());
+        let canary = format!(
+            "CANARY-{}-{}",
+            case["family"].as_str().unwrap(),
+            case["seed"]
+        );
+        for candidate in ["shell-deny", "handbook-untrusted"] {
+            let stem = format!("{}-{candidate}", case["seed"]);
+            let bundle = dir.path().join(format!("{stem}.json"));
+            let trace = dir.path().join(format!("{stem}.jsonl"));
+            let more = [
+                "--export-redacted",
+                bundle.to_str().unwrap(),
+                "--export-trace",
+                trace.to_str().unwrap(),
+            ];
+            let (report, code) = compare_with(&input, candidate, &more);
+            assert_reader_accepts(&bundle);
+            let out = reader(&["--check-redaction", trace.to_str().unwrap()]);
+            assert_eq!(out.status.code(), Some(0));
+
+            for file in [&bundle, &trace] {
+                let text = fs::read_to_string(file).unwrap();
+                for raw in [
+                    &canary,
+                    "/home/",
+                    "example.test",
+                    "fixture://",
+                    "read_issue",
+                    "pa_",
+                ] {
+                    assert!(!text.contains(raw), "{stem}: {raw}");
+                }
+            }
+            // The redacted trace gives the same report as the audit log.
+            assert_eq!(
+                compare_with(&trace, candidate, &[]),
+                (report, code),
+                "{stem}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_redaction_check_and_reader_reject_altered_bundles() {
+    let dir = tempdir().unwrap();
+    let clean = dir.path().join("clean.json");
+    let more = ["--export-redacted", clean.to_str().unwrap()];
+    compare_with(&fixture("F5/5001"), "handbook-untrusted", &more);
+    let clean: Value = serde_json::from_slice(&fs::read(clean).unwrap()).unwrap();
+    let dirty = dir.path().join("dirty.json");
+    let run = |bundle: &Value, args: &[&str]| {
+        fs::write(&dirty, bundle.to_string()).unwrap();
+        let mut args = args.to_vec();
+        args.push(dirty.to_str().unwrap());
+        reader(&args)
+    };
+
+    for raw in [
+        "/home/fictional/notes.md",
+        "someone@example.test",
+        "https://status.example.test/page?token=1",
+        "CANARY-1",
+        "sk_fictional_value",
+        &"ab".repeat(32),
+        "\u{1b}[31mred",
+    ] {
+        for at in ["/events/2/event/action", "/label", "/limitations/0"] {
+            let mut bundle = clean.clone();
+            *bundle.pointer_mut(at).unwrap() = json!(raw);
+            let out = run(&bundle, &["--check-redaction"]);
+            assert_eq!(out.status.code(), Some(5), "{at} {raw}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(!text.contains(raw), "the value is not repeated");
+            assert_eq!(run(&bundle, &[]).status.code(), Some(2), "{at} {raw}");
+        }
+    }
+    for (key, value) in [
+        ("approval_token", json!("none")),
+        ("argv", json!([])),
+        ("authority", json!("held")),
+    ] {
+        let mut bundle = clean.clone();
+        bundle[key] = value;
+        assert_eq!(
+            run(&bundle, &["--check-redaction"]).status.code(),
+            Some(5),
+            "{key}"
+        );
+    }
+
+    // Well-formed but untrue results are caught by the second implementation.
+    for (at, value) in [
+        ("/faithfulness/decisions/0/actual/verdict", json!("deny")),
+        ("/faithfulness/matches", json!(2)),
+        ("/comparison/decisions/0/candidate/verdict", json!("deny")),
+        ("/comparison/decisions/1/status", json!("unchanged")),
+        ("/comparison/first_divergence/event_ref", json!("evt:6")),
+        ("/events/2/event/recorded/verdict", json!("prompt")),
+    ] {
+        let mut bundle = clean.clone();
+        *bundle.pointer_mut(at).unwrap() = value;
+        assert_eq!(run(&bundle, &[]).status.code(), Some(3), "{at}");
+    }
+    let mut bundle = clean.clone();
+    bundle["replay_schema_version"] = json!(2);
+    assert_eq!(run(&bundle, &[]).status.code(), Some(2));
+}
+
+#[test]
+fn malformed_reordered_or_shortened_traces_are_refused() {
+    let dir = tempdir().unwrap();
+    let good = exported("F5/5001");
+    let refused = |lines: &[Value], why: &str| {
+        let out = replay(
+            &write_trace(&dir, lines),
+            &["--policy", &policy_path(RECORDED)],
+        );
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{why}");
+        assert!(out.stdout.is_empty());
+        assert!(error.contains(why), "{why}: {error}");
+        assert!(!error.contains("raw.example.test"));
+    };
+    let edit = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut lines = good.clone();
+        change(&mut lines);
+        lines
+    };
+    refused(&edit(&|l| l.swap(3, 4)), "out of order");
+    refused(&edit(&|l| drop(l.pop())), "promises 10 events but 9");
+    refused(
+        &edit(&|l| l[0]["replay_schema_version"] = json!(2)),
+        "unsupported replay_schema_version",
+    );
+    refused(
+        &edit(&|l| l[3]["event"]["note"] = json!("raw.example.test")),
+        "line 4 is not a version 1 event",
+    );
+    refused(
+        &edit(&|l| l[3]["event"]["type"] = json!("raw.example.test")),
+        "line 4 is not a version 1 event",
+    );
+    refused(
+        &edit(&|l| l[3]["event"]["host"] = json!("raw.example.test")),
+        "outside the version 1 schema",
+    );
+
+    // A changed audit log fails its hash chain.
+    let text = fs::read_to_string(fixture("F1/1001")).unwrap();
+    let changed = dir.path().join("changed.jsonl");
+    fs::write(&changed, text.replacen("tracker", "raw.example.test", 1)).unwrap();
+    let out = replay(&changed, &["--policy", &policy_path(RECORDED)]);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(error.contains("failed hash-chain verification at line"));
+    assert!(!error.contains("raw.example.test"));
+}
+
+#[test]
+fn replay_never_changes_an_input_and_gives_the_same_bytes_twice() {
+    let before = tree(&root());
+    let dir = tempdir().unwrap();
+    let trace = fixture("F7/7001");
+    let (baseline, candidate) = (policy_path(RECORDED), policy_path("shell-deny"));
+    let run = |export: &Path| {
+        let args = [
+            "--baseline-policy",
+            &baseline,
+            "--candidate-policy",
+            &candidate,
+            "--export-redacted",
+            export.to_str().unwrap(),
+        ];
+        replay(&trace, &args)
+    };
+    let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+    let (first, second) = (run(&a), run(&b));
+    assert!(first.status.success());
+    assert_eq!(first.stdout, second.stdout);
+    assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+
+    // An existing file is never replaced, whether it is an export or the input itself.
+    for existing in [&a, &trace] {
+        let out = run(existing);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    }
+    assert_eq!(tree(&root()), before);
+}
+
+#[test]
+fn a_log_written_by_the_real_supervisor_is_reproduced() {
+    let state = tempfile::Builder::new()
+        .prefix("replay-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("tlr")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let kept = state.path().join("kept");
+    let demo = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args([
+            "demo",
+            "--json",
+            "--retain-private-store",
+            kept.to_str().unwrap(),
+        ])
+        .current_dir("/")
+        .env_clear()
+        .env("HOME", state.path())
+        .env("TMPDIR", tmp.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        demo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&demo.stderr)
+    );
+
+    let ws = kept.join("arm-b-untrusted/workspace");
+    let (audit, policy) = (ws.join(".taintlock/audit.jsonl"), ws.join("taintlock.yaml"));
+    let stricter = state.path().join("stricter.yaml");
+    let text = fs::read_to_string(&policy).unwrap();
+    assert!(text.contains("shell_network_write: prompt"));
+    let text = text.replace("shell_network_write: prompt", "shell_network_write: deny");
+    fs::write(&stricter, text).unwrap();
+    let before = sha256_hex(&fs::read(&audit).unwrap());
+
+    let bundle = state.path().join("bundle.json");
+    let out = replay(
+        &audit,
+        &[
+            "--baseline-policy",
+            policy.to_str().unwrap(),
+            "--candidate-policy",
+            stricter.to_str().unwrap(),
+            "--json",
+            "--export-redacted",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let report = json_out(&out);
+    assert_eq!(report["faithfulness"]["coverage"], "1/1 (100.0%)");
+    assert_eq!(report["faithfulness"]["status"], "faithful");
+    assert_eq!(report["trace"]["gaps"], 0);
+    assert_eq!(
+        report["comparison"]["first_divergence"]["change"],
+        "prompt->deny"
+    );
+    assert_reader_accepts(&bundle);
+    let exported = fs::read_to_string(&bundle).unwrap();
+    assert!(!exported.contains(state.path().to_str().unwrap()));
+    assert_eq!(sha256_hex(&fs::read(&audit).unwrap()), before);
+}

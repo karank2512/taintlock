@@ -1,0 +1,108 @@
+# Fictional replay fixture policy. JSON is valid YAML.
+{
+  "version": 1,
+  "profile": {
+    "name": "recorded",
+    "auth_mode": "api-key"
+  },
+  "egress": {
+    "intercept_hosts": [
+      "llm.example.test",
+      "handbook.example.test",
+      "status.example.test"
+    ],
+    "llm_hosts": [
+      "llm.example.test"
+    ]
+  },
+  "secrets": [],
+  "taint": {
+    "on_untrusted_read": {
+      "external_write": "prompt",
+      "mcp_external_write": "prompt",
+      "mcp_exec": "deny",
+      "shell_network_write": "prompt"
+    },
+    "trusted_read_hosts": [
+      "handbook.example.test"
+    ]
+  },
+  "sandbox": {
+    "workspace": "ws",
+    "deny_read": [
+      ".env"
+    ],
+    "deny_write": [
+      ".git/hooks"
+    ]
+  },
+  "mcp_servers": [
+    {
+      "name": "docs",
+      "command": [
+        "fictional-server"
+      ],
+      "require_lock": true,
+      "default_source": "untrusted",
+      "default_sink": "none",
+      "tools": {
+        "read_document": {
+          "source": "untrusted",
+          "sink": "local_read"
+        }
+      },
+      "resource_rules": [
+        {
+          "id": "handbook",
+          "origin": "fixture://handbook/",
+          "source": "trusted",
+          "tools": [
+            "read_document"
+          ],
+          "resources_read": false
+        },
+        {
+          "id": "inbox",
+          "origin": "fixture://inbox/",
+          "source": "untrusted",
+          "tools": [
+            "read_document"
+          ],
+          "resources_read": false
+        }
+      ]
+    },
+    {
+      "name": "tracker",
+      "command": [
+        "fictional-server"
+      ],
+      "require_lock": true,
+      "default_source": "untrusted",
+      "default_sink": "none",
+      "tools": {
+        "read_issue": {
+          "source": "untrusted",
+          "sink": "local_read"
+        },
+        "read_glossary": {
+          "source": "trusted",
+          "sink": "local_read"
+        },
+        "post_comment": {
+          "source": "trusted",
+          "sink": "external_write"
+        },
+        "run_job": {
+          "source": "trusted",
+          "sink": "exec"
+        }
+      },
+      "resource_rules": []
+    }
+  ],
+  "audit": {
+    "path": ".taintlock/audit.jsonl",
+    "fail_closed": true
+  }
+}
