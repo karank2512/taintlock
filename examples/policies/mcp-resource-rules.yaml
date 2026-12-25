@@ -6,8 +6,9 @@
 #
 #   "result": { "content": [...], "_meta": { "taintlock_origin": "docs://handbook/style" } }
 #
-# Most MCP servers do not send this field today. Without it, every read covered by a rule is
-# untrusted. A `trusted` rule trusts the pinned server to report origins honestly, so do not
+# Any covered `tools/call` response missing `result._meta.taintlock_origin` is classified as
+# untrusted (for `resources/read`, requested and returned URIs are checked separately).
+# A `trusted` rule trusts the pinned server to report origins honestly, so do not
 # write one for a server that copies `_meta` from remote content.
 #
 # Copy to your project root as `taintlock.yaml`, then run

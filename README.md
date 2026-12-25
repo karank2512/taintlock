@@ -135,8 +135,9 @@ The vendor templates in [profiles/](profiles/) are for offline validation and dr
 
 ### 3. Hold it, review it in the morning
 
-With `--non-interactive hold`, a gated **shell** command is refused in the session (exit `75`)
-and kept as a pending record. Gated HTTP and MCP writes are denied, not held.
+With `--non-interactive hold`, a **shell** write that would prompt is held for review
+(exit `75`) as a pending record. A `deny` decision still blocks it immediately (exit `126`)
+without creating a pending record. Gated HTTP and MCP writes are denied, not held.
 
 ```bash
 taintlock run --enable-shims --non-interactive hold \

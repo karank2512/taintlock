@@ -50,7 +50,9 @@ A credible measurement should:
 ### 4. How far do origin labels carry?
 
 `resource_rules` classify by the origin an MCP server reports. This is only as good as the
-server's honesty and the granularity of its origins. Most servers report none today.
+server's honesty and the granularity of its origins. A covered `tools/call` response missing
+`result._meta.taintlock_origin` is classified as `untrusted`; for `resources/read`, both the
+requested and returned URIs are checked against the rules.
 
 ## Reproduce the replay checks
 
