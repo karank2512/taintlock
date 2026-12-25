@@ -337,14 +337,17 @@ fn item_answers(record: &PendingRecord, p: &Value, view: &Value, status: &str, n
     );
 
     let no_ledger = ledger_unavailable(view);
-    let decided_at = record
+    let approval = record
         .decision_value()
-        .filter(|d| d["decision"] == "approved")
-        .map(|d| rfc3339_ms(u64_at(&d, "/decided_unix_ms")));
-    let approved = decided_at
-        .as_ref()
-        .map(|at| format!("Approved at {at}. "))
-        .unwrap_or_else(|| "Not approved. ".to_string());
+        .filter(|d| d["decision"] == "approved");
+    let decided_at = approval.as_ref().and_then(review::approved_at);
+    let approved = match (&decided_at, &approval) {
+        (Some(at), _) => format!("Approved at {at}. "),
+        (None, Some(_)) => {
+            "An approval is recorded, but it is incomplete or inconsistent. ".to_string()
+        }
+        (None, None) => "Not approved. ".to_string(),
+    };
     let after_text = approved
         + match status {
             _ if no_ledger => "The mock ledger is unavailable, so whether a simulated append happened CANNOT be confirmed.",

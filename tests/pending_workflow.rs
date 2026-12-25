@@ -1801,6 +1801,50 @@ async fn pending_review_readonly_linked_hold_approval_and_receipt() {
         }
     }
     assert_eq!(review(&fx, &args), done);
+    // Every record must agree with itself. The receipt is re-linked after a claim edit, so
+    // only the edited field is wrong.
+    for (name, key, wrong) in [
+        ("committed.json", "audit_recorded", Value::from(false)),
+        ("committed.json", "committed_unix_ms", Value::Null),
+        ("committed.json", "committed_at", Value::from("yesterday")),
+        ("decision.json", "kind", Value::from("refused")),
+        ("decision.json", "decided_unix_ms", Value::Null),
+        ("decision.json", "decided_unix_ms", Value::from(0)),
+        ("decision.json", "decided_at", Value::Null),
+        ("effect.json", "claimed_at", Value::from("yesterday")),
+        ("completed.json", "completed_unix_ms", Value::from(0)),
+        ("completed.json", "completed_unix_ms", Value::Null),
+        ("completed.json", "completed_at", Value::from("yesterday")),
+    ] {
+        let file = record(name);
+        let original = fs::read(&file).unwrap();
+        let receipt = fs::read(&completed).unwrap();
+        let mut value = read_json(&file);
+        value[key] = wrong;
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        if name == "effect.json" {
+            let mut linked = read_json(&completed);
+            linked["effect_file_sha256"] = sha256_hex(&fs::read(&effect).unwrap()).into();
+            fs::write(&completed, serde_json::to_vec(&linked).unwrap()).unwrap();
+        }
+        let bad = review(&fx, &args);
+        assert_eq!(bad["state"], "unknown", "{name} {key}");
+        assert_eq!(
+            bad["outcome"],
+            "UNVERIFIED (incomplete or inconsistent evidence)"
+        );
+        assert!(!bad.to_string().contains("1970-01-01"));
+        fs::write(&completed, receipt).unwrap();
+        fs::write(&file, original).unwrap();
+    }
+    // A consistent receipt still cannot predate its claim.
+    let mut early = read_json(&completed);
+    early["completed_unix_ms"] = Value::from(1_000);
+    early["completed_at"] = "1970-01-01T00:00:01.000000000Z".into();
+    fs::write(&completed, serde_json::to_vec(&early).unwrap()).unwrap();
+    assert_eq!(review(&fx, &args)["state"], "unknown");
+    fs::write(&completed, &intact.1).unwrap();
+    assert_eq!(review(&fx, &args), done);
     // Missing ledger must stay missing. The completion receipt alone proves no write.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let missing = review(&fx, &args);

@@ -2,6 +2,29 @@
 use super::provenance::AuditLog;
 use super::*;
 
+/// The recorded time of one step, if both of its forms are present and agree.
+fn stamp(v: &Value, step: &str) -> Option<u64> {
+    let ms = v[format!("{step}_unix_ms")].as_u64().filter(|ms| *ms > 0)?;
+    (v[format!("{step}_at")] == rfc3339_ms(ms)).then_some(ms)
+}
+
+/// Whether a decision agrees with itself. Closing decisions carry `kind: closed` and repeat
+/// the outcome in `state`; an approval repeats it in `kind`.
+fn decision_consistent(d: &Value) -> bool {
+    let repeated = match d["decision"].as_str() {
+        Some("approved") => &d["kind"],
+        Some(_) if d["kind"] == "closed" => &d["state"],
+        _ => return false,
+    };
+    *repeated == d["decision"] && stamp(d, "decided").is_some()
+}
+
+/// When a consistent approval was decided. Never a default for a missing time.
+pub(super) fn approved_at(d: &Value) -> Option<String> {
+    (d["decision"] == "approved" && decision_consistent(d))
+        .then(|| stamp(d, "decided").map(rfc3339_ms))?
+}
+
 fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<usize>, bool) {
     let key = effect_key(&record.id, str_at(p, "/proposal_sha256"));
     let Ok(lines) = ledger_matches(sink, &key) else {
@@ -33,6 +56,9 @@ fn ledger_evidence(record: &PendingRecord, p: &Value, sink: &Path) -> (Option<us
                     == sha256_hex(record.effect_bytes.as_deref().unwrap_or_default())
                 && claim["ledger_line"] == line.value
                 && line.value == ledger_line_value(record, p, u64_at(&claim, "/claimed_unix_ms"))
+                && stamp(&claim, "claimed")
+                    .zip(stamp(&done, "completed"))
+                    .is_some_and(|(claimed, completed)| completed >= claimed)
         }
         _ => false,
     };
@@ -108,8 +134,14 @@ pub(super) fn project(
         commit["schema"] == COMMIT_SCHEMA
             && record.belongs(&commit)
             && commit["proposal_sha256"] == p["proposal_sha256"]
+            && commit["audit_recorded"] == true
+            && stamp(&commit, "committed").is_some()
+            && record
+                .effect_value()
+                .is_none_or(|e| e["kind"] != "closed" || decision_consistent(&e))
             && record.decision_value().is_none_or(|d| {
                 d["schema"] == DECISION_SCHEMA
+                    && decision_consistent(&d)
                     && d["proposal_file_sha256"]
                         == sha256_hex(record.proposal_bytes.as_deref().unwrap_or_default())
                     && (d["decision"] != "approved"
@@ -164,9 +196,9 @@ pub(super) fn project(
     .into_iter()
     .flatten()
     .find_map(|v| {
-        ["completed_at", "claimed_at", "decided_at", "committed_at"]
+        ["completed", "claimed", "decided", "committed"]
             .iter()
-            .find_map(|k| v[k].as_str().map(str::to_owned))
+            .find_map(|step| stamp(&v, step).map(rfc3339_ms))
     })
     .unwrap_or_else(|| str_at(p, "/created_at").to_owned());
     Ok(json!({

@@ -372,6 +372,41 @@ async fn lifecycle_answers_link_sources_and_never_call_approval_completion() {
     }
     assert_eq!(json_of(&fx, &full)["status"], "applied");
 
+    // One inconsistent field in any record removes the proof, and no time is invented.
+    for (name, key, wrong, approval_verifies) in [
+        ("committed.json", "audit_recorded", json!(false), true),
+        ("decision.json", "kind", json!("refused"), false),
+        ("decision.json", "decided_unix_ms", Value::Null, false),
+        ("decision.json", "decided_unix_ms", json!(0), false),
+        ("completed.json", "completed_unix_ms", json!(0), true),
+        ("completed.json", "completed_at", json!("not a time"), true),
+    ] {
+        let file = record.join(name);
+        let intact = fs::read(&file).unwrap();
+        let mut value: Value = serde_json::from_slice(&intact).unwrap();
+        value[key] = wrong;
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let bad = json_of(&fx, &full);
+        assert_eq!(bad["status"], "unknown", "{name} {key}");
+        let after = &bad["answers"]["after_approval"];
+        assert_eq!(after["completion_evidence"], false);
+        assert_eq!(after["approved_at"].is_string(), approval_verifies);
+        let handoff = [&full[..], &["--handoff"]].concat();
+        let list = [&full[..], &["--list"]].concat();
+        for out in [
+            bad.to_string(),
+            text(&fx, &full),
+            text(&fx, &handoff),
+            json_of(&fx, &handoff).to_string(),
+            text(&fx, &list),
+        ] {
+            assert!(!out.contains("1970-01-01"), "{name} {key}\n{out}");
+            assert!(!out.contains("applied — VERIFIED"), "{name} {key}\n{out}");
+        }
+        fs::write(&file, intact).unwrap();
+    }
+    assert_eq!(json_of(&fx, &full)["status"], "applied");
+
     // Losing the ledger removes the proof, so the claim must go too.
     fs::remove_file(fx.sink.join(LEDGER_FILE)).unwrap();
     let lost = json_of(&fx, &full);
