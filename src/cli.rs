@@ -11,7 +11,6 @@ use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
-    DemoReceiverArgs,
 };
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
@@ -90,9 +89,6 @@ pub enum Commands {
     /// Internal `taintlock demo` fixture: deterministic client.
     #[command(name = "__demo-client", hide = true)]
     DemoClient(DemoClientArgs),
-    /// Internal `taintlock demo` fixture: local mock receiver.
-    #[command(name = "__demo-receiver", hide = true)]
-    DemoReceiver(DemoReceiverArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -507,6 +503,9 @@ pub struct ValidateArgs {
 }
 
 pub fn run_from_env() -> Result<u8> {
+    if let Some(result) = run_demo_receiver() {
+        return result;
+    }
     let cli = Cli::parse();
     dispatch(cli)
 }
@@ -535,7 +534,6 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         Commands::Demo(args) => handle_demo(args),
         Commands::DemoMcpServer => run_demo_mcp_server(),
         Commands::DemoClient(args) => run_demo_client(args),
-        Commands::DemoReceiver(args) => run_demo_receiver(args),
     }
 }
 

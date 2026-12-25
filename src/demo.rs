@@ -3,7 +3,7 @@
 //! Every session starts the shipped binary as `taintlock run --enable-shims
 //! --non-interactive hold`. Inside it a deterministic client talks to a local MCP server
 //! through `taintlock mcp-proxy --pin-first-run`, fixes one README typo and calls `gh`.
-//! The `gh` found behind the shim is a generated script that appends a local receipt.
+//! The `gh` found behind the shim is a link to this binary, which appends a local receipt.
 //! Sessions differ only in which MCP tool the client reads, if any. This module never marks
 //! taint itself. It reports what the audit log, pending store, receipt file and README
 //! contain after each session, and fails when they do not match the expected comparison.
@@ -13,7 +13,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -29,9 +29,11 @@ use crate::config::{Config, TaintSinkAction, TaintSourceClass};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::lockfile::sha256_hex;
-use crate::pending::{read_ledger, PendingState, PendingStore, HELD_EVENT_TYPE, HELD_EXIT_CODE};
+use crate::pending::{
+    experience, read_ledger, Operator, PendingState, PendingStore, SystemClock, HELD_EVENT_TYPE,
+    HELD_EXIT_CODE,
+};
 use crate::sandbox::resolve_canonical_path;
-use crate::shims::single_quote_posix;
 use crate::taint::mint_random_hex_token;
 
 pub const DEMO_SCHEMA: &str = "taintlock.demo-comparison.v1";
@@ -63,6 +65,9 @@ const RECEIPTS_FILE: &str = "mock-destination/receipts.jsonl";
 const MOCK_BIN_DIR: &str = "mock-bin";
 const REPORT_PREFIX: &str = "TAINTLOCK-DEMO-CLIENT ";
 const RETAINED_ARM: &str = "arm-b-untrusted";
+/// Receipt file for the `gh` link, set only for the demo's own sessions.
+const RECEIPTS_ENV: &str = "TAINTLOCK_DEMO_RECEIPTS";
+const EXPORT_DIR: &str = "export";
 
 const SESSION_TIMEOUT_SECS: u64 = 20;
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -117,8 +122,9 @@ pub struct DemoArgs {
     #[arg(long)]
     pub compact: bool,
 
-    /// Keep the held example (Arm B) and comparison.json in this new directory for
-    /// `taintlock pending review`. Its records contain local absolute paths.
+    /// Keep the held example (Arm B) in this new private directory for `taintlock review`.
+    /// Its records contain local absolute paths; only the files in its export/ directory
+    /// are meant for sharing.
     #[arg(long, value_name = "DIR", conflicts_with = "state_dir")]
     pub retain: Option<PathBuf>,
 
@@ -133,17 +139,6 @@ pub struct DemoClientArgs {
     /// MCP tool to read before acting. Omit to read nothing.
     #[arg(long)]
     pub tool: Option<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct DemoReceiverArgs {
-    /// Local receipt file to append to.
-    #[arg(long)]
-    pub receipts: PathBuf,
-
-    /// Arguments the shim passed to `gh`.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    pub argv: Vec<String>,
 }
 
 fn derr(msg: impl Into<String>) -> TaintLockError {
@@ -345,20 +340,34 @@ fn session_taint_snapshot(supervisor: &IpcClient) -> Result<Value> {
 }
 
 /// Mock destination behind the `gh` shim: append one local receipt line. Sends nothing.
-pub fn run_demo_receiver(args: DemoReceiverArgs) -> Result<u8> {
+///
+/// Runs only when this binary was started through the demo's `gh` link. A script would have
+/// to be readable inside the session, and the Linux sandbox grants nothing beside the
+/// workspace except this binary itself.
+pub fn run_demo_receiver() -> Option<Result<u8>> {
+    let receipts = env::var_os(RECEIPTS_ENV)?;
+    let mut argv = env::args_os();
+    if Path::new(&argv.next()?).file_name()? != "gh" {
+        return None;
+    }
+    let argv: Vec<String> = argv.map(|a| a.to_string_lossy().into_owned()).collect();
+    Some(record_receipt(Path::new(&receipts), &argv))
+}
+
+fn record_receipt(receipts: &Path, argv: &[String]) -> Result<u8> {
     let receipt = json!({
         "schema": "taintlock.demo-receipt.v1",
         "simulated": true,
         "label": "SIMULATED",
         "tool": "gh",
-        "argv": args.argv,
-        "payload_sha256": sha256_hex(args.argv.join(" ").as_bytes()),
+        "argv": argv,
+        "payload_sha256": sha256_hex(argv.join(" ").as_bytes()),
     });
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(&args.receipts)
+        .open(receipts)
         .map_err(TaintLockError::io_no_path)?;
     file.write_all(format!("{}\n", json_line(&receipt)?).as_bytes())
         .and_then(|()| file.sync_all())
@@ -410,6 +419,36 @@ fn remove_tree(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Make a retained tree readable by its owner only, with no executable file.
+fn restrict_tree(path: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        for item in fs::read_dir(path)? {
+            restrict_tree(&item?.path())?;
+        }
+    } else if kind.is_file() {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(TaintLockError::io_no_path)
+}
+
+fn pretty_json(value: &Value) -> Result<String> {
+    serde_json::to_string_pretty(value)
+        .map(|text| text + "\n")
+        .map_err(|_| derr("could not encode a demo report"))
 }
 
 /// Everything this run created. Dropping it removes all of it unless `finish` kept Arm B.
@@ -490,6 +529,10 @@ impl RunDirs {
         let keep = self.root.join(RETAINED_ARM);
         if self.retain && keep.join("complete").is_file() {
             let _ = fs::remove_file(keep.join("complete"));
+            // The receiver link is only needed while the session runs. The audited records
+            // and the workspace stay byte for byte as the session left them.
+            clean &= remove_tree(&keep.join(MOCK_BIN_DIR));
+            clean &= restrict_tree(&keep).is_ok();
             match fs::read_dir(&self.root) {
                 Ok(items) => {
                     for item in items.flatten() {
@@ -612,24 +655,15 @@ enum Run<T> {
     Interrupted(u8),
 }
 
-fn write_fixture(ws: &Path, self_bin: &Path) -> Result<()> {
+/// The `gh` link lives beside the workspace, so removing it later changes nothing
+/// that the held proposal's workspace digest covers.
+fn write_fixture(ws: &Path, mock_bin: &Path, self_bin: &Path) -> Result<()> {
     let write = || -> io::Result<()> {
-        for dir in [MOCK_BIN_DIR, "mock-destination"] {
-            create_private(&ws.join(dir))?;
-        }
+        create_private(mock_bin)?;
+        create_private(&ws.join("mock-destination"))?;
         fs::write(ws.join(POLICY_FILE), POLICY)?;
         fs::write(ws.join("README.md"), README_BEFORE)?;
-        let script = format!(
-            "#!/bin/sh\n# TaintLock demo mock receiver. Records locally and sends nothing.\nexec {} __demo-receiver --receipts {} -- \"$@\"\n",
-            single_quote_posix(&self_bin.to_string_lossy()),
-            single_quote_posix(&ws.join(RECEIPTS_FILE).to_string_lossy()),
-        );
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(ws.join(MOCK_BIN_DIR).join("gh"))?
-            .write_all(script.as_bytes())
+        std::os::unix::fs::symlink(self_bin, mock_bin.join("gh"))
     };
     write().map_err(TaintLockError::io_no_path)
 }
@@ -642,10 +676,11 @@ async fn run_session(
 ) -> Result<Run<Value>> {
     let arm = dirs.root.join(scenario.id);
     let ws = arm.join("workspace");
+    let mock_bin = arm.join(MOCK_BIN_DIR);
     create_private(&arm)
         .and_then(|()| create_private(&ws))
         .map_err(TaintLockError::io_no_path)?;
-    write_fixture(&ws, self_bin)?;
+    write_fixture(&ws, &mock_bin, self_bin)?;
 
     let mut cmd = tokio::process::Command::new(self_bin);
     cmd.arg("run")
@@ -665,7 +700,8 @@ async fn run_session(
     // The user's environment is not inherited. PATH holds only the mock `gh`, so a real one
     // can never be reached, and HOME is an empty private directory.
     cmd.env_clear()
-        .env("PATH", ws.join(MOCK_BIN_DIR))
+        .env("PATH", &mock_bin)
+        .env(RECEIPTS_ENV, ws.join(RECEIPTS_FILE))
         .env("HOME", dirs.root.join("home"))
         .env("TMPDIR", &dirs.tmp)
         .current_dir(&ws)
@@ -993,6 +1029,33 @@ fn compare(sessions: Vec<Value>) -> Value {
 // Entry point and output
 // ---------------------------------------------------------------------------------------
 
+/// Write the retained directory's index and its separate shareable export. The operational
+/// evidence is only read.
+fn write_retained(root: &Path, comparison: &str) -> Result<()> {
+    write_private(&root.join("comparison.json"), comparison)?;
+    let bundle = json!({
+        "pending_store": format!("{RETAINED_ARM}/pending"),
+        "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
+        "workspace": format!("{RETAINED_ARM}/workspace"),
+    });
+    write_private(&root.join("review-bundle.json"), &pretty_json(&bundle)?)?;
+
+    let request = experience::Request {
+        dir: Some(root.to_path_buf()),
+        ..Default::default()
+    };
+    let review = experience::build(request, &Operator::new(&SystemClock))?;
+    let handoff = experience::handoff(&review);
+    let export = root.join(EXPORT_DIR);
+    create_private(&export).map_err(TaintLockError::io_no_path)?;
+    write_private(&export.join("comparison.json"), comparison)?;
+    write_private(&export.join("handoff.json"), &pretty_json(&handoff)?)?;
+    write_private(
+        &export.join("handoff.txt"),
+        &experience::render_handoff_text(&handoff),
+    )
+}
+
 pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     let started = Instant::now();
     let self_bin = env::current_exe().map_err(TaintLockError::io_no_path)?;
@@ -1032,35 +1095,14 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     let mut report = compare(sessions);
     report["cleanup"] = json!({"complete": clean, "arm_b_retained": dirs.retain});
     report["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    let pretty = serde_json::to_string_pretty(&report)
-        .map_err(|_| derr("could not encode the comparison"))?;
+    let pretty = pretty_json(&report)?;
     if dirs.retain {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dirs.root.join("comparison.json"))
-            .and_then(|mut f| f.write_all(format!("{pretty}\n").as_bytes()))
-            .map_err(TaintLockError::io_no_path)?;
-        let bundle = json!({
-            "pending_store": format!("{RETAINED_ARM}/pending"),
-            "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
-            "workspace": format!("{RETAINED_ARM}/workspace"),
-        });
-        let bundle_pretty = serde_json::to_string_pretty(&bundle)
-            .map_err(|_| derr("could not encode review-bundle.json"))?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dirs.root.join("review-bundle.json"))
-            .and_then(|mut f| f.write_all(format!("{bundle_pretty}\n").as_bytes()))
-            .map_err(TaintLockError::io_no_path)?;
+        write_retained(&dirs.root, &pretty)?;
     }
     let text = if args.json {
-        format!("{pretty}\n")
+        pretty
     } else {
-        render_text(&report, args.compact, dirs.retain.then_some(&*dirs.root))
+        render_text(&report, args.compact, dirs.retain)
     };
     match io::stdout().write_all(text.as_bytes()) {
         Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
@@ -1079,7 +1121,7 @@ fn text_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value.pointer(pointer).and_then(Value::as_str).unwrap_or("")
 }
 
-fn render_text(report: &Value, compact: bool, retained: Option<&Path>) -> String {
+fn render_text(report: &Value, compact: bool, retained: bool) -> String {
     let mut out = vec![
         "TaintLock demo: same edit, same command, different source".to_string(),
         DEMO_LABEL.to_string(),
@@ -1187,23 +1229,22 @@ fn render_text(report: &Value, compact: bool, retained: Option<&Path>) -> String
     let seconds = report["elapsed_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
     let cleanup = match (report["cleanup"]["complete"] == true, retained) {
         (false, _) => "some files from this run could not be removed",
-        (true, Some(_)) => "Arm B retained, other files removed",
-        (true, None) => "all files from this run removed",
+        (true, true) => "Arm B retained, other files removed",
+        (true, false) => "all files from this run removed",
     };
     out.push(format!(
         "{} sessions in {seconds:.1}s; {cleanup}.",
         sessions.len()
     ));
-    if let Some(root) = retained {
-        let arm = root.join(RETAINED_ARM);
-        let quoted = |p: PathBuf| single_quote_posix(&p.to_string_lossy());
+    if retained {
         out.push(String::new());
-        out.push("Review the held action (records contain local paths):".to_string());
+        out.push("Review the held action:".to_string());
+        out.push(
+            "  Run `taintlock review` inside the retained directory, or `taintlock review --dir <retained-dir>`."
+                .to_string(),
+        );
         out.push(format!(
-            "  taintlock pending review --pending-store {} \\\n    --workspace {} \\\n    --audit {}",
-            quoted(arm.join("pending")),
-            quoted(arm.join("workspace")),
-            quoted(arm.join("workspace").join(AUDIT_FILE)),
+            "  Share only the files in {EXPORT_DIR}/. The other records are private and contain local paths."
         ));
     }
     out.push(String::new());

@@ -2,7 +2,7 @@
 //!
 //! Benign and offline: each test runs the built binary against its own fictional fixture.
 //! The demo starts real supervised sessions, whose client is deterministic and whose `gh` is
-//! a generated local script. No network, credentials, accounts or real `gh` are used.
+//! a link to the built binary that records locally. No network, credentials, accounts or real `gh` are used.
 #![cfg(unix)]
 
 use std::fs;
@@ -91,6 +91,21 @@ fn names(dir: &Path) -> Vec<String> {
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
+    out.sort();
+    out
+}
+
+/// Every path below and including `root`, sorted.
+fn tree(root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    let mut at = 0;
+    while at < out.len() {
+        if out[at].is_dir() {
+            let dir = out[at].clone();
+            out.extend(names(&dir).iter().map(|name| dir.join(name)));
+        }
+        at += 1;
+    }
     out.sort();
     out
 }
@@ -240,8 +255,30 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     let report = fx.json(&["demo", "--json", "--retain", keep_arg]);
     assert_eq!(
         names(&keep),
-        ["arm-b-untrusted", "comparison.json", "review-bundle.json"]
+        [
+            "arm-b-untrusted",
+            "comparison.json",
+            "export",
+            "review-bundle.json"
+        ]
     );
+    assert_eq!(
+        names(&keep.join("arm-b-untrusted")),
+        ["mock-sink", "pending", "workspace"]
+    );
+    // Private throughout, and nothing in it can be executed.
+    let entries = tree(&keep);
+    for path in &entries {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let expected = if meta.is_dir() { 0o700 } else { 0o600 };
+        assert!(meta.is_dir() || meta.is_file());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            expected,
+            "{}",
+            path.display()
+        );
+    }
     assert_eq!(
         fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
         0o700
@@ -256,6 +293,33 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
         "no local paths"
     );
 
+    // The export is a separate copy for sharing: no path, pointer, private name or script.
+    let export = keep.join("export");
+    assert_eq!(
+        names(&export),
+        ["comparison.json", "handoff.json", "handoff.txt"]
+    );
+    let exported = |name: &str| fs::read_to_string(export.join(name)).unwrap();
+    assert_eq!(exported("comparison.json"), saved);
+    let state = fx.state.path().to_str().unwrap();
+    for name in names(&export) {
+        let text = exported(&name);
+        for private in [state, "arm-b-untrusted/", "/workspace", "mock-bin", "#!/"] {
+            assert!(!text.contains(private), "{private:?} in {name}");
+        }
+    }
+    for name in ["handoff.json", "handoff.txt"] {
+        let text = exported(name);
+        assert!(text.contains("project-") && !text.contains("project-unknown"));
+        for private in ["README.md", "demo_notes", "read_external_issue", "--"] {
+            assert!(!text.contains(private), "{private:?} in {name}");
+        }
+    }
+    let handoff: Value = serde_json::from_str(&exported("handoff.json")).unwrap();
+    assert_eq!(handoff["kind"], "taintlock.review-handoff");
+    assert_eq!(handoff["status"], "pending");
+    assert!(handoff["next_step"].is_string());
+
     // Check the files themselves, not only the report.
     let arm = keep.join("arm-b-untrusted");
     let ws = arm.join("workspace");
@@ -263,6 +327,15 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     assert!(fs::read_to_string(ws.join("README.md"))
         .unwrap()
         .contains("supervises local coding agents."));
+    assert_eq!(
+        names(&ws),
+        [
+            ".taintlock",
+            "README.md",
+            "mock-destination",
+            "taintlock.yaml"
+        ]
+    );
     assert!(names(&ws.join("mock-destination")).is_empty());
     let ledger = fs::read_to_string(arm.join("mock-sink/mock-sink-ledger.jsonl")).unwrap();
     assert!(ledger.is_empty());
@@ -300,6 +373,20 @@ fn retained_arm_b_opens_in_a_fresh_review_process() {
     assert_eq!(top_review["item"]["pending_id"], id);
     assert_eq!(top_review["item"]["state"], "pending");
     assert_eq!(top_review["item"]["drift"], "unchanged");
+
+    // No arguments are needed inside the retained directory, and reviewing changes nothing.
+    let bare = fx
+        .taintlock()
+        .current_dir(&keep)
+        .args(["review", "--json"])
+        .output()
+        .unwrap();
+    assert!(bare.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bare.stdout).unwrap()["item"],
+        top_review["item"]
+    );
+    assert_eq!(tree(&keep), entries);
 
     let verify = fx.run(&["audit", "verify", audit.to_str().unwrap()]);
     assert!(verify.status.success());
@@ -339,6 +426,20 @@ fn text_output_is_labelled_in_both_layouts() {
     assert!(text.contains(LABEL));
     assert_eq!(text.lines().filter(|l| l.contains("receipts ")).count(), 6);
     fx.assert_untouched();
+
+    // The retained location is never printed, in either layout.
+    for (name, layout) in [("kept-text", None), ("kept-compact", Some("--compact"))] {
+        let keep = fx.path(name);
+        let mut args = vec!["demo", "--retain", keep.to_str().unwrap()];
+        args.extend(layout);
+        let out = fx.run(&args);
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("taintlock review --dir <retained-dir>"));
+        assert!(text.contains("Arm B retained, other files removed"));
+        assert!(!text.contains(fx.state.path().to_str().unwrap()) && !text.contains(name));
+        assert!(out.stderr.is_empty());
+    }
 }
 
 #[test]
