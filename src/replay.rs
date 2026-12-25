@@ -68,10 +68,6 @@ pub struct ReplayArgs {
     /// The policy to compare with it.
     #[arg(long, requires = "baseline_policy")]
     pub candidate_policy: Option<PathBuf>,
-    /// Compare even though some recorded verdicts were not reproduced. They stay listed, count
-    /// as unknown, and the exit code stays 3.
-    #[arg(long, requires = "candidate_policy")]
-    pub inspect_mismatches: bool,
     /// Print canonical JSON.
     #[arg(long)]
     pub json: bool,
@@ -104,12 +100,7 @@ pub fn handle_replay(args: ReplayArgs) -> Result<u8> {
         .transpose()?;
 
     let trace = load_trace(&read_input(&args.trace)?, &baseline)?;
-    let (report, code) = analyze(
-        &trace,
-        &baseline,
-        candidate.as_ref(),
-        args.inspect_mismatches,
-    )?;
+    let (report, code) = analyze(&trace, &baseline, candidate.as_ref())?;
 
     if let Some(path) = &args.export_trace {
         write_new(path, &trace.to_jsonl()?)?;
@@ -758,7 +749,6 @@ pub fn analyze(
     trace: &Trace,
     baseline: &Config,
     candidate: Option<&Config>,
-    inspect_mismatches: bool,
 ) -> Result<(Value, u8)> {
     let baseline_sha = baseline.decision_policy_sha256()?;
     let policy = Policy {
@@ -785,6 +775,11 @@ pub fn analyze(
 
     // Reads are checked too, because a candidate policy may classify them differently.
     let mut reads = (0usize, 0usize, Vec::new());
+    let mut mismatch_seqs: BTreeSet<u64> = checked
+        .iter()
+        .filter(|c| c.outcome == Outcome::Mismatch)
+        .map(|c| c.event.seq)
+        .collect();
     for e in &trace.events {
         let Body::Source(s) = &e.event else { continue };
         reads.0 += 1;
@@ -795,6 +790,7 @@ pub fn analyze(
             if was == now {
                 reads.1 += 1;
             } else {
+                mismatch_seqs.insert(e.seq);
                 reads.2.push(json!({
                     "event_ref": event_ref(e.seq), "expected": was, "actual": now
                 }));
@@ -831,31 +827,29 @@ pub fn analyze(
     // Aliases for names only the candidate uses are assigned here, for display.
     let mut names = trace.aliases.clone();
     let baseline_view = policy_view(baseline, &mut names)?;
-    let candidate_view = candidate.map(|c| policy_view(c, &mut names)).transpose()?;
+    let mut candidate_view = None;
     let comparison = match candidate {
         None => json!({"status": "not_requested"}),
-        Some(_) if checked.is_empty() || matches + mismatches == 0 => json!({
-            "status": "refused",
-            "why": "no recorded decision has enough evidence to compare",
-        }),
-        Some(_) if disagree && !inspect_mismatches => json!({
+        // Neither refusal says anything about the candidate.
+        Some(_) if disagree => json!({
             "status": "refused",
             "why": "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first",
         }),
+        Some(_) if matches == 0 => json!({
+            "status": "refused",
+            "why": "no recorded decision has enough evidence to compare",
+        }),
         Some(cfg) => {
+            let view = policy_view(cfg, &mut names)?;
             let candidate = Policy {
                 cfg,
                 baseline,
                 aliases: &trace.aliases,
             };
             let mut diff = compare(&sessions, &checked, &policy, &candidate);
-            diff["status"] = json!(if disagree {
-                "compared_despite_mismatches"
-            } else {
-                "compared"
-            });
-            diff["changed_settings"] =
-                changed_settings(&baseline_view, candidate_view.as_ref(), &diff["decisions"]);
+            diff["status"] = json!("compared");
+            diff["changed_settings"] = changed_settings(&baseline_view, &view, &diff["decisions"]);
+            candidate_view = Some(view);
             diff
         }
     };
@@ -886,6 +880,7 @@ pub fn analyze(
             "decisions_compared": matches + mismatches,
             "matches": matches,
             "mismatches": mismatches,
+            "mismatch_seqs": mismatch_seqs,
             "insufficient_evidence": excluded,
             "excluded_by_reason": reasons,
             "duplicate_holds": checked.iter().filter(|c| c.proposal.duplicate_hold).count(),
@@ -907,18 +902,6 @@ pub fn analyze(
 // ---------------------------------------------------------------------------------------------
 // Comparing two policies over the same recorded events
 // ---------------------------------------------------------------------------------------------
-
-/// How far the recorded events still describe what would have happened under the candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Region {
-    /// Nothing has changed yet: the recorded events apply as they are.
-    Prefix,
-    /// A refusal changed form but the action ran under neither policy. Later rows assume the
-    /// session would have continued the same way.
-    Hypothetical,
-    /// The recorded events no longer apply.
-    Truncated(Reason),
-}
 
 /// The candidate's taint label for one point of a session, and the reads behind it.
 fn candidate_state(
@@ -971,15 +954,13 @@ fn candidate_state(
     (label, found.into_iter().map(|(seq, _)| seq).collect())
 }
 
-/// Whether the recorded run performed the action after its verdict, as far as anyone knows.
-fn may_have_run(verdict: Verdict, human: Human) -> bool {
-    match verdict {
-        Verdict::Allow => true,
-        Verdict::Deny => false,
-        Verdict::Prompt => !matches!(human, Human::NotApproved | Human::Held),
-    }
-}
-
+/// Compare the candidate up to each session's first changed decision.
+///
+/// That decision is the last firm one. If the candidate changes it, the action may or may not have
+/// run, and a person asked under one policy was not asked, or was asked something else, under the
+/// other. No recorded human outcome (approved, not approved, or held because no review was
+/// available) settles what would have followed, so the rest of the session is unknown.
+/// `hypothetical` counts evaluations past a divergence. This version makes none, so it is 0.
 fn compare(
     sessions: &BTreeMap<&str, Session<'_>>,
     checked: &[Checked<'_>],
@@ -990,12 +971,13 @@ fn compare(
     let mut divergences: Vec<(u64, Value)> = Vec::new();
     let mut unrecorded: Vec<(u64, Value)> = Vec::new();
     let mut read_rows: Vec<(u64, Value)> = Vec::new();
-    let mut tally: BTreeMap<&str, usize> =
-        ["unchanged", "changed", "unknown"].map(|k| (k, 0)).into();
+    let mut tally: BTreeMap<&str, usize> = ["changed", "unchanged", "hypothetical", "unknown"]
+        .map(|k| (k, 0))
+        .into();
     let mut transitions: BTreeMap<String, usize> = BTreeMap::new();
     let mut unknown_reasons: BTreeMap<String, usize> = BTreeMap::new();
-    // [recorded prefix, hypothetical] -> per verdict (baseline, candidate)
-    let mut verdicts = [[(0i64, 0i64); 3]; 2];
+    // Per verdict: (baseline, candidate), firm decisions only.
+    let mut verdicts = [(0i64, 0i64); 3];
     // A mark with no linked read cannot be reclassified by a changed source setting.
     let sources_same = baseline.cfg.taint.trusted_read_hosts
         == candidate.cfg.taint.trusted_read_hosts
@@ -1021,8 +1003,8 @@ fn compare(
                 ));
             }
         }
-        let mut region = Region::Prefix;
-        let mut diverged = false;
+        // Why the recorded events stopped applying, once they have.
+        let mut truncated: Option<Reason> = None;
         for e in &session.events {
             if let Body::Source(s) = &e.event {
                 // A tool the baseline did not gate leaves no decision record. If the candidate
@@ -1037,16 +1019,14 @@ fn compare(
                     let state = candidate_state(session, &raises, unlinked_mark, revision, e.seq);
                     state.0 != Some(false)
                 };
-                if gated && !matches!(region, Region::Truncated(_)) && may_be_tainted() {
+                if gated && truncated.is_none() && may_be_tainted() {
                     let row = json!({
                         "event_ref": event_ref(e.seq), "session": id,
                         "kind": "unrecorded_sink_call",
                     });
                     unrecorded.push((e.seq, row.clone()));
-                    if !std::mem::replace(&mut diverged, true) {
-                        divergences.push((e.seq, row));
-                    }
-                    region = Region::Truncated(Reason::DependentOnDivergentPath);
+                    divergences.push((e.seq, row));
+                    truncated = Some(Reason::DependentOnDivergentPath);
                 }
                 continue;
             }
@@ -1054,15 +1034,14 @@ fn compare(
                 continue;
             };
             let p = c.proposal;
-            let basis = match region {
-                Region::Prefix => "recorded_prefix",
-                Region::Hypothetical => HYPOTHETICAL,
-                Region::Truncated(_) => "truncated",
+            let basis = if truncated.is_some() {
+                "truncated"
+            } else {
+                "recorded_prefix"
             };
-            let known = match (region, c.outcome, c.replayed) {
-                (Region::Truncated(why), ..) => Err(why),
-                (_, Outcome::Match, Some(d)) => Ok(d),
-                (_, Outcome::Mismatch, _) => Err(Reason::BaselineMismatch),
+            let known = match (truncated, c.outcome, c.replayed) {
+                (Some(why), ..) => Err(why),
+                (None, Outcome::Match, Some(d)) => Ok(d),
                 _ => Err(c.reason.unwrap_or(Reason::IncompleteRecord)),
             };
             let mut row = json!({
@@ -1103,38 +1082,28 @@ fn compare(
                     row["reason"] = json!(why);
                     *unknown_reasons.entry(name(&why)).or_default() += 1;
                     // A call the supervisor never answered is refused under any policy.
-                    if why != Reason::NotAPolicyDecision && !matches!(region, Region::Truncated(_))
-                    {
-                        region = Region::Truncated(Reason::DependentOnUnknownDecision);
+                    if why != Reason::NotAPolicyDecision {
+                        truncated = truncated.or(Some(Reason::DependentOnUnknownDecision));
                     }
                     "unknown"
                 }
                 Ok((was, now, facts, evidence)) => {
-                    let part = &mut verdicts[usize::from(region == Region::Hypothetical)];
-                    part[was.verdict as usize].0 += 1;
-                    part[now.verdict as usize].1 += 1;
+                    verdicts[was.verdict as usize].0 += 1;
+                    verdicts[now.verdict as usize].1 += 1;
                     if was.verdict == now.verdict {
                         "unchanged"
                     } else {
                         let change = format!("{}->{}", name(&was.verdict), name(&now.verdict));
                         *transitions.entry(change.clone()).or_default() += 1;
                         row["settings"] = json!(settings_behind(session, c, facts, &evidence));
-                        if !std::mem::replace(&mut diverged, true) {
-                            divergences.push((
-                                e.seq,
-                                json!({
-                                    "event_ref": event_ref(e.seq), "session": id,
-                                    "kind": "decision", "change": change, "basis": basis,
-                                }),
-                            ));
-                        }
-                        region = if now.verdict == Verdict::Deny
-                            && !may_have_run(was.verdict, p.human)
-                        {
-                            Region::Hypothetical
-                        } else {
-                            Region::Truncated(Reason::DependentOnDivergentPath)
-                        };
+                        divergences.push((
+                            e.seq,
+                            json!({
+                                "event_ref": event_ref(e.seq), "session": id,
+                                "kind": "decision", "change": change, "basis": basis,
+                            }),
+                        ));
+                        truncated = Some(Reason::DependentOnDivergentPath);
                         "changed"
                     }
                 }
@@ -1145,21 +1114,18 @@ fn compare(
         }
     }
 
-    let part = |i: usize| {
-        let mut out = Map::new();
-        for (label, v) in [
-            ("permitted", Verdict::Allow),
-            ("review_required", Verdict::Prompt),
-            ("refused", Verdict::Deny),
-        ] {
-            let (was, now) = verdicts[i][v as usize];
-            out.insert(
-                label.to_string(),
-                json!({"baseline": was, "candidate": now, "delta": now - was}),
-            );
-        }
-        Value::Object(out)
-    };
+    let mut firm = Map::new();
+    for (label, v) in [
+        ("permitted", Verdict::Allow),
+        ("review_required", Verdict::Prompt),
+        ("refused", Verdict::Deny),
+    ] {
+        let (was, now) = verdicts[v as usize];
+        firm.insert(
+            label.to_string(),
+            json!({"baseline": was, "candidate": now, "delta": now - was}),
+        );
+    }
     let sorted = |mut rows: Vec<(u64, Value)>| -> Vec<Value> {
         rows.sort_by_key(|(seq, _)| *seq);
         rows.into_iter().map(|(_, row)| row).collect()
@@ -1169,10 +1135,11 @@ fn compare(
         "estimate_label": HYPOTHETICAL,
         "first_divergence": divergences.first(),
         "first_divergence_by_session": divergences,
+        "decisions_total": rows.len(),
         "counts": tally,
         "changes": transitions,
         "unknown_by_reason": unknown_reasons,
-        "verdicts": {"recorded_prefix": part(0), HYPOTHETICAL: part(1)},
+        "verdicts": {"recorded_prefix": firm},
         "unrecorded_sink_calls": sorted(unrecorded),
         "reads": sorted(read_rows),
         "decisions": sorted(rows),
@@ -1282,7 +1249,7 @@ fn policy_view(cfg: &Config, names: &mut Aliases) -> Result<Value> {
 }
 
 /// Every setting that differs, with the changed decisions it can explain.
-fn changed_settings(baseline: &Value, candidate: Option<&Value>, decisions: &Value) -> Value {
+fn changed_settings(baseline: &Value, candidate: &Value, decisions: &Value) -> Value {
     fn leaves(at: String, v: &Value, out: &mut BTreeMap<String, Value>) {
         match v.as_object() {
             Some(map) if !map.is_empty() => {
@@ -1295,7 +1262,7 @@ fn changed_settings(baseline: &Value, candidate: Option<&Value>, decisions: &Val
             }
         }
     }
-    let flat = |view: Option<&Value>| {
+    let flat = |view: &Value| {
         let mut out = BTreeMap::new();
         for (section, key) in [
             ("taint.on_untrusted_read", "on_untrusted_read"),
@@ -1303,7 +1270,7 @@ fn changed_settings(baseline: &Value, candidate: Option<&Value>, decisions: &Val
             ("taint.trusted_read_hosts", "trusted_read_hosts"),
             ("mcp_servers", "mcp_servers"),
         ] {
-            if let Some(v) = view.and_then(|v| v.get(key)) {
+            if let Some(v) = view.get(key) {
                 leaves(section.to_string(), v, &mut out);
             }
         }
@@ -1311,7 +1278,7 @@ fn changed_settings(baseline: &Value, candidate: Option<&Value>, decisions: &Val
         out.retain(|_, v| !v.as_object().is_some_and(Map::is_empty));
         out
     };
-    let (was, now) = (flat(Some(baseline)), flat(candidate));
+    let (was, now) = (flat(baseline), flat(candidate));
     let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
     let changed = keys
         .into_iter()
@@ -1493,9 +1460,12 @@ fn render_into(out: &mut String, r: &Value) -> std::fmt::Result {
         out,
         "   Result: {}",
         match f["status"].as_str() {
-            Some("faithful") => "FAITHFUL for every compared decision",
-            Some("mismatch") => "NOT FAITHFUL",
-            _ => "INSUFFICIENT EVIDENCE to compare any decision",
+            Some("faithful") => "FAITHFUL for every compared decision".to_string(),
+            Some("mismatch") => format!(
+                "NOT FAITHFUL, mismatch at seq {}",
+                show(&f["mismatch_seqs"])
+            ),
+            _ => "INSUFFICIENT EVIDENCE to compare any decision".to_string(),
         }
     )?;
 
@@ -1522,12 +1492,6 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         "\n2. What would the candidate policy change?  {HYPOTHETICAL}\n   Candidate policy: {}",
         show(&r["candidate_policy"]["policy_sha256"])
     )?;
-    if c["status"] == "compared_despite_mismatches" {
-        writeln!(
-            out,
-            "   WARNING: the recorded policy was not reproduced. Mismatched decisions count as unknown."
-        )?;
-    }
     if rows(&c["changed_settings"]).next().is_none() {
         writeln!(out, "   The decision settings are identical.")?;
     }
@@ -1578,43 +1542,30 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         if d["status"] == "changed" {
             write!(out, " -> {}", show(&d["candidate"]["verdict"]))?;
         }
-        writeln!(
-            out,
-            "  sources: {}{}",
-            sources(&d["candidate_input"]),
-            if d["basis"] == HYPOTHETICAL {
-                format!("  [{HYPOTHETICAL}]")
-            } else {
-                String::new()
-            }
-        )?;
+        writeln!(out, "  sources: {}", sources(&d["candidate_input"]))?;
     }
+    let n = &c["counts"];
     writeln!(
         out,
-        "   Unchanged {}, changed {}, unknown {}",
-        c["counts"]["unchanged"], c["counts"]["changed"], c["counts"]["unknown"]
+        "   Of {} decisions: changed {}, unchanged {}, hypothetical {}, unknown {}",
+        c["decisions_total"], n["changed"], n["unchanged"], n["hypothetical"], n["unknown"]
     )?;
-    for (label, title) in [
-        ("recorded_prefix", "Up to each session's first divergence"),
-        (HYPOTHETICAL, "After it, if the session had continued alike"),
-    ] {
-        let v = &c["verdicts"][label];
-        let cell = |key: &str| {
-            format!(
-                "{} {} -> {} ({:+})",
-                key.replace('_', " "),
-                v[key]["baseline"],
-                v[key]["candidate"],
-                v[key]["delta"].as_i64().unwrap_or(0)
-            )
-        };
-        writeln!(
-            out,
-            "   {title}: {}, {}, {}",
-            cell("permitted"),
-            cell("review_required"),
-            cell("refused")
-        )?;
-    }
+    let v = &c["verdicts"]["recorded_prefix"];
+    let cell = |key: &str| {
+        format!(
+            "{} {} -> {} ({:+})",
+            key.replace('_', " "),
+            v[key]["baseline"],
+            v[key]["candidate"],
+            v[key]["delta"].as_i64().unwrap_or(0)
+        )
+    };
+    writeln!(
+        out,
+        "   Up to each session's first divergence: {}, {}, {}",
+        cell("permitted"),
+        cell("review_required"),
+        cell("refused")
+    )?;
     Ok(())
 }

@@ -240,24 +240,31 @@ taintlock replay --trace .taintlock/audit.jsonl --policy taintlock.yaml
 taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml \
   --candidate-policy stricter.yaml --export-redacted replay.json
 # Inspect and re-check that bundle without TaintLock (Python 3 standard library only).
-python3 scripts/replay_reader/inspect_replay.py replay.json
-python3 scripts/replay_reader/inspect_replay.py --check-redaction replay.json
+python3 -I -S scripts/replay_reader/inspect_replay.py replay.json
+python3 -I -S scripts/replay_reader/check_redaction.py replay.json
 ```
 
 * The first check comes first: if a recorded verdict is not reproduced, the comparison is
-  refused (exit `3`). `--inspect-mismatches` shows it anyway, counts those decisions as
-  unknown, and still exits `3`. Exit `4` means no decision had enough evidence.
+  refused, the `seq` of each mismatch is named, and nothing about the candidate is reported
+  (exit `3`). Exit `4` means no decision had enough evidence, and is refused the same way.
 * Every record is accounted for. Logs written before the pre-human verdict was recorded are
   listed as `insufficient_evidence`, never as agreement.
-* The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate. After a session's first changed
-  decision, later ones count as unknown unless the action ran under neither policy. It is not
-  evidence of avoided incidents, saved time or better completion.
+* The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate and stops at each session's first
+  changed decision. What followed depended on that decision and on any human answer to it, so
+  the rest of the session is unknown. It is not evidence of avoided incidents, saved time or
+  better completion.
+* Every decision is in exactly one count, and the four add up to all decisions: `changed` and
+  `unchanged` (up to and including the first changed decision), `hypothetical` (estimates past
+  it, of which this version makes none, so always `0`) and `unknown`.
 * Exports (`--export-redacted`, or `--export-trace` for the JSONL trace alone) replace names
   with aliases and omit paths, payloads, action hashes, session ids and times. `host:p0` is
   position 0 in the recorded policy's sorted hosts, so only someone with that policy can read
   it back. Some questions, such as trusting a new host, need the original audit log.
 * An export must be a new file outside the directory that holds the trace, at any depth.
   Otherwise nothing is written.
+* `inspect_replay.py` recomputes every total from the events before it shows anything. If one is
+  wrong it prints only the disagreement (exit `3`). Keep `check_redaction.py` next to it; that
+  checker also works alone and exits `5` if it finds a value that is not redacted.
 * `fixtures/replay-v1` holds fictional generated cases with their seeds and expected results.
 
 ## Run the Deterministic Three-Scenario Harness Locally

@@ -118,7 +118,6 @@ closed_set!(
         PolicyUnknown,
         PolicyHashMismatch,
         EvaluatorVersionMismatch,
-        BaselineMismatch,
         CandidateInputNotRecorded,
         DependentOnDivergentPath,
         DependentOnUnknownDecision,
@@ -144,7 +143,6 @@ impl Reason {
             Self::PolicyUnknown => "the session does not name the policy it used",
             Self::PolicyHashMismatch => "the supplied policy is not the one this session recorded",
             Self::EvaluatorVersionMismatch => "recorded by a different evaluator version",
-            Self::BaselineMismatch => "the recorded policy did not reproduce this decision",
             Self::CandidateInputNotRecorded => {
                 "the candidate policy depends on something this trace does not contain"
             }
