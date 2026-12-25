@@ -28,58 +28,116 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// Fill locators that were not given explicitly from `--dir`. Explicit paths win.
+    /// Fill locators that were not given explicitly from `--dir`, or from the current
+    /// directory when no locator was given at all. Explicit paths win.
     fn locate(&mut self) -> Result<()> {
-        if let Some(dir) = &self.dir {
-            let root = fs::canonicalize(dir)
-                .ok()
-                .filter(|d| d.is_dir())
-                .ok_or_else(|| perr("--dir is not a readable directory"))?;
-            let listed = match fs::read(root.join(BUNDLE_FILE)) {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .filter(Value::is_object)
-                    .ok_or_else(|| perr("review-bundle.json in --dir is not a JSON object"))?,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Value::Null,
-                Err(_) => return Err(perr("review-bundle.json in --dir could not be read")),
-            };
-            let find = |key: &str, names: &[&str]| -> Result<Option<PathBuf>> {
-                if !listed[key].is_null() {
-                    // Metadata may only name something inside the bundle.
-                    return listed[key]
-                        .as_str()
-                        .and_then(|rel| fs::canonicalize(root.join(rel)).ok())
-                        .filter(|path| path.starts_with(&root))
-                        .map(Some)
-                        .ok_or_else(|| {
-                            perr(format!(
-                                "review-bundle.json: \"{key}\" is missing or outside --dir"
-                            ))
-                        });
-                }
-                Ok(names.iter().map(|n| root.join(n)).find(|p| p.exists()))
-            };
-            if self.store.is_none() {
-                self.store = find("pending_store", &["pending", "pending-store"])?;
-            }
-            if self.audit.is_none() {
-                self.audit = find("audit", &["audit.jsonl"])?;
-            }
-            if self.workspace.is_none() {
-                self.workspace = find("workspace", &["workspace", "ws"])?;
-            }
-            if self.store.is_none() && self.audit.is_none() {
-                return Err(perr(
-                    "nothing to review in --dir: expected pending/ or audit.jsonl (or review-bundle.json); pass --pending-store or --audit explicitly",
-                ));
-            }
+        let implicit = self.dir.is_none() && self.store.is_none() && self.audit.is_none();
+        if self.dir.is_none() && !implicit {
+            return Ok(());
+        }
+        let (dir, place) = match &self.dir {
+            Some(dir) => (dir.clone(), "--dir"),
+            None => (PathBuf::from("."), "the current directory"),
+        };
+        let root = fs::canonicalize(dir)
+            .ok()
+            .filter(|d| d.is_dir())
+            .ok_or_else(|| perr(format!("{place} is not a readable directory")))?;
+        let bundle = Bundle::read(root, place)?;
+        if self.store.is_none() {
+            self.store = bundle.find(
+                "pending_store",
+                &["pending", "pending-store"],
+                "--pending-store",
+            )?;
+        }
+        if self.audit.is_none() {
+            self.audit = bundle.find("audit", &["audit.jsonl"], "--audit")?;
         }
         if self.store.is_none() && self.audit.is_none() {
-            return Err(perr(
-                "nothing to review: pass --pending-store <DIR> (the --pending-dir used by `taintlock run --non-interactive hold`), --audit <FILE>, or --dir <DIR> containing them",
-            ));
+            return Err(perr(if implicit {
+                "nothing to review: pass --pending-store <DIR> (the --pending-dir used by `taintlock run --non-interactive hold`), --audit <FILE>, or --dir <DIR> containing them, or run this inside a directory that holds them"
+            } else {
+                "nothing to review in --dir: expected pending/ or audit.jsonl (or review-bundle.json); pass --pending-store or --audit explicitly"
+            }));
+        }
+        if self.workspace.is_none() {
+            self.workspace = bundle.find("workspace", &["workspace", "ws"], "--workspace")?;
         }
         Ok(())
+    }
+}
+
+/// A directory searched for review inputs. Nothing outside its canonical root is accepted.
+struct Bundle {
+    root: PathBuf,
+    place: &'static str,
+    listed: Value,
+}
+
+impl Bundle {
+    fn read(root: PathBuf, place: &'static str) -> Result<Self> {
+        let mut bundle = Self {
+            root,
+            place,
+            listed: Value::Null,
+        };
+        if let Some(path) = bundle.candidate(BUNDLE_FILE)? {
+            let bytes = fs::read(path)
+                .map_err(|_| perr(format!("{BUNDLE_FILE} in {place} could not be read")))?;
+            bundle.listed = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| perr(format!("{BUNDLE_FILE} in {place} is not a JSON object")))?;
+        }
+        Ok(bundle)
+    }
+
+    /// Canonical path of `rel`, or `None` if it does not resolve strictly inside the root.
+    fn contained(&self, rel: &str) -> Option<PathBuf> {
+        fs::canonicalize(self.root.join(rel))
+            .ok()
+            .filter(|path| path.starts_with(&self.root) && path != &self.root)
+    }
+
+    /// `Ok(None)` when `name` does not exist. A link that leaves the root is an error.
+    fn candidate(&self, name: &str) -> Result<Option<PathBuf>> {
+        match fs::symlink_metadata(self.root.join(name)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => self.contained(name).map(Some).ok_or_else(|| {
+                perr(format!(
+                    "{name} in {place} is unreadable or resolves outside {place}",
+                    place = self.place
+                ))
+            }),
+        }
+    }
+
+    /// The one path for a role: named by the bundle file, or the only conventional match.
+    fn find(&self, key: &str, names: &[&str], flag: &str) -> Result<Option<PathBuf>> {
+        let place = self.place;
+        if !self.listed[key].is_null() {
+            return self.listed[key]
+                .as_str()
+                .and_then(|rel| self.contained(rel))
+                .map(Some)
+                .ok_or_else(|| {
+                    perr(format!(
+                        "{BUNDLE_FILE}: \"{key}\" is missing or outside {place}"
+                    ))
+                });
+        }
+        let mut found = BTreeSet::new();
+        for name in names {
+            found.extend(self.candidate(name)?);
+        }
+        if found.len() > 1 {
+            return Err(perr(format!(
+                "ambiguous: {place} contains {} and they are different; pass {flag} explicitly",
+                names.join(" and ")
+            )));
+        }
+        Ok(found.pop_first())
     }
 }
 

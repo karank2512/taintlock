@@ -336,6 +336,7 @@ pub struct ReviewArgs {
     /// Directory holding a retained run. Finds `pending/` (or `pending-store/`),
     /// `audit.jsonl` and `workspace/` (or `ws/`), or the relative paths named by an optional
     /// `review-bundle.json` (`pending_store`, `audit`, `workspace`). Explicit flags win.
+    /// Without --dir, --pending-store or --audit, the current directory is searched.
     #[arg(long)]
     pub dir: Option<PathBuf>,
     /// Pending store written by `run --non-interactive hold`. Optional with --audit or --dir.

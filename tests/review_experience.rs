@@ -193,7 +193,12 @@ async fn session(fx: &Fixture, gate: Arc<dyn ApprovalGate>, body: &str) -> Optio
 }
 
 fn cli(fx: &Fixture, args: &[&str]) -> Output {
+    cli_in(fx, &fx.tmp, args)
+}
+
+fn cli_in(fx: &Fixture, cwd: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .current_dir(cwd)
         .arg("review")
         .args(args)
         .env("HOME", fx.root.path().join("home/fictional-person"))
@@ -682,4 +687,80 @@ fn locators_are_discovered_in_a_bundle_and_errors_are_helpful() {
         fails(&fx, &["--pending-store", p(&fx.pending), "--id", &unknown])
             .contains("pending record not found")
     );
+}
+
+#[test]
+fn discovery_rejects_ambiguity_and_links_that_leave_the_directory() {
+    use std::os::unix::fs::symlink;
+    let fx = fixture();
+    let (id, _) = hold(&gate(&fx, now()), "sess-one", "one");
+    let base = fx.pending.parent().unwrap().to_path_buf();
+    let ok = |cwd: &Path, args: &[&str]| -> Value {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = cli_in(&fx, cwd, &all);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    // The same rules apply to --dir and to the implicit current directory.
+    let both_fail = |expected: &str| {
+        for (cwd, args) in [(&fx.tmp, vec!["--dir", p(&base)]), (&base, vec![])] {
+            let out = cli_in(&fx, cwd, &args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(err.contains(expected), "missing {expected:?} in {err}");
+            assert!(!err.contains(p(&base)), "path in {err}");
+        }
+    };
+
+    let bare = ok(&base, &[]);
+    assert_eq!(bare["pending_id"], id.as_str());
+    assert_eq!(bare["answers"]["what_changed"]["drift"], "unchanged");
+
+    // Two names for one directory are not ambiguous.
+    symlink("pending", base.join("pending-store")).unwrap();
+    symlink("ws", base.join("workspace")).unwrap();
+    assert_eq!(ok(&base, &[])["pending_id"], id.as_str());
+    assert_eq!(ok(&fx.tmp, &["--dir", p(&base)])["status"], "pending");
+
+    // Two different directories are, until the caller or the bundle file names one.
+    fs::remove_file(base.join("pending-store")).unwrap();
+    PendingStore::create(&base.join("pending-store")).unwrap();
+    both_fail("pass --pending-store explicitly");
+    let named = ok(
+        &fx.tmp,
+        &["--dir", p(&base), "--pending-store", p(&fx.pending)],
+    );
+    assert_eq!(named["pending_id"], id.as_str());
+    let bundle = base.join("review-bundle.json");
+    fs::write(&bundle, r#"{"pending_store": "pending"}"#).unwrap();
+    assert_eq!(ok(&base, &[])["pending_id"], id.as_str());
+    fs::remove_file(&bundle).unwrap();
+    fs::remove_dir_all(base.join("pending-store")).unwrap();
+
+    fs::remove_file(base.join("workspace")).unwrap();
+    fs::create_dir(base.join("workspace")).unwrap();
+    both_fail("pass --workspace explicitly");
+    fs::remove_dir(base.join("workspace")).unwrap();
+
+    // Links that leave the directory are refused for every name, including dangling ones.
+    let outside = fx.root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "{}").unwrap();
+    for (name, target) in [
+        ("pending-store", outside.clone()),
+        ("workspace", outside.clone()),
+        ("audit.jsonl", outside.join("file")),
+        ("review-bundle.json", outside.join("file")),
+        ("workspace", outside.join("absent")),
+    ] {
+        symlink(target, base.join(name)).unwrap();
+        both_fail("resolves outside");
+        fs::remove_file(base.join(name)).unwrap();
+    }
+    symlink(&outside, base.join("escape")).unwrap();
+    fs::write(&bundle, r#"{"workspace": "escape"}"#).unwrap();
+    both_fail("\"workspace\" is missing or outside");
 }
