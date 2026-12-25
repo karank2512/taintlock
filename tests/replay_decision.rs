@@ -140,8 +140,10 @@ fn jsonl(lines: &[Value]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Written to its own directory, because nothing can be exported next to a trace.
 fn write_trace(dir: &TempDir, lines: &[Value]) -> PathBuf {
-    let path = dir.path().join("edited.jsonl");
+    let path = dir.path().join("input/edited.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, jsonl(lines)).unwrap();
     path
 }
@@ -619,6 +621,92 @@ fn the_redaction_check_and_reader_reject_altered_bundles() {
     let mut bundle = clean.clone();
     bundle["replay_schema_version"] = json!(2);
     assert_eq!(run(&bundle, &[]).status.code(), Some(2));
+}
+
+#[test]
+fn exports_inside_the_input_directory_are_refused_before_any_write() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input");
+    fs::create_dir_all(input.join("deep/er")).unwrap();
+    let trace = input.join("audit.jsonl");
+    fs::copy(fixture("F2/2001"), &trace).unwrap();
+    // The same directory under other names.
+    let (dir_link, file_link) = (dir.path().join("linked"), dir.path().join("other/a.jsonl"));
+    std::os::unix::fs::symlink(&input, &dir_link).unwrap();
+    fs::create_dir(dir.path().join("other")).unwrap();
+    std::os::unix::fs::symlink(&trace, &file_link).unwrap();
+    let before = tree(&input);
+    let files = |at: &Path| tree(at).len();
+    let count = files(dir.path());
+
+    let run = |trace: &Path, cwd: &Path, exports: &[(&str, &Path)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_taintlock"));
+        command.current_dir(cwd).arg("replay").arg("--trace");
+        command
+            .arg(trace)
+            .args(["--policy", &policy_path(RECORDED)]);
+        for (flag, path) in exports {
+            command.arg(flag).arg(path);
+        }
+        command.output().unwrap()
+    };
+    let refused = |out: Output, why: &str, case: &str| {
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{case}: {error}");
+        assert!(error.contains(why), "{case}: {error}");
+        assert!(out.stdout.is_empty(), "{case}");
+        assert_eq!(files(dir.path()), count, "{case}: nothing was written");
+        assert_eq!(tree(&input), before, "{case}");
+    };
+    let inside = "inside the directory that holds the trace";
+    let good = dir.path().join("good.json");
+    for (flag, other) in [
+        ("--export-trace", "--export-redacted"),
+        ("--export-redacted", "--export-trace"),
+    ] {
+        for (case, path) in [
+            ("sibling", input.join("out.json")),
+            ("descendant", input.join("deep/er/out.json")),
+            ("missing descendant", input.join("new/dir/out.json")),
+            ("dots", dir.path().join("other/../input/deep/../out.json")),
+            ("linked directory", dir_link.join("deep/out.json")),
+        ] {
+            let case = format!("{flag} {case}");
+            refused(run(&trace, dir.path(), &[(flag, &path)]), inside, &case);
+            // A good destination is not written either when the other one is refused.
+            let both = [(other, good.as_path()), (flag, path.as_path())];
+            refused(run(&trace, dir.path(), &both), inside, &case);
+        }
+        // Relative names, with the trace in the current directory.
+        let relative = [(flag, Path::new("out.json"))];
+        let out = run(Path::new("audit.jsonl"), &input, &relative);
+        refused(out, inside, "relative");
+        // A linked trace protects the directory of the link and that of the file.
+        for path in [input.join("out.json"), dir.path().join("other/out.json")] {
+            let out = run(&file_link, dir.path(), &[(flag, &path)]);
+            refused(out, inside, "linked trace");
+        }
+        // The other refusals come before any write as well.
+        let both = [(other, good.as_path()), (flag, trace.as_path())];
+        refused(run(&trace, dir.path(), &both), "already exists", flag);
+        let missing = dir.path().join("missing/out.json");
+        let both = [(other, good.as_path()), (flag, missing.as_path())];
+        refused(run(&trace, dir.path(), &both), "does not exist", flag);
+        let both = [(other, good.as_path()), (flag, good.as_path())];
+        refused(run(&trace, dir.path(), &both), "different files", flag);
+    }
+
+    // A directory whose name only starts the same is outside.
+    let near = dir.path().join("input-exports");
+    fs::create_dir(&near).unwrap();
+    let (a, b) = (near.join("a.json"), near.join("a.jsonl"));
+    let both = [
+        ("--export-redacted", a.as_path()),
+        ("--export-trace", b.as_path()),
+    ];
+    assert_eq!(run(&trace, &input, &both).status.code(), Some(0));
+    assert!(a.is_file() && b.is_file());
+    assert_eq!(tree(&input), before);
 }
 
 #[test]

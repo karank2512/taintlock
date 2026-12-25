@@ -35,6 +35,7 @@ pub const EXIT_NOT_FAITHFUL: u8 = 3;
 /// No recorded decision carries enough evidence to compare.
 pub const EXIT_NO_EVIDENCE: u8 = 4;
 
+const ALREADY_EXISTS: &str = "the export file already exists; nothing was overwritten";
 const MAX_TRACE_BYTES: u64 = 64 * 1024 * 1024;
 /// Reads listed per decision; the total is always given.
 const MAX_EVIDENCE: usize = 8;
@@ -74,15 +75,24 @@ pub struct ReplayArgs {
     /// Print canonical JSON.
     #[arg(long)]
     pub json: bool,
-    /// Write a redacted JSON bundle (events, policies, results) to a new file.
+    /// Write a redacted JSON bundle (events, policies, results) to a new file outside the
+    /// directory that holds the trace.
     #[arg(long)]
     pub export_redacted: Option<PathBuf>,
-    /// Write only the redacted JSONL trace to a new file.
+    /// Write only the redacted JSONL trace to a new file outside the directory that holds the
+    /// trace.
     #[arg(long)]
     pub export_trace: Option<PathBuf>,
 }
 
 pub fn handle_replay(args: ReplayArgs) -> Result<u8> {
+    // Both destinations are settled before anything is read or written.
+    let exports: Vec<&Path> = [&args.export_trace, &args.export_redacted]
+        .into_iter()
+        .filter_map(|path| path.as_deref())
+        .collect();
+    check_exports(&args.trace, &exports)?;
+
     let baseline_path = args.policy.as_ref().or(args.baseline_policy.as_ref());
     let baseline = Config::from_file(
         baseline_path.ok_or_else(|| replay_error("--policy or --baseline-policy is required"))?,
@@ -121,6 +131,77 @@ pub fn handle_replay(args: ReplayArgs) -> Result<u8> {
     Ok(code)
 }
 
+/// Refuse a destination that exists, that lies anywhere below the trace's directory, or that both
+/// exports share. Symbolic links and `..` are resolved first, so another spelling does not help.
+fn check_exports(trace: &Path, exports: &[&Path]) -> Result<()> {
+    if exports.is_empty() {
+        return Ok(());
+    }
+    let missing = |_| replay_error("could not open the trace");
+    let real = trace.canonicalize().map_err(missing)?;
+    // A linked trace has two directories: the link's and the file's.
+    let mut inputs = vec![parent_dir(trace).canonicalize().map_err(missing)?];
+    inputs.push(if real.is_dir() {
+        real
+    } else {
+        parent_dir(&real).to_path_buf()
+    });
+
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for path in exports {
+        if path.symlink_metadata().is_ok() {
+            return Err(replay_error(ALREADY_EXISTS));
+        }
+        let path = resolve_new(path)?;
+        if inputs.iter().any(|dir| path.starts_with(dir)) {
+            return Err(replay_error(
+                "an export cannot be written inside the directory that holds the trace; nothing was written",
+            ));
+        }
+        if !parent_dir(&path).is_dir() {
+            return Err(replay_error(
+                "the export directory does not exist; nothing was written",
+            ));
+        }
+        if resolved.contains(&path) {
+            return Err(replay_error(
+                "the two exports need different files; nothing was written",
+            ));
+        }
+        resolved.push(path);
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
+        Some(dir) => dir,
+        None => path,
+    }
+}
+
+/// The real path of a file that does not exist yet: its deepest existing ancestor, resolved, and
+/// the remaining names.
+fn resolve_new(path: &Path) -> Result<PathBuf> {
+    let unresolved = || replay_error("could not resolve the export path; nothing was written");
+    let mut names = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(mut real) = at.canonicalize() {
+            real.extend(names.iter().rev());
+            return Ok(real);
+        }
+        // Something is there but does not resolve, such as a dangling link.
+        if at.symlink_metadata().is_ok() {
+            return Err(unresolved());
+        }
+        // `None` for `..`, whose meaning depends on a directory that does not exist.
+        names.push(at.file_name().ok_or_else(unresolved)?);
+        at = parent_dir(at);
+    }
+}
+
 /// Read the whole input once, so every step sees the same bytes.
 fn read_input(path: &Path) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
@@ -152,9 +233,7 @@ fn write_new(path: &Path, content: &str) -> Result<()> {
     created
         .and_then(|mut f| f.write_all(content.as_bytes()))
         .map_err(|err| match err.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                replay_error("the export file already exists; nothing was overwritten")
-            }
+            std::io::ErrorKind::AlreadyExists => replay_error(ALREADY_EXISTS),
             _ => replay_error("could not write the export file"),
         })
 }

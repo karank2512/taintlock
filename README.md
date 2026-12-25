@@ -256,6 +256,8 @@ python3 scripts/replay_reader/inspect_replay.py --check-redaction replay.json
   with aliases and omit paths, payloads, action hashes, session ids and times. `host:p0` is
   position 0 in the recorded policy's sorted hosts, so only someone with that policy can read
   it back. Some questions, such as trusting a new host, need the original audit log.
+* An export must be a new file outside the directory that holds the trace, at any depth.
+  Otherwise nothing is written.
 * `fixtures/replay-v1` holds fictional generated cases with their seeds and expected results.
 
 ## Run the Deterministic Three-Scenario Harness Locally
