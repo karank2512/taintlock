@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::error::{Result, TaintLockError};
 use crate::hook_policy::{
-    HookAck, HookObserver, HookRefusal, HookReply, HookSessionStart, HookToolCall,
+    refuse, HookAck, HookObserver, HookRefusal, HookReply, HookSessionStart, HookSinkReply,
+    HookSinkRequest, HookToolCall,
 };
 use crate::taint::{
     constant_time_eq, mint_random_hex_token, ApprovalGate, GateClosure, SinkAction,
@@ -68,6 +69,9 @@ pub enum IpcOp {
     ObserveHookRead(HookToolCall),
     /// A tool finished. Never lowers taint.
     ObserveHookPostTool(HookToolCall),
+    /// Something arrived at a receiver. Decides it and uses up the admitted call it belongs to,
+    /// in one step.
+    ConsumeHookAdmission(HookSinkRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,7 @@ pub struct IpcResponse {
 #[serde(untagged)]
 enum Answer {
     Hook(HookReply),
+    HookSink(HookSinkReply),
     Other(IpcResponse),
 }
 
@@ -179,6 +184,14 @@ struct IpcState {
 }
 
 impl IpcState {
+    fn hooks(&self) -> HookObserver<'_> {
+        HookObserver {
+            engine: &self.taint,
+            audit: self.audit.as_deref(),
+            session_id: &self.session_id,
+        }
+    }
+
     fn seal(&self) {
         let _held = self.audit.as_ref().map(|audit| audit.lock());
         self.sealed.store(true, Ordering::SeqCst);
@@ -485,7 +498,11 @@ async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
             | IpcOp::ObserveHookPostTool(_)
     );
     if admits && state.closing.load(Ordering::SeqCst) {
-        return Answer::Other(IpcResponse::err(503, "supervisor is shutting down"));
+        const CLOSING: &str = "supervisor is shutting down";
+        return match &req.op {
+            IpcOp::ConsumeHookAdmission(ask) => refused_delivery(state, ask, 503, CLOSING),
+            _ => Answer::Other(IpcResponse::err(503, CLOSING)),
+        };
     }
     match req.op {
         IpcOp::ObserveHookSessionStart(start) => {
@@ -497,8 +514,33 @@ async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
         IpcOp::ObserveHookPostTool(call) => {
             observe_hook(state, move |hooks| hooks.post_tool(&call)).await
         }
+        IpcOp::ConsumeHookAdmission(ask) => {
+            let worker = (Arc::clone(state), ask.clone());
+            let decided = tokio::task::spawn_blocking(move || {
+                let (state, ask) = worker;
+                state.hooks().consume_admission(&ask)
+            });
+            match decided.await {
+                Ok(reply) => Answer::HookSink(reply),
+                Err(_) => refused_delivery(state, &ask, 500, "internal hook worker failure"),
+            }
+        }
         op => Answer::Other(process_ipc_op(op, state).await),
     }
+}
+
+fn refused_delivery(
+    state: &IpcState,
+    ask: &HookSinkRequest,
+    status: u16,
+    reason: &'static str,
+) -> Answer {
+    let revision = state.taint.revision();
+    Answer::HookSink(HookSinkReply::new(
+        ask,
+        revision,
+        Some(refuse(status, reason)),
+    ))
 }
 
 async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
@@ -633,7 +675,8 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
         }
         IpcOp::ObserveHookSessionStart(_)
         | IpcOp::ObserveHookRead(_)
-        | IpcOp::ObserveHookPostTool(_) => IpcResponse::err(500, "hook event was not dispatched"),
+        | IpcOp::ObserveHookPostTool(_)
+        | IpcOp::ConsumeHookAdmission(_) => IpcResponse::err(500, "hook event was not dispatched"),
         IpcOp::ClearTaint { admin_nonce } => {
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
@@ -678,13 +721,7 @@ async fn observe_hook(
     handle: impl FnOnce(HookObserver<'_>) -> std::result::Result<HookAck, HookRefusal> + Send + 'static,
 ) -> Answer {
     let state = Arc::clone(state);
-    let handled = tokio::task::spawn_blocking(move || {
-        handle(HookObserver {
-            engine: &state.taint,
-            audit: state.audit.as_deref(),
-            session_id: &state.session_id,
-        })
-    });
+    let handled = tokio::task::spawn_blocking(move || handle(state.hooks()));
     match handled.await {
         Ok(Ok(hook)) => Answer::Hook(HookReply { status: 200, hook }),
         Ok(Err(refusal)) => Answer::Other(IpcResponse::err(refusal.status, refusal.reason)),
@@ -816,7 +853,7 @@ mod audit_tests {
         let token = token.to_string();
         match answer(IpcRequest { token, op }, state).await {
             Answer::Other(response) => response,
-            Answer::Hook(reply) => panic!("not a hook request: {reply:?}"),
+            other => panic!("not a plain request: {other:?}"),
         }
     }
 
@@ -883,6 +920,26 @@ mod audit_tests {
         let state = state(dir.path());
         state.closing.store(true, Ordering::SeqCst);
         assert_eq!(ask(&state, "fixture", push()).await.status, 503);
+        let IpcOp::CheckSink { action, .. } = push() else {
+            unreachable!()
+        };
+        let delivery = HookSinkRequest {
+            request_id: "0123456789abcdef0123456789abcdef".into(),
+            session_id: "fixture".into(),
+            event_ref: "hook_0123456789abcdef".into(),
+            expected_revision: 0,
+            action,
+            body_digest: "00".repeat(32),
+        };
+        let request = IpcRequest {
+            token: "fixture".into(),
+            op: IpcOp::ConsumeHookAdmission(delivery.clone()),
+        };
+        let Answer::HookSink(refused) = answer(request, &state).await else {
+            panic!("a delivery is answered in its own shape");
+        };
+        assert_eq!((refused.status, refused.hook_sink.allow), (503, false));
+        assert_eq!(refused.hook_sink.request_id, delivery.request_id);
         let mark = IpcOp::MarkUntrusted {
             surface: AuditSurface::Mcp,
             source: "fixture".into(),

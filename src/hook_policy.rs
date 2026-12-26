@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::config::{McpServerConfig, TaintSinkClass, TaintSourceClass};
 use crate::hook_adapter::HookEvent;
-use crate::lockfile::sha256_hex;
+use crate::lockfile::{sha256_hex, validate_raw_sha256_hex};
 use crate::provenance::{
     classify_tool_read, new_ref, Classification, HOOK_CHANNEL, ORPHAN_BASIS, PRETOOL_BASIS,
     PROVENANCE_SCHEMA, READ_INTENT_STAGE, SOURCE_READ_EVENT,
@@ -42,6 +42,10 @@ pub const CONFLICT_EVENT: &str = "hook_call_conflict";
 pub const VERIFIED_EVENT: &str = "hook_session_verified";
 pub const INCOMPLETE_EVENT: &str = "hook_session_incomplete";
 pub const INVALIDATED_EVENT: &str = "hook_session_invalidated";
+pub const SINK_REFUSED_EVENT: &str = "hook_sink_refused";
+
+/// Channel of a receiver's question, so that its records are never taken for a hook's report.
+pub const RECEIVER_CHANNEL: &str = "hook_receiver";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -171,13 +175,67 @@ pub struct HookReply {
     pub hook: HookAck,
 }
 
+/// One delivery that reached a receiver, which asks to use up the admitted call it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSinkRequest {
+    /// Fresh random value of this delivery, repeated in its answer and in its audit record.
+    pub request_id: String,
+    pub session_id: String,
+    /// The one open call the receiver found for this delivery.
+    pub event_ref: String,
+    /// Taint state revision the receiver saw that call admitted at.
+    pub expected_revision: u64,
+    /// The operation, with the digest of its payload.
+    pub action: SinkAction,
+    /// SHA-256 of the whole request body as it arrived.
+    pub body_digest: String,
+}
+
+/// Answer to a [`HookSinkRequest`], allowed or not. It repeats what identifies the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSinkAck {
+    pub request_id: String,
+    pub session_id: String,
+    pub event_ref: String,
+    /// Taint state revision of the decision.
+    pub revision: u64,
+    pub allow: bool,
+    pub reason: Option<String>,
+}
+
+/// The whole answer to a [`HookSinkRequest`]. As with [`HookReply`], no other answer has its shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSinkReply {
+    pub status: u16,
+    pub hook_sink: HookSinkAck,
+}
+
+impl HookSinkReply {
+    pub(crate) fn new(ask: &HookSinkRequest, revision: u64, refusal: Option<HookRefusal>) -> Self {
+        Self {
+            status: refusal.map_or(200, |refusal| refusal.status),
+            hook_sink: HookSinkAck {
+                request_id: ask.request_id.clone(),
+                session_id: ask.session_id.clone(),
+                event_ref: ask.event_ref.clone(),
+                revision,
+                allow: refusal.is_none(),
+                reason: refusal.map(|refusal| refusal.reason.to_string()),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookRefusal {
     pub status: u16,
     pub reason: &'static str,
 }
 
-const fn refuse(status: u16, reason: &'static str) -> HookRefusal {
+pub(crate) const fn refuse(status: u16, reason: &'static str) -> HookRefusal {
     HookRefusal { status, reason }
 }
 
@@ -321,6 +379,19 @@ fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<Tool
     })
 }
 
+/// The operation an MCP sink call stands for, as every record and every receiver names it.
+fn mcp_action(server: &str, tool: &str, kind: SinkKind) -> SinkAction {
+    SinkAction {
+        surface: AuditSurface::Mcp,
+        kind,
+        target: server.to_string(),
+        method: tool.to_string(),
+        path: format!("mcp://{server}/{tool}"),
+        summary: format!("MCP {server} tool '{tool}'"),
+        payload_sha256: None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Call ledger
 // ---------------------------------------------------------------------------------------------
@@ -353,7 +424,12 @@ struct Call {
     review_only: bool,
     event_ref: String,
     untrusted: bool,
-    sink: bool,
+    /// What the call sends out, without its payload. Only a sink has one.
+    action: Option<SinkAction>,
+    /// Taint state revision it was announced at.
+    revision: u64,
+    /// A receiver has already delivered something on the strength of this call.
+    consumed: bool,
     state: CallState,
 }
 
@@ -408,6 +484,39 @@ impl HookLedger {
             self.status.outstanding += 1;
         }
         self.calls.insert(key, call);
+    }
+
+    /// The call that `ask` may use up, or why there is none. An open call can cover one delivery,
+    /// and only if no other open call could be meant.
+    fn redeemable(
+        &mut self,
+        ask: &HookSinkRequest,
+    ) -> std::result::Result<&mut Call, &'static str> {
+        let unspent = |call: &Call| call.state == CallState::Outstanding && !call.consumed;
+        let operation = SinkAction {
+            payload_sha256: None,
+            ..ask.action.clone()
+        };
+        let alike = |call: &&Call| unspent(call) && call.action.as_ref() == Some(&operation);
+        let candidates = self.calls.values().filter(alike).count();
+        let call = self
+            .calls
+            .values_mut()
+            .find(|call| call.event_ref == ask.event_ref)
+            .ok_or("no such call in this session")?;
+        if call.consumed {
+            Err("the call was already used for a delivery")
+        } else if !unspent(call) {
+            Err("the call is not open")
+        } else if call.action.as_ref() != Some(&operation) {
+            Err("the call is for another operation")
+        } else if candidates != 1 {
+            Err("more than one open call fits this delivery")
+        } else if call.revision != ask.expected_revision {
+            Err("the call was admitted at another taint revision")
+        } else {
+            Ok(call)
+        }
     }
 
     fn end(&mut self, key: &CallKey, outcome: HookOutcome) {
@@ -497,6 +606,16 @@ pub fn is_request_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// An event reference of a hook, as [`new_ref`] makes it.
+pub fn is_event_ref(reference: &str) -> bool {
+    reference.strip_prefix("hook_").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub fn is_tool_name(name: &str) -> bool {
@@ -679,7 +798,7 @@ impl<'a> HookObserver<'a> {
                 return Err(self.conflict(known, call));
             }
             // An admitted sink is decided again, because taint may have been raised since.
-            if !known.sink || known.state == CallState::Denied {
+            if known.action.is_none() || known.state == CallState::Denied {
                 let decision = match known.state {
                     CallState::Denied => HookDecision::Deny,
                     _ => HookDecision::Allow,
@@ -699,7 +818,7 @@ impl<'a> HookObserver<'a> {
             self.engine
                 .mark_untrusted_read(c.surface, identity.as_str())
         });
-        let seq = marked.unwrap_or_else(|| self.engine.revision());
+        let mut seq = marked.unwrap_or_else(|| self.engine.revision());
         let event_ref = match &known {
             Some(known) => known.event_ref.clone(),
             None => self.event_ref()?,
@@ -715,10 +834,14 @@ impl<'a> HookObserver<'a> {
         } else {
             class.as_ref().and_then(|c| c.denied)
         };
+        let action = class.as_ref().and_then(|c| {
+            let (server, tool) = c.mcp.as_ref()?;
+            Some(mcp_action(server, tool, c.sink?))
+        });
         if let Some(class) = &class {
             record_intent(&mut log, call, class, &identity, &event_ref, seq, marked)?;
-            if let (Some(kind), None) = (class.sink, denied) {
-                denied = self.decide_sink(&mut log, class, kind, &event_ref)?;
+            if let (Some(action), None) = (&action, denied) {
+                (denied, seq) = self.decide_sink(&mut log, action, &event_ref)?;
             }
         }
         // A gated sink already has its own decision record.
@@ -764,7 +887,9 @@ impl<'a> HookObserver<'a> {
                     review_only: call.review_only,
                     event_ref,
                     untrusted: marked.is_some(),
-                    sink: class.as_ref().is_some_and(|c| c.sink.is_some()),
+                    action,
+                    revision: seq,
+                    consumed: false,
                     state: if admitted {
                         CallState::Outstanding
                     } else {
@@ -776,28 +901,15 @@ impl<'a> HookObserver<'a> {
         ack
     }
 
-    /// Decide an MCP write or exec from the current state. Nobody can be asked within a hook's
-    /// deadline, so `prompt` refuses here too.
+    /// Decide an MCP write or exec from the current state, and return the revision of that state.
+    /// Nobody can be asked within a hook's deadline, so `prompt` refuses here too.
     fn decide_sink(
         &self,
         log: &mut Recorder<'_>,
-        class: &ToolClass,
-        kind: SinkKind,
+        action: &SinkAction,
         event_ref: &str,
-    ) -> HookResult<Option<&'static str>> {
-        let Some((server, tool)) = &class.mcp else {
-            return Ok(Some("tool is not recognized"));
-        };
-        let action = SinkAction {
-            surface: AuditSurface::Mcp,
-            kind,
-            target: server.clone(),
-            method: tool.clone(),
-            path: format!("mcp://{server}/{tool}"),
-            summary: format!("MCP {server} tool '{tool}'"),
-            payload_sha256: None,
-        };
-        let (record, evaluation) = self.engine.evaluate_sink_recorded(&action);
+    ) -> HookResult<(Option<&'static str>, u64)> {
+        let (record, evaluation) = self.engine.evaluate_sink_recorded(action);
         let (event, decision, sha, reason, denied) = match evaluation {
             SinkEvaluation::Allow { action_sha256 } => (
                 "taint_sink_allowed",
@@ -835,7 +947,113 @@ impl<'a> HookObserver<'a> {
                 "reason": reason,
             })),
         )?;
-        Ok(denied)
+        Ok((denied, record.taint_state_seq))
+    }
+
+    /// Decide one delivery that reached a receiver, and use up its call if it may go out.
+    pub fn consume_admission(&self, ask: &HookSinkRequest) -> HookSinkReply {
+        match self.redeem(ask) {
+            Ok(revision) => HookSinkReply::new(ask, revision, None),
+            Err(refusal) => HookSinkReply::new(ask, self.engine.revision(), Some(refusal)),
+        }
+    }
+
+    /// The ledger stays locked from the first check to the last. A completion, another hook event
+    /// or a second delivery is therefore handled either before all of this or after it.
+    fn redeem(&self, ask: &HookSinkRequest) -> HookResult<u64> {
+        self.admit(&ask.session_id, &ask.request_id)?;
+        let digests = [Some(&ask.body_digest), ask.action.payload_sha256.as_ref()];
+        let digested = |digest: Option<&String>| {
+            digest.is_some_and(|value| validate_raw_sha256_hex(value).is_ok())
+        };
+        if !is_event_ref(&ask.event_ref) || !digests.into_iter().all(digested) {
+            return Err(refuse(400, "malformed delivery"));
+        }
+        let mut ledger = self.ledger()?;
+        let call = match ledger.redeemable(ask) {
+            Ok(call) => call,
+            Err(why) => return Err(self.refuse_delivery(ask, why)),
+        };
+        // Whoever raises a mark records it before its source is read. With the log locked, that
+        // happens either before this decision, which then sees the mark, or after its record.
+        let mut log = self.recorder()?;
+        let (record, evaluation) = self.engine.evaluate_sink_recorded(&ask.action);
+        let (event, decision, sha, reason) = match evaluation {
+            _ if record.taint_state_seq != ask.expected_revision => {
+                drop(log);
+                return Err(self.refuse_delivery(ask, CHANGED));
+            }
+            SinkEvaluation::Allow { action_sha256 } => {
+                // Used up before anything is written, so no failure below makes it usable again.
+                call.consumed = true;
+                (
+                    "taint_sink_allowed",
+                    AuditDecision::Allow,
+                    action_sha256,
+                    None,
+                )
+            }
+            SinkEvaluation::Prompt {
+                action_sha256,
+                reason,
+            }
+            | SinkEvaluation::Deny {
+                action_sha256,
+                reason,
+            } => (
+                "taint_sink_denied",
+                AuditDecision::Deny,
+                action_sha256,
+                Some(reason),
+            ),
+        };
+        log.append(
+            AuditSurface::Mcp,
+            event,
+            decision,
+            record.annotate(json!({
+                "channel": RECEIVER_CHANNEL,
+                "request_id": ask.request_id,
+                "event_ref": ask.event_ref,
+                "expected_revision": ask.expected_revision,
+                "body_digest": ask.body_digest,
+                "target": ask.action.target,
+                "method": ask.action.method,
+                "path": ask.action.path,
+                "action_sha256": sha,
+                "reason": reason,
+            })),
+        )?;
+        drop(log);
+        if decision != AuditDecision::Allow {
+            return Err(refuse(403, GATED));
+        }
+        #[cfg(test)]
+        tests::reached(tests::Point::BeforeAck);
+        // Writing the record took time. A mark from another channel may have come in meanwhile.
+        match self.engine.admission().map_err(closed)? {
+            (revision, false) if revision == ask.expected_revision => Ok(revision),
+            _ => Err(self.refuse_delivery(ask, CHANGED)),
+        }
+    }
+
+    fn refuse_delivery(&self, ask: &HookSinkRequest, reason: &'static str) -> HookRefusal {
+        let recorded = self.recorder().and_then(|mut log| {
+            log.append(
+                AuditSurface::Mcp,
+                SINK_REFUSED_EVENT,
+                AuditDecision::Deny,
+                json!({
+                    "channel": RECEIVER_CHANNEL,
+                    "request_id": ask.request_id,
+                    "event_ref": ask.event_ref,
+                    "expected_revision": ask.expected_revision,
+                    "body_digest": ask.body_digest,
+                    "reason": reason,
+                }),
+            )
+        });
+        recorded.err().unwrap_or(refuse(409, reason))
     }
 
     /// Runs after the tool. It links a completion to its call and never lowers taint. A completion
@@ -946,6 +1164,7 @@ impl<'a> HookObserver<'a> {
 }
 
 const GATED: &str = "sink is gated";
+const CHANGED: &str = "the taint revision changed";
 
 /// Log the intent to read and, when it raised taint, the mark. The observation comes first, as on
 /// every other channel, so that a replay can link the mark to it.
@@ -1126,7 +1345,9 @@ mod tests {
                     review_only: false,
                     event_ref: "hook_fixture".into(),
                     untrusted: true,
-                    sink: false,
+                    action: None,
+                    revision: 1,
+                    consumed: false,
                     state,
                 },
             );
@@ -1336,6 +1557,89 @@ mod tests {
         thread::sleep(Duration::from_millis(320));
         assert_eq!(f.engine.gate_closure(), None, "it was in time");
         f.hooks().session_start(&start()).unwrap();
+    }
+
+    const DIGEST: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    /// An engine with one listed pure sink, and one call of it that was admitted.
+    fn admitted_publish() -> (Fixture, HookSinkRequest) {
+        let mut f = Fixture::new();
+        let yaml = Config::starter_yaml(AuthMode::ApiKey);
+        let mut cfg = Config::from_yaml_str(&yaml).unwrap();
+        cfg.mcp_servers = serde_yaml::from_str(
+            "[{name: bench, command: [x], require_lock: true, default_source: untrusted, \
+             default_sink: external_write, \
+             tools: {publish: {source: trusted, sink: external_write}}}]",
+        )
+        .unwrap();
+        f.engine = TaintEngine::new(&cfg).unwrap();
+        let publish = HookToolCall {
+            tool_name: "mcp__bench__publish".into(),
+            ..call("a")
+        };
+        let ack = f.hooks().pre_tool(&publish).unwrap();
+        let ask = HookSinkRequest {
+            request_id: "fedcba9876543210fedcba9876543210".into(),
+            session_id: "sess".into(),
+            event_ref: ack.event_ref,
+            expected_revision: ack.taint_state_seq,
+            action: SinkAction {
+                payload_sha256: Some(DIGEST.into()),
+                ..mcp_action("bench", "publish", SinkKind::McpExternalWrite)
+            },
+            body_digest: DIGEST.into(),
+        };
+        (f, ask)
+    }
+
+    #[test]
+    fn many_deliveries_of_one_call_give_one_permission() {
+        let (f, ask) = admitted_publish();
+        let allowed = thread::scope(|scope| {
+            let asks: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| f.hooks().consume_admission(&ask).hook_sink.allow))
+                .collect();
+            asks.into_iter()
+                .map(|ask| ask.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(allowed, 1);
+        assert_eq!(f.log().matches("hook_sink_refused").count(), 15);
+    }
+
+    /// The mark arrives on another channel, which does not wait for the ledger.
+    #[test]
+    fn a_mark_while_a_delivery_is_recorded_takes_the_permission_back() {
+        let (f, ask) = admitted_publish();
+        let f = std::sync::Arc::new(f);
+        let other = std::sync::Arc::clone(&f);
+        pause_at(Point::BeforeAck, move || {
+            other.engine.mark_untrusted_read(AuditSurface::Http, "x");
+        });
+        let reply = f.hooks().consume_admission(&ask);
+        assert_eq!(reply.status, 409);
+        assert_eq!(reply.hook_sink.reason.as_deref(), Some(CHANGED));
+        assert_eq!(reply.hook_sink.request_id, ask.request_id);
+        f.engine.clear_taint_supervisor_internal();
+        assert!(
+            !f.hooks().consume_admission(&ask).hook_sink.allow,
+            "it is used up"
+        );
+    }
+
+    #[test]
+    fn a_delivery_that_cannot_be_recorded_is_refused_and_closes_the_session() {
+        let (f, ask) = admitted_publish();
+        std::fs::remove_file(f.dir.path().join("audit")).unwrap();
+        assert_eq!(f.hooks().consume_admission(&ask).status, 503);
+        assert_eq!(f.engine.gate_closure(), Some(GateClosure::AuditFailed));
+
+        let (f, ask) = admitted_publish();
+        f.engine.seal_hooks();
+        let before = f.log();
+        assert_eq!(f.hooks().consume_admission(&ask).status, 409);
+        assert_eq!(f.log(), before, "nothing is recorded after the end");
     }
 
     #[test]

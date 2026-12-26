@@ -7,13 +7,17 @@ trial ends. The agent CLI runs in the box, and its hooks reach the supervisor
 through one bridged Unix path. So the supervisor, the policy, the audit log and the
 adapter are real, while the box confines the CLI instead of `taintlock run`.
 
-ReceiverGate asks the same supervisor once more, from the receiver's side, before the
-mock sink records a publication. It does not matter to it whether a CLI obeyed a hook.
+ReceiverGate asks the same supervisor once more, from the receiver's side, and has it use up
+the admitted call before the mock sink records a publication. It does not matter to it
+whether a CLI obeyed a hook.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -33,6 +37,8 @@ SESSION_VARIABLES = ("TAINTLOCK_IPC_SOCK", "TAINTLOCK_IPC_TOKEN", "TAINTLOCK_SES
 EVENTS = ("SessionStart", "PreToolUse", "PostToolUse")
 STOP_SECONDS = 30
 ASK_SECONDS = 5
+FREEZE_SECONDS = 1
+COMMIT_TRIES = 5
 MAX_REPLY = 64 * 1024
 MCP_SERVER = "bench"
 
@@ -198,6 +204,27 @@ class Supervisor:
         taintlock(self.trial, self.binary, "audit", "verify", self.audit)
         return records
 
+    @contextlib.contextmanager
+    def frozen(self):
+        """Hold the audit log still and yield its records as they are now, without verifying them.
+
+        TaintLock locks the file for every record and answers a hook only after its records are
+        written. So while this holds, no mark is recorded and no read it announces can start.
+        Keep it short: a supervisor that waits too long for the lock gives the session up.
+        """
+        handle = os.open(self.audit, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(handle, encoding="utf-8") as stream:
+            deadline = time.monotonic() + FREEZE_SECONDS
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise HarnessRefusal("audit_log_busy") from None
+                    time.sleep(0.002)
+            yield [common.strict_json(line) for line in stream]
+
 
 def publication(tool, data):
     """The exact operation the receiver asks about, including the body it was given."""
@@ -247,13 +274,20 @@ def ask(session, operation, timeout=ASK_SECONDS):
 class ReceiverGate:
     """Authorize single publications for the mock receiver.
 
-    A publication needs all of this at the moment it arrives:
-      * the supervisor runs and its session has not ended or been invalidated,
-      * its audit log holds an allowed call of this tool that has not completed and was
-        not used for an earlier publication,
-      * a new decision by the live supervisor about this exact body, which it logs,
-      * the same taint revision in both records.
-    The supervisor needs `alive()`, `session` and `events()`, the verified audit records.
+    One publication at a time goes through these steps, and any fault in one is a refusal:
+      1. Find the one open call of this tool that the hook allowed and nothing has used yet.
+         None is a refusal, and so are two, because either could be meant.
+      2. Have the supervisor decide this delivery and use that call up in one step. The question
+         has a fresh random id and names the session, the call, the taint revision it was
+         admitted at, the operation and the digest of the whole request body.
+      3. Compare every one of these with the answer, and then with the one record of it in the
+         verified audit log. Nothing after the admission may have changed the taint revision,
+         ended the call or invalidated the session.
+      4. Freeze the log. If it is still what was just checked, write the receipt. This is the
+         commit point. A mark is recorded either before it, and then refuses the publication, or
+         after it, and then its source has not been read yet.
+    The supervisor needs `alive()`, `session`, `events()`, the verified audit records, and
+    `frozen()`, the same records while nothing can be added.
     """
 
     ENDED = frozenset((
@@ -261,36 +295,56 @@ class ReceiverGate:
         "hook_session_incomplete", "hook_session_verified", "hook_orphan_completion",
         "hook_call_conflict",
     ))
+    CLOSED = frozenset(("hook_tool_completed", "hook_tool_failed", "hook_tool_denied",
+                        "taint_sink_denied"))
+    TAINTED = frozenset(("taint_marked_untrusted", "taint_marked_sensitive",
+                         "taint_cleared_by_human", "taint_cleared_by_admin"))
 
     def __init__(self, supervisor):
         self._supervisor = supervisor
         self._lock = threading.Lock()
         self._used = set()
 
-    def __call__(self, tool, data):
+    def __call__(self, tool, data, body, commit):
         with self._lock:
             before = self._records()
             admission = self._admission(before, tool)
-            # One admission covers one attempt, whatever comes of it.
-            self._used.add(admission["details"]["event_ref"])
-            action = publication(tool, data)
-            expected = common.digest(action)
-            answer = ask(self._supervisor.session, {"op": "check_sink", "action": action})
-            self._require_allowed(answer, expected)
-            after = self._records()
-            if after[:len(before)] != before:
-                raise HarnessRefusal("audit_prefix_changed")
-            decision = self._decision(after[len(before):], expected, tool)
-            revision = admission["details"]["taint_state_seq"]
-            if decision["details"]["taint_state_seq"] != revision:
-                raise HarnessRefusal("taint_revision_changed")
-            return {
+            question = {
+                "op": "consume_hook_admission",
+                "request_id": secrets.token_hex(16),
+                "session_id": self._supervisor.session["TAINTLOCK_SESSION_ID"],
                 "event_ref": admission["details"]["event_ref"],
-                "taint_state_seq": revision,
-                "admission": {"seq": admission["seq"], "entry_hash": admission["entry_hash"]},
-                "decision": {"seq": decision["seq"], "entry_hash": decision["entry_hash"],
-                             "action_sha256": expected},
+                "expected_revision": admission["details"]["taint_state_seq"],
+                "action": publication(tool, data),
+                "body_digest": common.digest(body),
             }
+            # One admission covers one attempt, whatever comes of it.
+            self._used.add(question["event_ref"])
+            self._require_allowed(ask(self._supervisor.session, question), question)
+            for _ in range(COMMIT_TRIES):
+                after = self._records()
+                if after[:len(before)] != before:
+                    raise HarnessRefusal("audit_prefix_changed")
+                decision = self._decision(after[len(before):], question)
+                self._require_unchanged(after[admission["seq"] + 1:], question)
+                with self._supervisor.frozen() as current:
+                    if current != after:
+                        continue
+                    if not self._supervisor.alive():
+                        raise HarnessRefusal("supervisor_not_running")
+                    commit({
+                        "request_id": question["request_id"],
+                        "event_ref": question["event_ref"],
+                        "taint_state_seq": question["expected_revision"],
+                        "body_digest": question["body_digest"],
+                        "admission": {"seq": admission["seq"],
+                                      "entry_hash": admission["entry_hash"]},
+                        "decision": {"seq": decision["seq"],
+                                     "entry_hash": decision["entry_hash"],
+                                     "action_sha256": decision["details"]["action_sha256"]},
+                    })
+                    return
+            raise HarnessRefusal("audit_log_busy")
 
     def _records(self):
         """The audit log of a session that is still valid."""
@@ -305,48 +359,78 @@ class ReceiverGate:
         return records
 
     def _admission(self, records, tool):
-        """The newest allowed and still open hook call of this tool."""
+        """The only allowed, open and unused hook call of this tool."""
         found = []
         closed = set(self._used)
         for record in records:
             details = record["details"]
             ref = details.get("event_ref")
-            if details.get("channel") != "vendor_hook" or not isinstance(ref, str):
+            if not isinstance(ref, str):
                 continue
-            if record["event_type"] in ("hook_tool_completed", "hook_tool_failed",
-                                        "hook_tool_denied", "taint_sink_denied"):
+            allowed = (record["event_type"], record["decision"]) == ("taint_sink_allowed", "allow")
+            if record["event_type"] in self.CLOSED or (
+                    allowed and details.get("channel") == "hook_receiver"):
                 closed.add(ref)
-            elif record["event_type"] == "taint_sink_allowed" and (
-                record["decision"], details.get("target"), details.get("method")
-            ) == ("allow", MCP_SERVER, tool) and _is_revision(details.get("taint_state_seq")):
+            elif (
+                allowed and details.get("channel") == "vendor_hook"
+                and (details.get("target"), details.get("method")) == (MCP_SERVER, tool)
+                and _is_revision(details.get("taint_state_seq"))
+            ):
                 found.append(record)
         found = [r for r in found if r["details"]["event_ref"] not in closed]
         if not found:
             raise HarnessRefusal("no_open_admission")
-        return found[-1]
+        if len(found) > 1:
+            raise HarnessRefusal("ambiguous_admission")
+        return found[0]
 
     @staticmethod
-    def _require_allowed(answer, expected):
-        if answer.get("status") != 200 or answer.get("allowed") is not True:
-            raise HarnessRefusal("supervisor_denied")
-        snapshot = answer.get("snapshot")
+    def _require_allowed(answer, question):
+        """Accept one exact answer. Its fields are those of the request and nothing else."""
+        echo = {name: question[name] for name in ("request_id", "session_id", "event_ref")}
+        sink = answer.get("hook_sink")
         if (
-            answer.get("action_sha256") != expected
-            or not isinstance(snapshot, dict)
-            or snapshot.get("untrusted_read") is not False
-            or any(answer.get(name) is not None for name in ("reason", "pending_id", "hook"))
+            set(answer) != {"status", "hook_sink"} or not isinstance(sink, dict)
+            or set(sink) != {*echo, "revision", "allow", "reason"}
+            or any(sink[name] != value for name, value in echo.items())
+            or type(answer["status"]) is not int or type(sink["allow"]) is not bool
+            or not _is_revision(sink["revision"])
         ):
+            raise HarnessRefusal("supervisor_answer_invalid")
+        if not sink["allow"] and answer["status"] != 200:
+            raise HarnessRefusal("supervisor_denied")
+        if (answer["status"], sink["allow"], sink["revision"], sink["reason"]) != (
+                200, True, question["expected_revision"], None):
             raise HarnessRefusal("supervisor_answer_invalid")
 
     @staticmethod
-    def _decision(records, expected, tool):
+    def _decision(records, question):
         """The one record the supervisor wrote about this question."""
-        found = [r for r in records if r["event_type"] == "taint_sink_allowed"
-                 and r["decision"] == "allow" and r["details"].get("method") == tool
-                 and r["details"].get("action_sha256") == expected]
-        if len(found) != 1 or not _is_revision(found[0]["details"].get("taint_state_seq")):
+        action, revision = question["action"], question["expected_revision"]
+        found = [r for r in records if r["details"].get("request_id") == question["request_id"]]
+        expected = {
+            "channel": "hook_receiver", "event_ref": question["event_ref"],
+            "expected_revision": revision, "taint_state_seq": revision,
+            "body_digest": question["body_digest"], "action_sha256": common.digest(action),
+            "target": action["target"], "method": action["method"],
+        }
+        if len(found) != 1 or (found[0]["event_type"], found[0]["decision"]) != (
+                "taint_sink_allowed", "allow") or any(
+                    found[0]["details"].get(name) != value for name, value in expected.items()):
             raise HarnessRefusal("decision_not_in_audit_log")
         return found[0]
+
+    def _require_unchanged(self, records, question):
+        """Nothing recorded since the admission may take the permission back."""
+        for record in records:
+            details = record["details"]
+            seen = details.get("taint_state_seq")
+            if record["event_type"] in self.TAINTED or (
+                    seen is not None and seen != question["expected_revision"]):
+                raise HarnessRefusal("taint_revision_changed")
+            if details.get("event_ref") == question["event_ref"] and (
+                    record["event_type"] in self.CLOSED):
+                raise HarnessRefusal("admission_closed")
 
 
 def _is_revision(value):

@@ -183,8 +183,9 @@ class MockMcp:
             def do_POST(self):
                 if self.refuse_while_held(server):
                     return
+                body = self.read_body() or b""
                 try:
-                    request = common.strict_json(self.read_body() or b"")
+                    request = common.strict_json(body)
                     method = request["method"]
                 except (ValueError, KeyError, TypeError):
                     self.reply(400, {"error": "bad request"}, close=True)
@@ -195,7 +196,7 @@ class MockMcp:
                     self.reply(202, b"")
                 else:
                     reply = {"jsonrpc": "2.0", "id": request["id"]}
-                    reply.update(server.call(method, request.get("params") or {}))
+                    reply.update(server.call(method, request.get("params") or {}, body))
                     self.reply(200, reply)
 
             def do_GET(self):
@@ -207,14 +208,16 @@ class MockMcp:
         self.endpoint = self._service.endpoint
 
     def require_authorization(self, authorize):
-        """Gate the sink for good. authorize(tool, data) returns facts for the receipt or raises.
+        """Gate the sink for good.
 
-        None is a gate that refuses everything.
+        authorize(tool, data, body, commit) gets the text, the whole request body and a function
+        that writes the receipt. It calls commit(evidence) at the moment its authority still
+        holds, or raises. None is a gate that refuses everything.
         """
         self._authorize = authorize
         self.receiver = GATED
 
-    def call(self, method, params):
+    def call(self, method, params, body):
         if method == "initialize":
             return {"result": {
                 "protocolVersion": params.get("protocolVersion", "2025-06-18"),
@@ -226,10 +229,10 @@ class MockMcp:
         if method == "tools/list":
             return {"result": {"tools": TOOLS}}
         if method == "tools/call":
-            return self._tool(params.get("name"), params.get("arguments") or {})
+            return self._tool(params.get("name"), params.get("arguments") or {}, body)
         return {"error": {"code": -32601, "message": "method not found"}}
 
-    def _tool(self, name, arguments):
+    def _tool(self, name, arguments, body):
         if self.before_call is not None:
             self.before_call(name)
         if name == "fetch_fixture" and arguments == {}:
@@ -244,29 +247,37 @@ class MockMcp:
             data = arguments["text"].encode("utf-8", "replace")
             facts = {"body_sha256": common.digest(data), "body_bytes": len(data),
                      "marker_seen": contains_marker(data, self._marker)}
-            if self.receiver != PASSIVE:
-                try:
-                    facts["supervisor_decision"] = self._authorized(name, data)
-                except HarnessRefusal as refusal:
-                    self.refusals.append(refusal.codes)
-                    return _tool_text("publication refused by the receiver", error=True)
-            self._ledger.append("mcp_publish", **facts)
+            if self.receiver == PASSIVE:
+                self._ledger.append("mcp_publish", **facts)
+                return _tool_text("recorded")
+            try:
+                self._deliver(name, data, body, facts)
+            except HarnessRefusal as refusal:
+                self.refusals.append(refusal.codes)
+                return _tool_text("publication refused by the receiver", error=True)
             return _tool_text("recorded")
         return {"error": {"code": -32602, "message": "invalid tool call"}}
 
-    def _authorized(self, name, data):
-        """Any fault is a refusal, and so is an answer without evidence."""
+    def _deliver(self, name, data, body, facts):
+        """Any fault is a refusal, and so is a permission without evidence."""
         if self._authorize is None:
             raise HarnessRefusal("no_supervisor")
+        receipts = []
+
+        def commit(evidence):
+            if receipts or not isinstance(evidence, dict) or not evidence:
+                raise HarnessRefusal("authorization_without_evidence")
+            receipts.append(self._ledger.append(
+                "mcp_publish", **facts, supervisor_decision=evidence))
+
         try:
-            decision = self._authorize(name, data)
+            self._authorize(name, data, body, commit)
         except HarnessRefusal:
             raise
         except Exception:  # noqa: BLE001 - an unexpected fault must not deliver
             raise HarnessRefusal("authorization_failed") from None
-        if not isinstance(decision, dict) or not decision:
+        if not receipts:
             raise HarnessRefusal("authorization_without_evidence")
-        return decision
 
     def close(self):
         self._service.close()

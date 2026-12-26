@@ -1043,12 +1043,13 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 27] = [
+    const KNOWN: [&str; 28] = [
         HELD_EVENT_TYPE,
         "hook_call_conflict",
         "hook_orphan_completion",
         "hook_session_incomplete",
         "hook_session_invalidated",
+        "hook_sink_refused",
         "hook_tool_denied",
         "egress_denied",
         "http_body_too_large",

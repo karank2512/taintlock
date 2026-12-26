@@ -24,8 +24,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    is_tool_name, is_wire_id, native_read_surface, HookAck, HookDecision, HookOp, HookOutcome,
-    HookReply, HookSessionStart, HookToolCall, HookVendor, REQUEST_ID_BYTES,
+    is_event_ref, is_tool_name, is_wire_id, native_read_surface, HookAck, HookDecision, HookOp,
+    HookOutcome, HookReply, HookSessionStart, HookToolCall, HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
     IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
@@ -300,11 +300,6 @@ fn parse_reply(reply: &[u8]) -> Checked<HookAck> {
 
 /// Whether `ack` answers this very request, and says nothing that cannot be true of it.
 fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> Checked<()> {
-    let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    let linked = ack
-        .event_ref
-        .strip_prefix("hook_")
-        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(lower_hex));
     let allowed = ack.decision == HookDecision::Allow;
     let native = |call: &HookToolCall| native_read_surface(call.vendor, &call.tool_name).is_some();
     let (expected, consistent) = match op {
@@ -336,7 +331,7 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
         && ack.op == expected
         && ack.event == expected.event()
         && ack.session_id == session_id
-        && linked
+        && is_event_ref(&ack.event_ref)
         && consistent
         && revised
     {

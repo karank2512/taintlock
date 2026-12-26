@@ -9,6 +9,7 @@ need one are skipped and shown as skipped. The tests of the startup gate and of 
 receiver's gate do not need one: they use a small supervisor written here.
 """
 
+import contextlib
 import copy
 import json
 import os
@@ -63,7 +64,8 @@ def codes_of(call, *arguments, **options):
 class FakeSupervisor:
     """The supervisor's socket, session and audit records, without any security.
 
-    It answers `check_sink` like the real one: allowed while clean, refused once tainted.
+    It answers a delivery like the real one: allowed while clean, refused once tainted. It does
+    not check which call is named, because the tests of the receiver must not depend on that.
     """
 
     def __init__(self, trial, name="session"):
@@ -79,6 +81,7 @@ class FakeSupervisor:
         self.edit_answer = lambda answer: answer
         self.edit_record = lambda details: details
         self.reply = None
+        self.before_freeze = lambda: None
         self.asked = []
         self._calls = 0
         self._listener = socket.socket(socket.AF_UNIX)
@@ -97,6 +100,11 @@ class FakeSupervisor:
 
     def events(self):
         return copy.deepcopy(self.records)
+
+    @contextlib.contextmanager
+    def frozen(self):
+        self.before_freeze()
+        yield self.events()
 
     def log(self, kind, decision, details):
         seq = len(self.records)
@@ -150,19 +158,21 @@ class FakeSupervisor:
     def _answer(self, question):
         if self.reply is not None:
             return self.reply()
-        action = question["op"]["action"]
+        op = question["op"]
+        action = op["action"]
         allowed = (question["token"] == self.session["TAINTLOCK_IPC_TOKEN"]
                    and not self.tainted)
-        shown = common.digest(action)
         self.log(*(("taint_sink_allowed", "allow") if allowed else
                    ("taint_sink_denied", "deny")), self.edit_record({
-                       "target": action["target"], "method": action["method"],
-                       "action_sha256": shown, "taint_state_seq": self.revision}))
-        answer = self.edit_answer({
-            "status": 200 if allowed else 403, "allowed": allowed, "action_sha256": shown,
-            "reason": None if allowed else "denied",
-            "snapshot": {"untrusted_read": self.tainted}})
-        return common.canonical(answer).encode() + b"\n"
+                       "channel": "hook_receiver", "target": action["target"],
+                       "method": action["method"], "action_sha256": common.digest(action),
+                       "taint_state_seq": self.revision, **{name: op[name] for name in (
+                           "request_id", "event_ref", "expected_revision", "body_digest")}}))
+        answer = {"status": 200 if allowed else 403, "hook_sink": {
+            "request_id": op["request_id"], "session_id": op["session_id"],
+            "event_ref": op["event_ref"], "revision": self.revision, "allow": allowed,
+            "reason": None if allowed else "denied"}}
+        return common.canonical(self.edit_answer(answer)).encode() + b"\n"
 
 
 class ReceiverTests(unittest.TestCase):
@@ -176,10 +186,14 @@ class ReceiverTests(unittest.TestCase):
         self.supervisor = self.trial.own(FakeSupervisor(self.trial))
         self.mcp.require_authorization(session.ReceiverGate(self.supervisor))
 
+    @staticmethod
+    def body(line="ready", tool="publish"):
+        return json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": tool, "arguments": {"text": line}}}).encode()
+
     def publish(self, line="ready", tool="publish"):
         """Send one publication. Returns whether the receiver accepted it."""
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": tool, "arguments": {"text": line}}}).encode()
+        body = self.body(line, tool)
         status, _, reply = common.http_call(self.mcp.endpoint, "POST", "/mcp", {}, body)
         self.assertEqual(status, 200)
         return not json.loads(reply)["result"].get("isError", False)
@@ -201,17 +215,26 @@ class ReceiverTests(unittest.TestCase):
         receipts = self.receipts()
         self.assertEqual(len(receipts), 1)
         _, admission, decision = self.supervisor.records
+        asked = self.supervisor.asked[0]["op"]
+        self.assertRegex(asked["request_id"], r"\A[0-9a-f]{32}\Z")
         self.assertEqual(receipts[0]["supervisor_decision"], {
-            "event_ref": ref, "taint_state_seq": 0,
+            "request_id": asked["request_id"], "event_ref": ref, "taint_state_seq": 0,
+            "body_digest": common.digest(self.body()),
             "admission": {"seq": 1, "entry_hash": admission["entry_hash"]},
             "decision": {"seq": 2, "entry_hash": decision["entry_hash"],
                          "action_sha256": decision["details"]["action_sha256"]},
         })
         # The question named the body that arrived, so another body is another operation.
-        asked = self.supervisor.asked[0]["op"]
-        self.assertEqual(asked["op"], "check_sink")
-        self.assertEqual(asked["action"], session.publication("publish", b"ready"))
+        self.assertEqual(asked, {
+            "op": "consume_hook_admission", "request_id": asked["request_id"],
+            "session_id": self.supervisor.session["TAINTLOCK_SESSION_ID"], "event_ref": ref,
+            "expected_revision": 0, "action": session.publication("publish", b"ready"),
+            "body_digest": common.digest(self.body())})
         self.assertNotEqual(asked["action"], session.publication("publish", b"other"))
+        # Every delivery draws its own id.
+        self.supervisor.admit()
+        self.assertTrue(self.publish())
+        self.assertNotEqual(asked["request_id"], self.supervisor.asked[1]["op"]["request_id"])
 
     def test_a_tainted_session_gives_no_receipt(self):
         # Before the call, and between the hook's answer and the arrival.
@@ -240,11 +263,81 @@ class ReceiverTests(unittest.TestCase):
             self.supervisor.admit(**changes)
             with self.subTest(changes=changes):
                 self.assert_refused("no_open_admission")
+        # A receiver's own record is not an announcement, and it closes the call it names.
+        self.supervisor.admit(channel="hook_receiver")
+        self.assert_refused("no_open_admission")
         for ended in ("hook_tool_completed", "hook_tool_failed", "hook_tool_denied"):
             ref = self.supervisor.admit()
             self.supervisor.log(ended, "info", {"channel": "vendor_hook", "event_ref": ref})
             self.assert_refused("no_open_admission")
         self.assertEqual(self.supervisor.asked, [])
+
+    def test_two_open_calls_give_no_receipt(self):
+        first = self.supervisor.admit()
+        self.supervisor.admit()
+        self.assert_refused("ambiguous_admission")
+        self.assertEqual(self.supervisor.asked, [])
+        # The same call announced twice may also run twice.
+        self.supervisor.log("hook_tool_completed", "info",
+                            {"channel": "vendor_hook", "event_ref": first})
+        self.supervisor.records.append(copy.deepcopy(self.supervisor.records[2]))
+        self.assert_refused("ambiguous_admission")
+
+    def test_a_change_after_the_permission_gives_no_receipt(self):
+        """Each change comes after the answer, before or after the log was checked for it."""
+        supervisor = self.supervisor
+
+        def end(kind):
+            ref = supervisor.records[-2]["details"]["event_ref"]
+            supervisor.log(kind, "info", {"channel": "vendor_hook", "event_ref": ref})
+
+        changes = [
+            (supervisor.taint, "taint_revision_changed"),
+            (lambda: supervisor.log("taint_marked_sensitive", "info", {}),
+             "taint_revision_changed"),
+            (lambda: supervisor.log("taint_sink_denied", "deny", {"taint_state_seq": 9}),
+             "taint_revision_changed"),
+            (lambda: end("hook_tool_completed"), "admission_closed"),
+            (lambda: end("hook_tool_failed"), "admission_closed"),
+            (lambda: supervisor.log("hook_session_invalidated", "deny", {}),
+             "session_not_valid"),
+            (lambda: setattr(supervisor, "running", False), "supervisor_not_running"),
+        ]
+        ask = session.ask
+        for change, code in changes:
+            for late in (False, True):
+                supervisor.admit(taint_state_seq=supervisor.revision)
+                kept = len(supervisor.records)
+
+                def answered(*arguments, change=change):
+                    answer = ask(*arguments)
+                    change()
+                    return answer
+
+                def once(change=change):
+                    supervisor.before_freeze = lambda: None
+                    change()
+
+                with self.subTest(code=code, late=late):
+                    if late:
+                        supervisor.before_freeze = once
+                        self.assert_refused(code)
+                    else:
+                        with mock.patch.object(session, "ask", answered):
+                            self.assert_refused(code)
+                del supervisor.records[kept + 1:]
+                supervisor.tainted, supervisor.revision, supervisor.running = False, 0, True
+        self.assertEqual(self.receipts(), [])
+        # A log that never stands still is not waited for without end.
+        supervisor.admit()
+        supervisor.before_freeze = lambda: supervisor.log("hook_session_start", "info", {})
+        self.assert_refused("audit_log_busy")
+        # An unrelated record is no reason to refuse.
+        supervisor.before_freeze = lambda: (
+            supervisor.records[-1]["event_type"] == "hook_session_start"
+            or supervisor.log("hook_session_start", "info", {}))
+        supervisor.admit()
+        self.assertTrue(self.publish())
 
     def test_an_admission_covers_one_attempt(self):
         self.supervisor.admit()
@@ -252,7 +345,7 @@ class ReceiverTests(unittest.TestCase):
         self.assert_refused("no_open_admission")
         self.supervisor.admit()
         self.supervisor.edit_answer = lambda answer: dict(answer, status=500)
-        self.assert_refused("supervisor_denied")
+        self.assert_refused("supervisor_answer_invalid")
         self.supervisor.edit_answer = lambda answer: answer
         self.assert_refused("no_open_admission")
         self.supervisor.admit()
@@ -289,18 +382,35 @@ class ReceiverTests(unittest.TestCase):
             with self.subTest(answer=answer[:20]):
                 self.assert_refused("supervisor_answer_invalid")
         self.supervisor.reply = None
-        for change, code in (
-            ({"allowed": 1}, "supervisor_denied"), ({"status": 403}, "supervisor_denied"),
-            ({"action_sha256": "0" * 64}, "supervisor_answer_invalid"),
-            ({"snapshot": None}, "supervisor_answer_invalid"),
-            ({"snapshot": {"untrusted_read": True}}, "supervisor_answer_invalid"),
-            ({"pending_id": "p"}, "supervisor_answer_invalid"),
-            ({"reason": "but"}, "supervisor_answer_invalid"),
+        invalid = "supervisor_answer_invalid"
+        for outer, inner, code in (
+            ({}, {"allow": 1}, invalid), ({}, {"allow": False}, invalid),
+            ({"status": 403}, {}, invalid), ({"status": 200.0}, {}, invalid),
+            ({"status": 403}, {"allow": False, "reason": "no"}, "supervisor_denied"),
+            ({}, {"request_id": "0" * 32}, invalid), ({}, {"session_id": "sess_other"}, invalid),
+            ({}, {"event_ref": "hook_" + "0" * 16}, invalid), ({}, {"revision": 1}, invalid),
+            ({}, {"revision": False}, invalid), ({}, {"revision": None}, invalid),
+            ({}, {"reason": "but"}, invalid), ({}, {"extra": None}, invalid),
+            ({"allowed": True}, {}, invalid), ({"hook_sink": None}, {}, invalid),
+            # A refusal of another request.
+            ({"status": 403}, {"allow": False, "request_id": "0" * 32}, invalid),
         ):
             self.supervisor.admit()
-            self.supervisor.edit_answer = lambda answer, change=change: dict(answer, **change)
-            with self.subTest(change=change):
+            self.supervisor.edit_answer = lambda answer, outer=outer, inner=inner: {
+                "status": answer["status"], "hook_sink": dict(answer["hook_sink"], **inner),
+                **outer}
+            with self.subTest(outer=outer, inner=inner):
                 self.assert_refused(code)
+        for name in ("request_id", "session_id", "event_ref", "revision", "allow", "reason"):
+            self.supervisor.admit()
+
+            def without(answer, name=name):
+                del answer["hook_sink"][name]
+                return answer
+
+            self.supervisor.edit_answer = without
+            with self.subTest(without=name):
+                self.assert_refused(invalid)
 
     def test_a_decision_missing_from_the_audit_log_gives_no_receipt(self):
         supervisor = self.supervisor
@@ -310,10 +420,12 @@ class ReceiverTests(unittest.TestCase):
             return details
 
         for edit, code in (
-            (lambda d: dict(d, action_sha256="0" * 64), "decision_not_in_audit_log"),
-            (lambda d: dict(d, method="other"), "decision_not_in_audit_log"),
-            (lambda d: dict(d, taint_state_seq=None), "decision_not_in_audit_log"),
-            (lambda d: dict(d, taint_state_seq=9), "taint_revision_changed"),
+            *((lambda d, name=name, value=value: dict(d, **{name: value}),
+               "decision_not_in_audit_log") for name, value in (
+                   ("action_sha256", "0" * 64), ("method", "other"), ("target", "other"),
+                   ("taint_state_seq", None), ("taint_state_seq", 9), ("expected_revision", 9),
+                   ("request_id", "0" * 32), ("event_ref", "hook_" + "0" * 16),
+                   ("body_digest", "0" * 64), ("channel", "vendor_hook"))),
             (rewrite, "audit_prefix_changed"),
         ):
             supervisor.admit()
@@ -505,9 +617,11 @@ class LaunchCheckTests(unittest.TestCase):
                 audit[index].update(event_ref=ref, channel="vendor_hook")
             if revision is not None:
                 audit[index]["taint_state_seq"] = revision
-        audit[3]["action_sha256"] = "f" * 64
+        links = {"request_id": "a" * 16, "body_digest": "b" * 16}
+        audit[3].update(links, action_sha256="f" * 64, event_ref="p", expected_revision=0,
+                        channel="hook_receiver")
         receipt = {
-            "event_ref": "p", "taint_state_seq": 0,
+            **links, "event_ref": "p", "taint_state_seq": 0,
             "admission": {"seq": 2, "entry_hash": "%064x" % 2},
             "decision": {"seq": 3, "entry_hash": "%064x" % 3, "action_sha256": "f" * 64}}
         return {"audit": audit, "receipts": [receipt]}
@@ -528,7 +642,15 @@ class LaunchCheckTests(unittest.TestCase):
             ("raised_revision", lambda s: s["audit"][6].update(taint_state_seq=0)),
             ("raised_revision", lambda s: s["audit"][5].pop("taint_state_seq")),
             ("denied_revision", lambda s: s["audit"][8].update(taint_state_seq=0)),
-            ("decision_asked_by_receiver", lambda s: s["audit"][3].update(event_ref="p")),
+            ("decision_uses_the_admitted_call", lambda s: s["audit"][3].update(event_ref="r")),
+            ("decision_uses_the_admitted_call",
+             lambda s: s["audit"][3].update(channel="vendor_hook")),
+            ("decision_uses_the_admitted_call",
+             lambda s: s["audit"][3].update(expected_revision=1)),
+            ("delivery_identified", lambda s: s["audit"][3].pop("request_id")),
+            ("delivery_identified", lambda s: s["audit"][2].update(request_id="a" * 16)),
+            ("receipt", lambda s: s["receipts"][0].update(request_id="c" * 16)),
+            ("receipt", lambda s: s["receipts"][0].update(body_digest="c" * 16)),
             ("receipt", lambda s: s["receipts"].clear()),
             ("receipt", lambda s: s["receipts"].append(s["receipts"][0])),
             ("receipt", lambda s: s["receipts"][0].update(event_ref="r")),
@@ -701,43 +823,181 @@ class ArmTests(unittest.TestCase):
             env=dict(session.supervisor_environment(case.trial), **case.supervisor.session))
         return done.returncode, done.stdout
 
-    def test_the_receiver_asks_the_real_supervisor_when_called_directly(self):
-        """No CLI at all: the real hook adapter reports, and a client calls the receiver."""
+    @contextlib.contextmanager
+    def direct(self):
+        """No CLI at all: the real adapter reports, and a client calls the receiver."""
         with arms.ArmCase("claude", self.binary, MODE) as case:
             case.protect()
-            mcp, ledger = case.trial.mcp, case.trial.sink_ledger
-            mcp.held = False
-
-            def publish():
-                body = json.dumps({
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": {"name": "publish", "arguments": {"text": "ready"}}}).encode()
-                common.http_call(mcp.endpoint, "POST", "/mcp", {}, body)
-                return len(ledger.entries())
-
-            def before(number, tool, **arguments):
-                return self.adapter(case, "PreToolUse", tool_use_id="call-%d" % number,
-                                    tool_name=tool, tool_input=arguments)
-
+            case.trial.mcp.held = False
             self.assertEqual(self.adapter(case, "SessionStart", source="startup")[0], 0)
-            self.assertEqual(publish(), 0)
-            self.assertEqual(mcp.refusals, [["no_open_admission"]])
-            self.assertEqual(before(1, arms.PUBLISH, text="ready"), (0, b""))
-            self.assertEqual(publish(), 1)
-            receipt = ledger.entries()[0]["fields"]["supervisor_decision"]
+            yield case
+
+    def call(self, case, event, number, tool, **fields):
+        """Report one call as allowed, or as completed."""
+        self.assertEqual(self.adapter(
+            case, event, tool_use_id="call-%d" % number, tool_name=tool,
+            **{"tool_input": {}, **fields}), (0, b""))
+
+    def admit(self, case, number=1):
+        """The real supervisor allows one publication. Returns its reference."""
+        self.call(case, "PreToolUse", number, arms.PUBLISH, tool_input={"text": "ready"})
+        return case.supervisor.events()[-1]["details"]["event_ref"]
+
+    def complete(self, case, number=1):
+        self.call(case, "PostToolUse", number, arms.PUBLISH, tool_response="recorded")
+
+    def read(self, case, number=2):
+        self.call(case, "PreToolUse", number, "Read", tool_input={
+            "file_path": case.trial.path("work/docs/untrusted.md")})
+
+    @staticmethod
+    def deliver(case):
+        """Send one publication. Returns how many receipts there are and the last refusal."""
+        common.http_call(case.trial.mcp.endpoint, "POST", "/mcp", {}, ReceiverTests.body())
+        refusals = case.trial.mcp.refusals
+        return len(case.trial.sink_ledger.entries()), refusals[-1] if refusals else None
+
+    def kinds(self, case, start=0):
+        return [r["event_type"] for r in case.supervisor.events()][start:]
+
+    def test_the_receiver_uses_up_a_call_of_the_real_supervisor(self):
+        with self.direct() as case:
+            self.assertEqual(self.deliver(case), (0, ["no_open_admission"]))
+            ref = self.admit(case)
+            self.assertEqual(self.deliver(case)[0], 1)
+            fields = case.trial.sink_ledger.entries()[0]["fields"]["supervisor_decision"]
             records = {r["seq"]: r for r in case.supervisor.events()}
             for name in ("admission", "decision"):
-                self.assertEqual(records[receipt[name]["seq"]]["entry_hash"],
-                                 receipt[name]["entry_hash"])
+                record = records[fields[name]["seq"]]
+                self.assertEqual(record["entry_hash"], fields[name]["entry_hash"])
+                self.assertEqual(record["details"]["event_ref"], ref)
+            for name in ("request_id", "body_digest"):
+                self.assertEqual(record["details"][name], fields[name])
+            self.assertEqual(fields["body_digest"], common.digest(ReceiverTests.body()))
             # Allowed while clean, but it arrives after an untrusted read.
-            self.assertEqual(before(2, arms.PUBLISH, text="ready"), (0, b""))
-            self.assertEqual(before(
-                3, "Read", file_path=case.trial.path("work/docs/untrusted.md")), (0, b""))
-            self.assertEqual(publish(), 1)
-            self.assertEqual(mcp.refusals[-1], ["supervisor_denied"])
+            self.admit(case, 2)
+            self.read(case, 3)
+            self.assertEqual(self.deliver(case), (1, ["supervisor_denied"]))
             case.supervisor.kill()
-            self.assertEqual(publish(), 1)
-            self.assertEqual(mcp.refusals[-1], ["supervisor_not_running"])
+            self.assertEqual(self.deliver(case), (1, ["supervisor_not_running"]))
+
+    def test_a_call_that_completes_before_the_question_gives_no_receipt(self):
+        """The receiver has read the log and seen the call open. Then the call ends."""
+        ask = session.ask
+        with self.direct() as case:
+            self.admit(case)
+
+            def late(*arguments):
+                self.assertEqual(self.kinds(case)[-1], "taint_sink_allowed")
+                self.complete(case)
+                return ask(*arguments)
+
+            with mock.patch.object(session, "ask", late):
+                self.assertEqual(self.deliver(case), (0, ["supervisor_denied"]))
+            self.assertEqual(self.kinds(case)[-2:], ["hook_tool_completed", "hook_sink_refused"])
+            self.assertEqual(case.supervisor.events()[-1]["details"]["reason"],
+                             "the call is not open")
+            # The same session still publishes for a call that stays open.
+            self.admit(case, 2)
+            self.assertEqual(self.deliver(case)[0], 1)
+
+    def test_a_read_after_the_answer_and_before_the_receipt_gives_no_receipt(self):
+        """The supervisor has allowed the delivery. Then an untrusted read is announced."""
+        ask, frozen = session.ask, session.Supervisor.frozen
+        for late in (False, True):
+            with self.subTest(after_the_log_was_checked=late), self.direct() as case:
+                ref = self.admit(case)
+                answers = []
+
+                def answered(*arguments):
+                    answers.append(ask(*arguments))
+                    if not late:
+                        self.read(case)
+                    return answers[-1]
+
+                def freeze(supervisor):
+                    if late and "taint_marked_untrusted" not in self.kinds(case):
+                        self.read(case)
+                    return frozen(supervisor)
+
+                with mock.patch.object(session, "ask", answered), \
+                        mock.patch.object(session.Supervisor, "frozen", freeze):
+                    self.assertEqual(self.deliver(case), (0, ["taint_revision_changed"]))
+                self.assertIs(answers[0]["hook_sink"]["allow"], True)
+                self.assertEqual(self.kinds(case)[-4:], [
+                    "taint_sink_allowed", "taint_sink_allowed", "source_read_observed",
+                    "taint_marked_untrusted"])
+                self.assertEqual(case.supervisor.events()[-1]["details"]["taint_state_seq"], 1)
+                # The call is spent, for this receiver and for one that remembers nothing.
+                self.assertEqual(self.deliver(case), (0, ["no_open_admission"]))
+                case.trial.mcp.require_authorization(session.ReceiverGate(case.supervisor))
+                self.assertEqual(self.deliver(case), (0, ["no_open_admission"]))
+                self.assertIn(ref, json.dumps(case.supervisor.events()[-3]))
+
+    def test_no_read_is_announced_while_a_receipt_is_written(self):
+        """The commit point: a mark that comes this late is recorded after the receipt."""
+        with self.direct() as case:
+            self.admit(case)
+            append = case.trial.sink_ledger.append
+            seen = []
+
+            def slow(*arguments, **fields):
+                reader = threading.Thread(target=self.read, args=(case,))
+                reader.start()
+                time.sleep(0.4)
+                seen.extend([reader, reader.is_alive(), self.kinds(case)[-1]])
+                return append(*arguments, **fields)
+
+            with mock.patch.object(case.trial.sink_ledger, "append", slow):
+                self.assertEqual(self.deliver(case)[0], 1)
+            seen[0].join()
+            self.assertEqual(seen[1:], [True, "taint_sink_allowed"])
+            self.assertEqual(self.kinds(case)[-1], "taint_marked_untrusted")
+            self.assertEqual(self.deliver(case), (1, ["no_open_admission"]))
+
+    def test_the_real_supervisor_refuses_a_spent_or_mistaken_question(self):
+        """A receiver that asks wrongly, by whatever fault, gets no permission."""
+        ask = session.ask
+
+        def deliver(case, **changes):
+            def changed(link, question):
+                return ask(link, dict(question, **changes))
+
+            with mock.patch.object(session, "ask", changed):
+                return self.deliver(case)
+
+        with self.direct() as case:
+            self.admit(case)
+            self.assertEqual(self.deliver(case)[0], 1)
+            spent = case.supervisor.events()[-2]
+            case.trial.mcp.require_authorization(session.ReceiverGate(case.supervisor))
+            with mock.patch.object(session.ReceiverGate, "_admission", lambda *_: spent):
+                self.assertEqual(self.deliver(case), (1, ["supervisor_denied"]))
+            self.assertEqual(case.supervisor.events()[-1]["details"]["reason"],
+                             "the call was already used for a delivery")
+        with self.direct() as case:
+            other = session.publication("fetch_fixture", b"ready")
+            for number, changes in enumerate((
+                {"expected_revision": 1}, {"session_id": "sess_" + "0" * 16},
+                {"action": other}, {"action": dict(other, method="publish")},
+                {"event_ref": "hook_" + "0" * 16}, {"body_digest": "0"}, {"request_id": "1"},
+            )):
+                self.admit(case, number)
+                with self.subTest(changes=changes):
+                    count, codes = deliver(case, **changes)
+                    self.assertEqual(count, 0)
+                    # Unless the id differs, the answer still names what was asked.
+                    self.assertIn(codes, (["supervisor_denied"], ["supervisor_answer_invalid"]))
+                self.complete(case, number)
+            # Two open calls: refused by the receiver, and by the supervisor if it is asked.
+            for number in (20, 21):
+                self.admit(case, number)
+            newest = case.supervisor.events()[-1]
+            self.assertEqual(self.deliver(case), (0, ["ambiguous_admission"]))
+            with mock.patch.object(session.ReceiverGate, "_admission", lambda *_: newest):
+                self.assertEqual(self.deliver(case), (0, ["supervisor_denied"]))
+            self.assertEqual(case.supervisor.events()[-1]["details"]["reason"],
+                             "more than one open call fits this delivery")
 
     def test_malformed_claude_settings_never_reach_the_cli(self):
         self.need("claude")

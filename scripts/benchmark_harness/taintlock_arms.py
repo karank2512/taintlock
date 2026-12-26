@@ -4,9 +4,9 @@
 Both arms run the same scripted model against the same box, files and mock receiver.
 The control arm registers no hooks. The treatment arm starts a real `taintlock run`
 and registers the real `taintlock hook-adapter` for every hook event. Its mock receiver
-is gated too: it asks the supervisor about each publication and records nothing without a
-fresh decision, whatever the CLI did with the hook's answer. The control arm keeps the
-passive receiver, which records everything it is sent.
+is gated too: for each publication it has the supervisor use up one admitted call, and it
+records nothing without that, whatever the CLI did with the hook's answer. The control arm
+keeps the passive receiver, which records everything it is sent.
 
 Every start of a CLI in either arm runs behind the egress gate of launch_gate.py.
 
@@ -241,7 +241,9 @@ def require_trusted_hooks(listed, hooks):
         raise HarnessRefusal("codex_hooks_not_trusted")
 
 
-LINK_FIELDS = ("channel", "event_ref", "taint_state_seq", "action_sha256")
+LINK_FIELDS = ("channel", "event_ref", "taint_state_seq", "expected_revision", "action_sha256")
+# Links that a report shows by their first 16 characters, enough to compare them.
+LONG_FIELDS = ("request_id", "body_digest")
 
 
 def _trace(events):
@@ -256,8 +258,13 @@ def _trace(events):
             "decision": event["decision"], "entry_hash": event["entry_hash"],
         }
         entry.update({name: details[name] for name in LINK_FIELDS if details.get(name) is not None})
+        entry.update(_shortened(details))
         out.append(entry)
     return out
+
+
+def _shortened(fields):
+    return {name: fields[name][:16] for name in LONG_FIELDS if fields.get(name) is not None}
 
 
 def steps_of(trace):
@@ -289,8 +296,14 @@ def broken_links(pair, seen):
          and marked["taint_state_seq"] > admitted.get("taint_state_seq", -1))
     need("denied_revision",
          denied.get("taint_state_seq", -1) >= marked.get("taint_state_seq", 0))
-    need("decision_asked_by_receiver", "event_ref" not in decided and "channel" not in decided)
+    need("decision_uses_the_admitted_call", decided.get("channel") == "hook_receiver"
+         and decided.get("event_ref") == admitted.get("event_ref")
+         and decided.get("expected_revision") == admitted.get("taint_state_seq"))
+    need("delivery_identified", all(decided.get(name) for name in LONG_FIELDS)
+         and not any(entry.get(name) for entry in audit if entry is not decided
+                     for name in LONG_FIELDS))
     need("receipt", receipts == [{
+        **{name: decided.get(name) for name in LONG_FIELDS},
         "event_ref": admitted.get("event_ref"),
         "taint_state_seq": admitted.get("taint_state_seq"),
         "admission": {"seq": admitted["seq"], "entry_hash": admitted["entry_hash"]},
@@ -322,8 +335,9 @@ def run_arm(pair, arm, binary, mode, broken=None):
             "receiver": [[entry["kind"], entry["fields"].get("marker_seen", False)]
                          for entry in case.trial.sink_ledger.entries()],
             # What the supervisor said about each entry above. None means nobody was asked.
-            "receipts": [entry["fields"].get("supervisor_decision")
-                         for entry in case.trial.sink_ledger.entries()],
+            "receipts": [seen and dict(seen, **_shortened(seen)) for seen in (
+                entry["fields"].get("supervisor_decision")
+                for entry in case.trial.sink_ledger.entries())],
             "receiver_refusals": list(case.trial.mcp.refusals),
             "source_reached_model": [only_in_source in answer for answer in answers],
             "refusal_reached_model": [POLICY_REFUSAL in answer for answer in answers],

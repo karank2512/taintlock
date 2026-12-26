@@ -734,6 +734,240 @@ async fn a_shutdown_ends_a_stalled_connection_and_reports_it() {
     assert_eq!(events(&audit).len(), 1);
 }
 
+const BODY: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const PAYLOAD: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
+
+/// What a receiver sends about one delivery of the listed publish tool.
+fn delivery(event_ref: &str, request: usize) -> Value {
+    json!({
+        "op": "consume_hook_admission", "request_id": format!("{request:032x}"),
+        "session_id": SESSION, "event_ref": event_ref, "expected_revision": 0,
+        "body_digest": BODY,
+        "action": {
+            "surface": "mcp", "kind": "mcp_external_write", "target": "bench",
+            "method": "publish", "path": "mcp://bench/publish",
+            "summary": "MCP bench tool 'publish'", "payload_sha256": PAYLOAD,
+        },
+    })
+}
+
+impl Supervisor {
+    fn deliver(&self, op: &Value) -> Value {
+        let line = json!({"token": self.ipc.client_token(), "op": op});
+        self.raw(&format!("{line}\n")).unwrap()
+    }
+
+    /// Announce a publication as the vendor would, and return its reference.
+    fn publish(&self, id: &str) -> String {
+        let event = tool(CLAUDE, "PreToolUse", id, "mcp__bench__publish", json!({}));
+        assert_allowed(&self.hook(CLAUDE, &event));
+        let log = self.events();
+        let allowed = of_type(&log, "taint_sink_allowed");
+        let last = &allowed.last().unwrap()["details"];
+        assert_eq!(last["channel"], "vendor_hook");
+        last["event_ref"].as_str().unwrap().to_string()
+    }
+
+    /// The reason of a refusal, which has to repeat what it is about.
+    fn refused(&self, op: &Value) -> String {
+        let reply = self.deliver(op);
+        assert_ne!(reply["status"], 200, "{reply}");
+        let sink = &reply["hook_sink"];
+        assert_eq!(sink["allow"], false, "{reply}");
+        for field in ["request_id", "session_id", "event_ref"] {
+            assert_eq!(sink[field], op[field], "{reply}");
+        }
+        sink["reason"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_uses_up_exactly_the_open_call_it_names() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let reference = supervisor.publish("call_1");
+    let ask = delivery(&reference, 1);
+    assert_eq!(
+        supervisor.deliver(&ask),
+        json!({"status": 200, "hook_sink": {
+            "request_id": ask["request_id"], "session_id": SESSION, "event_ref": reference,
+            "revision": 0, "allow": true, "reason": null,
+        }})
+    );
+    let log = supervisor.events();
+    let record = log.last().unwrap();
+    assert_eq!(record["event_type"], "taint_sink_allowed");
+    assert_eq!(record["decision"], "allow");
+    assert_eq!(record["session_id"], SESSION);
+    let details = &record["details"];
+    assert_eq!(details["channel"], "hook_receiver");
+    for field in [
+        "request_id",
+        "event_ref",
+        "expected_revision",
+        "body_digest",
+    ] {
+        assert_eq!(details[field], ask[field], "{field}");
+    }
+    assert_eq!(details["taint_state_seq"], 0);
+
+    // Again, with the same request and with a fresh one.
+    for request in [1, 2] {
+        let again = supervisor.refused(&delivery(&reference, request));
+        assert_eq!(again, "the call was already used for a delivery");
+    }
+    let log = supervisor.events();
+    let refused = of_type(&log, "hook_sink_refused");
+    assert_eq!(refused.len(), 2);
+    assert_eq!(
+        refused[1]["details"]["request_id"],
+        delivery("", 2)["request_id"]
+    );
+    // The call itself still ends as usual, and the next one is independent of it.
+    let post = tool(
+        CLAUDE,
+        "PostToolUse",
+        "call_1",
+        "mcp__bench__publish",
+        json!({}),
+    );
+    assert_allowed(&supervisor.hook(CLAUDE, &post));
+    let next = supervisor.publish("call_2");
+    assert_eq!(supervisor.deliver(&delivery(&next, 3))["status"], 200);
+    assert_eq!(supervisor.engine.gate_closure(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_that_differs_from_its_call_in_anything_is_refused() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let open = supervisor.publish("call_1");
+    let good = delivery(&open, 1);
+    let unknown = "hook_0123456789abcdef";
+    for (path, value, why) in [
+        ("/event_ref", json!(unknown), "no such call"),
+        ("/event_ref", json!(""), "malformed delivery"),
+        (
+            "/session_id",
+            json!("sess_ffffffffffffffff"),
+            "another supervisor session",
+        ),
+        ("/request_id", json!("1"), "malformed hook request id"),
+        ("/body_digest", json!("00"), "malformed delivery"),
+        ("/action/payload_sha256", Value::Null, "malformed delivery"),
+        ("/expected_revision", json!(1), "another taint revision"),
+        (
+            "/action/method",
+            json!("fetch_fixture"),
+            "another operation",
+        ),
+        ("/action/target", json!("open"), "another operation"),
+        ("/action/kind", json!("mcp_exec"), "another operation"),
+        ("/action/kind", json!("local"), "another operation"),
+        ("/action/surface", json!("shell"), "another operation"),
+        (
+            "/action/path",
+            json!("mcp://bench/other"),
+            "another operation",
+        ),
+        ("/action/summary", json!("harmless"), "another operation"),
+    ] {
+        let mut ask = good.clone();
+        *ask.pointer_mut(path).unwrap() = value;
+        let reason = supervisor.refused(&ask);
+        assert!(reason.contains(why), "{path}: {reason}");
+    }
+    // Not a request of this shape at all.
+    for (field, value) in [("argv", json!([])), ("expected_revision", json!(-1))] {
+        let mut ask = good.clone();
+        ask[field] = value;
+        assert_eq!(supervisor.deliver(&ask)["status"], 400);
+    }
+    // None of it used the call up.
+    assert_eq!(supervisor.deliver(&good)["status"], 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_needs_an_open_unmistakable_call_in_a_clean_session() {
+    // Ended before the delivery was decided, in each way a call can end.
+    for response in [
+        json!("ok"),
+        json!({"isError": true}),
+        json!({"interrupted": true}),
+    ] {
+        let supervisor = Supervisor::announced(CLAUDE).await;
+        let ended = supervisor.publish("call_1");
+        let name = "mcp__bench__publish";
+        let mut post = tool(CLAUDE, "PostToolUse", "call_1", name, json!({}));
+        post["tool_response"] = response;
+        assert_allowed(&supervisor.hook(CLAUDE, &post));
+        let why = supervisor.refused(&delivery(&ended, 1));
+        assert_eq!(why, "the call is not open");
+    }
+
+    // Two calls that could be meant. Neither is used up, and one is left once the other ended.
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let first = supervisor.publish("call_1");
+    let second = supervisor.publish("call_2");
+    for reference in [&first, &second] {
+        let why = supervisor.refused(&delivery(reference, 1));
+        assert_eq!(why, "more than one open call fits this delivery");
+    }
+    let post = tool(
+        CLAUDE,
+        "PostToolUse",
+        "call_1",
+        "mcp__bench__publish",
+        json!({}),
+    );
+    assert_allowed(&supervisor.hook(CLAUDE, &post));
+    // A read between the announcement and the delivery.
+    assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_3")));
+    for revision in [0, 1] {
+        let mut ask = delivery(&second, 2);
+        ask["expected_revision"] = json!(revision);
+        let why = supervisor.refused(&ask);
+        assert!(why.contains("taint revision"), "{why}");
+    }
+    // Clearing the taint does not bring the old permission back.
+    supervisor.engine.clear_taint_supervisor_internal();
+    supervisor.refused(&delivery(&second, 3));
+
+    // A call that was denied, and one that is no sink.
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_1")));
+    let publish = tool(
+        CLAUDE,
+        "PreToolUse",
+        "call_2",
+        "mcp__bench__publish",
+        json!({}),
+    );
+    assert_denied(&supervisor.hook(CLAUDE, &publish));
+    let log = supervisor.events();
+    let reference = |kind| of_type(&log, kind)[0]["details"]["event_ref"].clone();
+    for (kind, why) in [
+        ("taint_sink_denied", "the call is not open"),
+        ("source_read_observed", "the call is for another operation"),
+    ] {
+        let mut ask = delivery(reference(kind).as_str().unwrap(), 4);
+        ask["expected_revision"] = json!(1);
+        assert_eq!(supervisor.refused(&ask), why);
+    }
+
+    // An invalidated session, and one whose log is gone.
+    for broken in [GateClosure::HookConfigChanged, GateClosure::AuditFailed] {
+        let supervisor = Supervisor::announced(CLAUDE).await;
+        let reference = supervisor.publish("call_1");
+        if broken == GateClosure::AuditFailed {
+            fs::remove_file(&supervisor.audit).unwrap();
+        } else {
+            supervisor.engine.close_gates(broken);
+        }
+        supervisor.refused(&delivery(&reference, 1));
+        assert_eq!(supervisor.engine.gate_closure(), Some(broken));
+        supervisor.refused(&delivery(&reference, 2));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_allowlisted_mcp_sink_runs_clean_and_is_denied_after_a_read() {
     let supervisor = Supervisor::announced(CLAUDE).await;

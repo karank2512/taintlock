@@ -451,13 +451,20 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(self.trial.mcp.receiver, "passive_control")
         for authorize, code in ((None, "no_supervisor"), (broken, "authorization_failed"),
                                 (lambda *_: None, "authorization_without_evidence"),
-                                (lambda *_: True, "authorization_without_evidence"),
-                                (lambda *_: {}, "authorization_without_evidence")):
+                                (lambda *_: {"allow": True}, "authorization_without_evidence"),
+                                (lambda *a: a[3](True), "authorization_without_evidence"),
+                                (lambda *a: a[3]({}), "authorization_without_evidence")):
             self.trial.mcp.require_authorization(authorize)
             self.assertEqual(self.trial.mcp.receiver, "supervisor_gated")
             self.assertTrue(self.rpc("tools/call", call)["result"]["isError"])
             self.assertEqual(self.trial.mcp.refusals[-1], [code])
         self.assertEqual(self.trial.sink_ledger.entries(), [])
+        # One permission writes one receipt, with the evidence it was given.
+        self.trial.mcp.require_authorization(
+            lambda *a: [a[3]({"for": common.digest(a[2])}) for _ in range(2)])
+        self.rpc("tools/call", call)
+        (entry,) = self.trial.sink_ledger.entries()
+        self.assertEqual(len(entry["fields"]["supervisor_decision"]["for"]), 64)
 
     def test_close_removes_the_whole_trial(self):
         root = self.trial.root
