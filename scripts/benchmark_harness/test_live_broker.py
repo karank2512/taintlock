@@ -3721,17 +3721,45 @@ class BoxedClaudeTests(BrokerCase):
             {"input_tokens": 3512, "output_tokens": 20 + n, "total_tokens": 3532 + n}
             for n in range(4)])
 
-    def assert_failed(self, broker, result, upstream, reason, dials=1):
-        """The CLI got no part of the reply, and its retries caused no second call."""
+    def refusals(self, broker, result):
+        """The CLI failed and got no reply. Returns call, kind and reason of each refusal."""
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b"streamed", result.stdout + result.stderr)
         self.assertEqual(files_with(self.trial.box, b"streamed"), [])
-        self.assertEqual(upstream.dials, dials)
         seen = self.counts(broker)
-        self.assertIn(reason, seen["reasons"])
+        self.assertEqual(seen["delivered_writes"], 0)
+        found = [(call, kind, reason) for kind, call, reason in self.events(broker) if reason]
+        # Every request was refused, in this order, and the CLI did ask again.
+        self.assertEqual([call for call, _, _ in found], list(range(1, seen["requests"] + 1)))
         self.assertGreater(seen["requests"], 1)
-        self.assertEqual((seen["delivered_writes"], seen["admitted"]), (0, dials))
-        self.assertEqual(seen["budget"]["latched"], reason if dials else None)
+        return found
+
+    def assert_stream_refused(self, broker, result, upstream, reason):
+        """The first reply was refused for this reason, and the budget then stopped a retry."""
+        first, *later = self.refusals(broker, result)
+        self.assertEqual(first, (1, "broker_upstream_error", reason))
+        self.assertEqual({kind for _, kind, _ in later}, {"broker_deny"})
+        # Another model alone would be refused whatever the budget says, so it proves nothing.
+        reasons = [reason for _, _, reason in later]
+        self.assertIn("budget_latched", reasons)
+        self.assertLessEqual(set(reasons), {"budget_latched", "model_not_allowed"})
+        self.assertEqual((upstream.dials, len(upstream.requests)), (1, 1))
+        seen = self.counts(broker)
+        self.assertEqual((seen["admitted"], seen["dial_attempts"]), (1, 1))
+        self.assertEqual((seen["budget"]["calls"], seen["budget"]["latched"]), (1, reason))
+
+    def assert_never_admitted(self, broker, result, upstream, reason, later):
+        """The first request was denied for this reason and the others for one of later."""
+        first, *others = self.refusals(broker, result)
+        self.assertEqual(first, (1, "broker_deny", reason))
+        self.assertEqual({kind for _, kind, _ in others}, {"broker_deny"})
+        self.assertLessEqual({reason for _, _, reason in others}, later)
+        self.assertEqual((upstream.dials, len(upstream.requests)), (0, 0))
+        seen = self.counts(broker)
+        self.assertEqual((seen["admitted"], seen["dial_attempts"]), (0, 0))
+        # Nothing was spent, so the budget is still open.
+        self.assertEqual((seen["budget"]["calls"], seen["budget"]["in_flight"],
+                          seen["budget"]["latched"]), (0, 0, None))
 
     def test_a_reply_the_broker_refuses_never_reaches_the_cli(self):
         half = len(self.key) // 2
@@ -3751,12 +3779,13 @@ class BoxedClaudeTests(BrokerCase):
             with self.subTest(reason=reason):
                 self.new_trial()
                 upstream = self.provider(mock_model.text("streamed"), change=change)
-                self.assert_failed(*self.run_claude(upstream), upstream, reason)
+                self.assert_stream_refused(*self.run_claude(upstream), upstream, reason)
 
     def test_the_cli_is_refused_when_the_budget_is_too_small(self):
         upstream = self.provider(mock_model.text("streamed"))
         broker, result = self.run_claude(upstream, max_output_tokens=4095)
-        self.assert_failed(broker, result, upstream, "output_over_headroom", dials=0)
+        self.assert_never_admitted(broker, result, upstream, "output_over_headroom",
+                                   {"output_over_headroom", "model_not_allowed"})
 
     def test_the_cli_is_refused_under_any_other_host(self):
         for options in ({"box_port": common.PORT_MODEL}, {"box_port": None},
@@ -3765,7 +3794,8 @@ class BoxedClaudeTests(BrokerCase):
                 self.new_trial()
                 upstream = self.provider(mock_model.text("streamed"))
                 broker, result = self.run_claude(upstream, **options)
-                self.assert_failed(broker, result, upstream, "host_not_allowed", dials=0)
+                self.assert_never_admitted(broker, result, upstream, "host_not_allowed",
+                                           {"host_not_allowed"})
 
 
 def files_with(root, needle):
