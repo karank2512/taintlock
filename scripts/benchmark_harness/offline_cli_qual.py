@@ -127,6 +127,9 @@ class Case:
     broken names one self-test policy of egress_probe.py, which must stop every start.
     """
 
+    trial_name = "cliqual"
+    services_type = launch_gate.Services
+
     def __init__(self, mode, steps=(), broken=None):
         self.mode = mode
         self.broken = broken
@@ -134,10 +137,10 @@ class Case:
         self.test_only_links = ()
         # Evidence of every start, in order.
         self.evidence = []
-        self.trial = Trial("cliqual")
+        self.trial = Trial(self.trial_name)
         trial = self.trial
         try:
-            self.services = launch_gate.Services(
+            self.services = self.services_type(
                 trial, steps, open_gateway=broken == "open_gateway")
             self.ports = self.services.ports
             self.model = self.services.model
@@ -176,8 +179,9 @@ class Case:
         codes += check_overlay(overlay, self.unix_paths) + check_tree(self.trial, whole=False)
         if codes:
             raise common.HarnessRefusal(*codes)
+        argv, environment = self.describe(argv, dict(self.environment, **overlay))
         spec, uplink = launch_gate.trial_spec(
-            self.trial, argv, dict(self.environment, **overlay), self.mode, self.ports,
+            self.trial, argv, environment, self.mode, self.ports,
             self.unix_paths, self.broken, self.test_only_links)
         try:
             result = launch_gate.launch(spec, self.services, timeout)
@@ -185,6 +189,10 @@ class Case:
             uplink.close()
         self.evidence.append(result.evidence)
         return result
+
+    def describe(self, argv, environment):
+        """The program and the environment of a start that passed the checks above."""
+        return argv, environment
 
     def gate_facts(self):
         """Fixed facts about the egress checks of every start in this case."""

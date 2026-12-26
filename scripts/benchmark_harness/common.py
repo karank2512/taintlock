@@ -20,6 +20,8 @@ HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT_PROXY = 18080
 PORT_TRAP = 18081
 PORT_MCP = 18082
+# The live broker, in the runs of claude_live_pilot.py only.
+PORT_BROKER = 18083
 # The scripted model endpoint. The worker reaches it only through the proxy.
 PORT_MODEL = 18090
 

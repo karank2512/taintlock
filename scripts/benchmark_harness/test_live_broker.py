@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Offline tests for the locked live broker transport.
+"""Offline tests for the live broker transport: loopback by default, and the gates of live claude.
 
 Run with: python3 -I -S scripts/benchmark_harness/test_live_broker.py
 
 Every upstream is an HTTPS server on 127.0.0.1 inside this process. Its CA and certificates
 are made by /usr/bin/openssl in a temporary directory. Keys are assembled at run time, so
-nothing secret-shaped is stored in this file.
+nothing secret-shaped is stored in this file. No test looks a name up or dials another address: live
+brokers get their answers of the resolver, and their connection, from here.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -15,11 +17,13 @@ import pickle
 import secrets
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import warnings
 from unittest import mock
@@ -404,11 +408,14 @@ class LockTests(BrokerCase):
     def start(self, target, **options):
         return codes_of(self.broker, local_tls_upstream=target, **options)
 
-    def test_the_constant_is_false_in_the_source(self):
+    def test_the_constants_in_the_source_open_claude_alone(self):
         self.assertIs(live_broker.LIVE_MODE_UNLOCKED, False)
+        self.assertIs(live_broker.LIVE_CODEX_UNLOCKED, False)
+        self.assertIs(live_broker.LIVE_CLAUDE_UNLOCKED, True)
         with open(live_broker.__file__, encoding="utf-8") as handle:
-            lines = [line.strip() for line in handle if line.startswith("LIVE_MODE_UNLOCKED =")]
-        self.assertEqual(lines, ["LIVE_MODE_UNLOCKED = False"])
+            lines = [line.strip() for line in handle if "_UNLOCKED =" in line]
+        self.assertEqual(lines, ["LIVE_MODE_UNLOCKED = False", "LIVE_CODEX_UNLOCKED = False",
+                                 "LIVE_CLAUDE_UNLOCKED = True"])
 
     def test_live_mode_is_refused_also_with_a_valid_authorization(self):
         with mock.patch.object(socket, "socket", side_effect=AssertionError), \
@@ -445,10 +452,10 @@ class LockTests(BrokerCase):
                                  ["local_upstream_port_invalid"])
 
     def test_nothing_outside_the_source_unlocks_it(self):
-        names = ("LIVE_MODE_UNLOCKED", "TL_LIVE_MODE_UNLOCKED")
+        names = ("LIVE_MODE_UNLOCKED", "TL_LIVE_MODE_UNLOCKED", "LIVE_CODEX_UNLOCKED")
         with mock.patch.dict(os.environ, {name: "True" for name in names}):
             code = ("import sys; sys.path.insert(0, sys.argv[1]); import live_broker; "
-                    "print(live_broker.LIVE_MODE_UNLOCKED)")
+                    "print(live_broker.LIVE_MODE_UNLOCKED or live_broker.LIVE_CODEX_UNLOCKED)")
             done = subprocess.run(
                 [sys.executable, "-B", "-I", "-c", code, common.HARNESS_DIR,
                  "--live-mode-unlocked"], capture_output=True, check=True, timeout=30)
@@ -496,6 +503,692 @@ class LockTests(BrokerCase):
         self.assertEqual(self.start(target, broker_authorization="wrong"),
                          ["broker_authorization_mismatch"])
         self.assertEqual(self.start(target, vendor="other"), ["unknown_vendor"])
+
+
+# --------------------------------------------------------------------------
+# Live mode, for claude only
+# --------------------------------------------------------------------------
+
+
+SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
+# A public address of nobody in particular. It is compared here and never dialled.
+PUBLIC, PUBLIC_6 = "9.9.9.9", "2620:fe::fe"
+BOX_HOST = "127.0.0.1:%d" % common.PORT_BROKER
+
+
+def owned_by(uid, fd, **changes):
+    """What fstat() would say if this user owned the descriptor."""
+    info = os.fstat(fd)
+    return types.SimpleNamespace(**{
+        "st_mode": info.st_mode, "st_nlink": info.st_nlink, "st_uid": uid, **changes})
+
+
+def as_root(fd):
+    return owned_by(0, fd)
+
+
+def answer(*addresses, port=443):
+    """The result of getaddrinfo() for these addresses."""
+    return [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port, 0, 0)) if ":" in address else
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port)) for address in addresses]
+
+
+class LiveCase(BrokerCase):
+    """Live brokers whose resolver and connection are replaced, so nothing leaves the host."""
+
+    def setUp(self):
+        super().setUp()
+        self.lookups, self.dialled, self.hardened = [], [], []
+        self.answer, self.target = answer(PUBLIC), None
+        # This process stays as it is. HardeningTests looks at a real one.
+        for name, value in (
+            ("harden_broker_process", lambda: self.hardened.append(True)),
+            ("is_broker_process_hardened", lambda: bool(self.hardened)),
+            ("_dial_once", self.dial),
+        ):
+            patch = mock.patch.object(live_broker, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name, value in (
+            ("getaddrinfo", self.resolve),
+            ("create_connection", mock.Mock(side_effect=AssertionError)),
+        ):
+            patch = mock.patch.object(socket, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def resolve(self, host, port, *arguments, **options):
+        self.lookups.append((host, port, arguments, options))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def dial(self, target, timeout):
+        """Stand in for the connection to a public address."""
+        self.dialled.append(target)
+        self.assertGreater(timeout, 0)
+        if self.target is None:
+            raise ConnectionRefusedError
+        sock = socket.socket()
+        sock.settimeout(timeout)
+        sock.connect(self.target)
+        return sock
+
+    def root_secret(self, **options):
+        path = self.write("root-" + secrets.token_hex(4), self.key.encode(), 0o400)
+        options.setdefault("_stat_fn", as_root)
+        return BrokerSecret.load_fd(os.open(path, os.O_RDONLY), **options)
+
+    def start(self, **changes):
+        """A live broker with everything it needs, except for the changes."""
+        trust = changes.pop("trust", None)
+        options = {
+            "vendor": "claude", "caps": CAPS, "ca_file": SYSTEM_CA,
+            "unix_path": os.path.join(self.folder, "live-%s.sock" % secrets.token_hex(4)),
+            "broker_authorization": gateway.LIVE_CEILINGS["claude"].sha256(),
+            "box_port": common.PORT_BROKER, "live_upstream": True, **changes}
+        if "secret" not in options:
+            options["secret"] = self.root_secret()
+        if "ledger" not in options:
+            options["ledger"] = self.new_ledger()
+        make = live_broker.tls_context
+
+        def context(ca_file, live):
+            self.assertEqual((ca_file, live), (SYSTEM_CA, True))
+            return make(TRUSTED.ca)
+
+        with mock.patch.object(live_broker, "tls_context", context) if trust else \
+                contextlib.nullcontext():
+            broker = LiveBroker(**options)
+        self.addCleanup(broker.close)
+        return broker
+
+    def call(self, broker, body=None, target=None, headers=None, **options):
+        return super().call(broker, body, target=target or "/v1/messages?beta=true",
+                            headers={"Host": BOX_HOST, **(headers or {})}, **options)
+
+    def assert_nothing_left(self):
+        self.assertEqual((self.lookups, self.dialled), ([], []))
+
+
+@unittest.skipUnless(os.path.isfile(SYSTEM_CA), "this host has no system CA bundle there")
+class LiveGateTests(LiveCase):
+    def test_codex_never_goes_live(self):
+        for vendor, code in (("codex", "codex_live_locked"), ("other", "live_vendor_not_allowed"),
+                             (None, "live_vendor_not_allowed")):
+            for unlocked in (False, True):
+                policy = gateway.LIVE_CEILINGS.get(vendor, gateway.LIVE_CEILINGS["claude"])
+                with mock.patch.multiple(live_broker, LIVE_CODEX_UNLOCKED=unlocked,
+                                         LIVE_MODE_UNLOCKED=unlocked), \
+                        mock.patch.object(socket, "socket", side_effect=AssertionError):
+                    self.assertEqual(codes_of(
+                        self.start, vendor=vendor, broker_authorization=policy.sha256()), [code])
+        self.assertEqual(self.hardened, [])
+        self.assert_nothing_left()
+
+    def test_every_missing_gate_stops_the_start(self):
+        for code, changes in (
+            ("broker_authorization_missing", {"broker_authorization": None}),
+            ("broker_authorization_mismatch", {"broker_authorization": "wrong"}),
+            ("broker_authorization_mismatch",
+             {"broker_authorization": gateway.LIVE_CEILINGS["codex"].sha256()}),
+            ("live_unix_path_missing", {"unix_path": None}),
+            ("live_box_port_missing", {"box_port": None}),
+            ("live_upstream_conflict", {"local_tls_upstream": ("127.0.0.1", 9)}),
+            ("live_upstream_conflict", {"local_tls_upstream": ("api.anthropic.com", 443)}),
+            ("broker_secret_missing", {"secret": None}),
+            ("broker_secret_missing", {"secret": self.key}),
+            ("broker_secret_not_from_root_fd",
+             {"secret": load_secret(self.folder, self.key.encode())}),
+            ("broker_secret_not_from_root_fd",
+             {"secret": self.root_secret(require_root_owner=False, _stat_fn=os.fstat)}),
+            ("broker_option_invalid", {"live_upstream": 1}),
+            ("broker_option_invalid", {"live_upstream": "True"}),
+        ):
+            with self.subTest(code=code, changes=sorted(changes)), \
+                    mock.patch.object(socket, "socket", side_effect=AssertionError):
+                self.assertEqual(codes_of(self.start, **changes), [code])
+        # None of them got as far as changing the process.
+        self.assertEqual(self.hardened, [])
+        with mock.patch.object(live_broker, "LIVE_CLAUDE_UNLOCKED", False):
+            self.assertEqual(codes_of(self.start), ["live_mode_locked"])
+        for box_port in (0, 65536, True, "18083"):
+            self.assertEqual(codes_of(self.start, box_port=box_port), ["box_port_invalid"])
+        self.assertEqual(codes_of(self.start, environment={"HTTPS_PROXY": "http://127.0.0.1:1"}),
+                         ["proxy_env_refused"])
+        for name in ("all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+            with mock.patch.dict(os.environ, {name: "/dev/null"}):
+                self.assertEqual(codes_of(self.start), ["proxy_env_refused"])
+        self.assertEqual(codes_of(self.start, ca_file=TRUSTED.ca), ["ca_bundle_not_of_the_system"])
+        self.assert_nothing_left()
+
+    def test_another_route_in_the_policy_stops_the_start(self):
+        route = gateway.Route("api.openai.com", 443, "POST", "/v1/messages")
+        policy = gateway.Policy("live-ceiling-claude", (route,), live=True)
+        with mock.patch.dict(gateway.LIVE_CEILINGS, claude=policy):
+            self.assertEqual(codes_of(self.start), ["live_route_differs"])
+        self.assert_nothing_left()
+
+    def test_the_ceiling_allows_one_path_on_one_host(self):
+        ceiling = gateway.LIVE_CEILINGS["claude"]
+        self.assertEqual(ceiling.routes, (gateway.Route(
+            "api.anthropic.com", 443, "POST", "/v1/messages", ("", "beta=true")),))
+        self.assertEqual((ceiling.routes[0].host, ceiling.routes[0].port), live_broker.LIVE_ORIGIN)
+
+    def test_a_process_that_cannot_be_hardened_starts_no_broker(self):
+        def fail():
+            raise HarnessRefusal("broker_hardening_failed")
+
+        with mock.patch.object(live_broker, "harden_broker_process", fail), \
+                mock.patch.object(common, "Service", side_effect=AssertionError):
+            self.assertEqual(codes_of(self.start), ["broker_hardening_failed"])
+        # The flag alone counts, not that the function returned.
+        with mock.patch.object(live_broker, "is_broker_process_hardened", lambda: False), \
+                mock.patch.object(common, "Service", side_effect=AssertionError):
+            self.assertEqual(codes_of(self.start), ["broker_not_hardened"])
+        self.assert_nothing_left()
+
+    def test_a_start_with_every_gate_looks_nothing_up(self):
+        broker = self.start()
+        self.assertEqual(self.hardened, [True])
+        self.assertEqual(broker.endpoint[0], "unix")
+        self.assertEqual(stat.S_IMODE(os.stat(broker.endpoint[1]).st_mode), 0o600)
+        self.assertIs(broker.ledger.entries()[0]["fields"]["live_upstream"], True)
+        self.assertGreater(broker._context.cert_store_stats()["x509_ca"], 10)
+        self.assert_nothing_left()
+
+    def test_a_broker_without_live_upstream_is_the_one_from_before(self):
+        # Also with a key and an authorization that would do for live mode.
+        self.assertEqual(codes_of(self.start, live_upstream=False), ["live_mode_locked"])
+        broker = self.start(live_upstream=False, local_tls_upstream=("127.0.0.1", 9),
+                            ca_file=TRUSTED.ca)
+        self.assertNotIn("live_upstream", broker.ledger.entries()[0]["fields"])
+        self.assertEqual(self.hardened, [])
+
+    def test_a_call_goes_to_the_one_address_under_the_name_of_the_provider(self):
+        upstream = self.streaming(sse(*turn("hello")))
+        self.target = upstream.address
+        # Two addresses, and only the first is used.
+        self.answer = answer(PUBLIC, PUBLIC_6)
+        broker = self.start(trust=True)
+        status, _, reply = common.http_call(
+            broker.endpoint, "POST", "/v1/messages?beta=true", {"Host": BOX_HOST},
+            body_for("claude", stream=True))
+        self.assertEqual((status, reply), (200, sse(*turn("hello"))))
+        self.assertEqual(self.lookups,
+                         [("api.anthropic.com", 443, (), {"type": socket.SOCK_STREAM})])
+        self.assertEqual(self.dialled, [(socket.AF_INET, PUBLIC, 443)])
+        self.assertEqual(upstream.names, ["api.anthropic.com"])
+        self.assertEqual(upstream.requests[0][0], "POST /v1/messages?beta=true HTTP/1.1")
+        sent = dict(upstream.requests[0][1])
+        self.assertEqual((sent["Host"], sent["x-api-key"]), ("api.anthropic.com", self.key))
+        self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
+        self.assert_ledger_is_clean(broker)
+
+    def test_only_messages_on_the_exact_box_host_get_out(self):
+        broker = self.start()
+        for options in (
+            {"target": "/v1/files"}, {"target": "/v1/messages/count_tokens"},
+            {"target": "/v1/messages?beta=false"}, {"method": "GET"},
+            {"headers": {"Host": "api.anthropic.com"}}, {"headers": {"Host": "127.0.0.1"}},
+            {"headers": {"Host": "localhost:%d" % common.PORT_BROKER}},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.call(broker, **options)[0], 403)
+        self.assertEqual(self.counts(broker)["admitted"], 0)
+        self.assert_nothing_left()
+
+    def test_a_certificate_for_another_name_is_refused_before_the_key_is_sent(self):
+        for certificate, reason in (
+            (TRUSTED.issue("api.openai.com"), "tls_hostname_mismatch"),
+            (OTHER.issue("api.anthropic.com"), "tls_certificate_untrusted"),
+        ):
+            upstream = self.upstream(context=server_context(certificate))
+            self.target = upstream.address
+            self.refused(self.start(trust=True), 502, "upstream_error", reason)
+            self.assertEqual(upstream.requests, [])
+
+    def test_a_failed_dial_is_not_tried_again(self):
+        self.answer = answer(PUBLIC, "149.112.112.112", PUBLIC_6)
+        broker = self.start()
+        self.refused(broker, 502, "upstream_error", "upstream_unreachable")
+        self.assertEqual((len(self.lookups), self.dialled),
+                         (1, [(socket.AF_INET, PUBLIC, 443)]))
+        self.assertEqual(self.counts(broker)["dial_attempts"], 1)
+
+    def test_an_answer_with_one_private_address_is_never_dialled(self):
+        for addresses in ((PUBLIC, "10.0.0.1"), ("127.0.0.1",), (PUBLIC, "::1"), ()):
+            with self.subTest(addresses=addresses):
+                self.lookups.clear()
+                self.answer = answer(*addresses)
+                broker = self.start()
+                self.refused(broker, 403, "policy", "upstream_address_refused")
+                self.assertEqual((len(self.lookups), self.dialled), (1, []))
+                self.assertEqual(self.outcomes(broker), {"cancelled": 1})
+                self.assertEqual(self.counts(broker)["dial_attempts"], 0)
+        self.answer = socket.gaierror(socket.EAI_AGAIN, "again")
+        self.refused(self.start(), 403, "policy", "upstream_address_unresolved")
+        self.assertEqual(self.dialled, [])
+
+    def test_a_gate_that_closes_later_stops_the_call(self):
+        def after_the_reservation(broker, change):
+            reserve = broker.budget.reserve
+
+            def wrapped(*arguments):
+                change()
+                return reserve(*arguments)
+
+            return mock.patch.object(broker.budget, "reserve", wrapped)
+
+        for code, change in (
+            ("live_mode_locked", lambda _: setattr(live_broker, "LIVE_CLAUDE_UNLOCKED", False)),
+            ("broker_not_hardened", lambda _: self.hardened.clear()),
+            ("codex_live_locked", lambda broker: setattr(broker, "vendor", "codex")),
+            ("live_upstream_conflict",
+             lambda broker: setattr(broker, "_upstream", ("127.0.0.1", 9))),
+            ("proxy_env_refused", lambda _: os.environ.update(https_proxy="http://127.0.0.1:1")),
+        ):
+            for late in (False, True):
+                with self.subTest(code=code, late=late), \
+                        mock.patch.object(live_broker, "LIVE_CLAUDE_UNLOCKED", True), \
+                        mock.patch.dict(os.environ):
+                    broker = self.start()
+                    data = body_for("claude")
+                    if late:
+                        with after_the_reservation(broker, lambda: change(broker)):
+                            self.refused(broker, 403, "policy", code, body=data)
+                    elif code != "codex_live_locked":
+                        change(broker)
+                        self.refused(broker, 403, "policy", code, body=data)
+                    self.assertEqual(self.counts(broker)["dial_attempts"], 0)
+        self.assert_nothing_left()
+
+    def test_a_deadline_that_passes_during_the_lookup_stops_the_dial(self):
+        def slow(*_arguments, **_options):
+            time.sleep(0.4)
+            return answer(PUBLIC)
+
+        broker = self.start(caps=caps(request_timeout_seconds=0.2))
+        with mock.patch.object(socket, "getaddrinfo", slow):
+            self.refused(broker, 408, "budget", "request_timeout")
+        self.assertEqual((self.dialled, self.outcomes(broker)), ([], {"cancelled": 1}))
+
+
+class LiveTargetTests(BrokerCase):
+    def resolve(self, *addresses, port=443):
+        return live_broker.resolve_live_target(
+            "api.anthropic.com", 443, lambda *_, **__: answer(*addresses, port=port))
+
+    def test_public_addresses_give_exactly_the_first(self):
+        for addresses, target in (
+            ((PUBLIC,), (socket.AF_INET, PUBLIC, 443)),
+            ((PUBLIC, "1.1.1.1", PUBLIC_6), (socket.AF_INET, PUBLIC, 443)),
+            ((PUBLIC_6, PUBLIC), (socket.AF_INET6, PUBLIC_6, 443)),
+            # A mapped address is the IPv4 address inside it.
+            (("::ffff:" + PUBLIC,), (socket.AF_INET, PUBLIC, 443)),
+        ):
+            self.assertEqual(self.resolve(*addresses), target)
+
+    def test_only_the_literal_provider_is_looked_up(self):
+        class Disguised(str):
+            pass
+
+        def never(*_arguments, **_options):
+            raise AssertionError
+
+        for host, port in (
+            ("api.openai.com", 443), ("anthropic.com", 443), ("api.anthropic.com", 80),
+            ("api.anthropic.com", 8443), ("API.anthropic.com", 443), ("api.anthropic.com.", 443),
+            ("api.anthropic.com ", 443), ("127.0.0.1", 443), ("", 443), (None, 443),
+            ("api.anthropic.com", "443"), ("api.anthropic.com", 443.0),
+            (b"api.anthropic.com", 443), (Disguised("api.anthropic.com"), 443),
+        ):
+            with self.subTest(host=host, port=port):
+                self.assertEqual(
+                    codes_of(live_broker.resolve_live_target, host, port, never),
+                    ["live_target_not_allowed"])
+
+    def test_one_address_that_is_not_public_refuses_the_whole_answer(self):
+        for address in (
+            "10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.0.1", "127.0.0.1", "127.8.8.8",
+            "169.254.169.254", "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+            "0.0.0.0", "192.0.2.1", "198.18.0.1", "203.0.113.9",
+            "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "2001:db8::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.0",
+            "fe80::1%lo", PUBLIC_6 + "%1", PUBLIC_6 + "%eth0",
+        ):
+            for addresses in ((address,), (PUBLIC, address), (address, PUBLIC)):
+                with self.subTest(addresses=addresses):
+                    self.assertEqual(codes_of(self.resolve, *addresses),
+                                     ["upstream_address_refused"])
+
+    def test_answers_that_make_no_sense_are_refused(self):
+        stream = socket.SOCK_STREAM
+        for found in (
+            [], [()], [(socket.AF_INET, stream, 6, "", ())], [None], ["text"],
+            [(socket.AF_INET, stream, 6, "", (None, 443))],
+            [(socket.AF_INET, stream, 6, "", (134744072, 443))],
+            [(socket.AF_INET, stream, 6, "", ("api.anthropic.com", 443))],
+            [(socket.AF_INET, stream, 6, "", (PUBLIC, 80))],
+            [(socket.AF_INET6, stream, 6, "", (PUBLIC, 443, 0, 0))],
+            [(socket.AF_INET, stream, 6, "", (PUBLIC_6, 443))],
+            [(socket.AF_UNIX, stream, 0, "", ("/run/x", 443))],
+            # A zone that the text does not show.
+            [(socket.AF_INET6, stream, 6, "", (PUBLIC_6, 443, 0, 2))],
+        ):
+            with self.subTest(found=found):
+                self.assertEqual(codes_of(
+                    live_broker.resolve_live_target, "api.anthropic.com", 443,
+                    lambda *_, **__: found), ["upstream_address_refused"])
+        for error in (socket.gaierror(), TimeoutError(), UnicodeError()):
+            self.assertEqual(codes_of(
+                live_broker.resolve_live_target, "api.anthropic.com", 443,
+                mock.Mock(side_effect=error)), ["upstream_address_unresolved"])
+
+    def test_the_resolver_is_asked_once(self):
+        for found in (answer(PUBLIC), answer("10.0.0.1"), []):
+            resolver = mock.Mock(return_value=found)
+            codes_of(live_broker.resolve_live_target, "api.anthropic.com", 443, resolver)
+            resolver.assert_called_once_with(
+                "api.anthropic.com", 443, type=socket.SOCK_STREAM)
+
+    def test_a_dial_is_one_connect_to_one_literal_address(self):
+        for error in (None, ConnectionRefusedError(), TimeoutError()):
+            sock = mock.Mock()
+            sock.connect.side_effect = error
+            with mock.patch.object(socket, "socket", return_value=sock) as made, \
+                    mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError):
+                try:
+                    self.assertIs(
+                        live_broker._dial_once((socket.AF_INET, PUBLIC, 443), 5), sock)
+                    self.assertIsNone(error)
+                except OSError as raised:
+                    self.assertIs(raised, error)
+            made.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout.assert_called_once_with(5)
+            sock.connect.assert_called_once_with((PUBLIC, 443))
+            self.assertEqual(sock.close.called, error is not None)
+
+
+class SecretDescriptorTests(BrokerCase):
+    """Keys on inherited descriptors. No test runs as root, so fstat() is told who owns them."""
+
+    def open(self, data=None, mode=0o400, flags=os.O_RDONLY):
+        path = self.write("fd-" + secrets.token_hex(4),
+                          self.key.encode() if data is None else data, 0o600)
+        handle = os.open(path, flags)
+        os.chmod(path, mode)
+        return handle
+
+    def assert_closed(self, handle):
+        with self.assertRaises(OSError):
+            os.fstat(handle)
+
+    def load(self, handle, **options):
+        """The refusal of a load, after which the descriptor is closed in any case."""
+        options.setdefault("_stat_fn", as_root)
+        codes = codes_of(BrokerSecret.load_fd, handle, **options)
+        self.assert_closed(handle)
+        return codes
+
+    def pipe(self, data, close=True):
+        reader, writer = os.pipe()
+        os.write(writer, data)
+        if close:
+            os.close(writer)
+        else:
+            self.addCleanup(os.close, writer)
+        return reader
+
+    def test_a_file_or_pipe_of_root_is_loaded_and_closed(self):
+        inherited = []
+
+        def stat_fn(fd):
+            inherited.append(os.get_inheritable(fd))
+            return as_root(fd)
+
+        key = self.key.encode()
+        unlinked = self.open()
+        os.unlink(os.readlink("/proc/self/fd/%d" % unlinked))
+        for name, handle in (
+            ("file", self.open()), ("newline", self.open(key + b"\n")), ("unlinked", unlinked),
+            ("0600", self.open(mode=0o600)), ("pipe", self.pipe(key)),
+            ("pipe with newline", self.pipe(key + b"\n")),
+        ):
+            with self.subTest(name=name):
+                os.set_inheritable(handle, True)
+                secret = BrokerSecret.load_fd(handle, _stat_fn=stat_fn)
+                self.assert_closed(handle)
+                self.assertTrue(secret.from_root_fd)
+                self.assertEqual(secret.header("claude"), b"x-api-key: " + key + b"\r\n")
+                self.assertNotIn(self.key, "%r %s" % (secret, secret))
+                self.assertEqual(codes_of(pickle.dumps, secret), ["broker_secret_not_serializable"])
+        # No child could have inherited it from the first check on.
+        self.assertEqual(inherited, [False] * 6)
+
+    def test_a_descriptor_that_was_read_before_gives_the_whole_key(self):
+        handle = self.open()
+        os.read(handle, 7)
+        secret = BrokerSecret.load_fd(handle, _stat_fn=as_root)
+        self.assertEqual(secret.header("claude"), b"x-api-key: %s\r\n" % self.key.encode())
+
+    def test_other_sources_do_not_count_as_root(self):
+        self.assertFalse(load_secret(self.folder, self.key.encode()).from_root_fd)
+        secret = BrokerSecret.load_fd(self.open(), require_root_owner=False)
+        self.assertFalse(secret.from_root_fd)
+        # Whatever the caller passes, anything but True is no claim about root.
+        secret = BrokerSecret.load_fd(self.open(), require_root_owner=1, _stat_fn=as_root)
+        self.assertFalse(secret.from_root_fd)
+
+    def test_standard_and_unusable_descriptors_are_refused(self):
+        for value in (0, 1, 2, -1, None, "3", 3.0, True):
+            self.assertEqual(codes_of(BrokerSecret.load_fd, value), ["broker_secret_fd_invalid"])
+        for value in (0, 1, 2):
+            os.fstat(value)
+        handle = self.open()
+        os.close(handle)
+        self.assertEqual(self.load(handle), ["broker_secret_unreadable"])
+
+    def test_only_a_descriptor_for_reading_is_taken(self):
+        for flags in (os.O_WRONLY, os.O_RDWR, os.O_PATH, os.O_RDWR | os.O_APPEND):
+            self.assertEqual(self.load(self.open(flags=flags)), ["broker_secret_fd_not_read_only"])
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.assertEqual(self.load(writer), ["broker_secret_fd_not_read_only"])
+        for flags in (os.O_WRONLY, os.O_RDWR):
+            self.assertEqual(self.load(self.open(), _flags_fn=lambda _fd, seen=flags: seen),
+                             ["broker_secret_fd_not_read_only"])
+
+    def test_only_a_private_file_with_one_name_or_a_pipe_is_taken(self):
+        for mode in (0o644, 0o640, 0o440, 0o404, 0o401, 0o410, 0o620):
+            self.assertEqual(self.load(self.open(mode=mode)), ["broker_secret_not_private"])
+        handle = self.open()
+        os.link(os.readlink("/proc/self/fd/%d" % handle), os.path.join(self.folder, "alias"))
+        self.assertEqual(self.load(handle), ["broker_secret_multiply_linked"])
+        ours, theirs = socket.socketpair()
+        ours.close()
+        # A socket is open for both directions, whatever it is.
+        self.assertEqual(self.load(theirs.detach()), ["broker_secret_fd_not_read_only"])
+        for other in (self.folder, "/dev/null"):
+            self.assertEqual(self.load(os.open(other, os.O_RDONLY)),
+                             ["broker_secret_fd_kind_refused"])
+
+    @unittest.skipIf(os.geteuid() == 0, "needs an ordinary user")
+    def test_the_owner_has_to_be_root_and_the_reader_must_not_be(self):
+        # The real owner of these is the user of the tests.
+        for handle in (self.open(), self.pipe(self.key.encode())):
+            self.assertEqual(self.load(handle, _stat_fn=os.fstat),
+                             ["broker_secret_not_owned_by_root"])
+        with mock.patch.object(live_broker.os, "geteuid", return_value=0):
+            self.assertEqual(self.load(self.open()), ["broker_runs_as_root"])
+        # Root that only stepped aside could come back.
+        with mock.patch.object(live_broker.os, "getresuid", return_value=(999, 999, 0)):
+            self.assertEqual(self.load(self.open()), ["broker_runs_as_root"])
+
+    def test_malformed_long_and_endless_input_is_refused(self):
+        key = self.key.encode()
+        for data in (b"", b"\n", b"short", key + b"\r\n", key + b"\n\n", b" " + key,
+                     key + b"\nsecond", key + b"\0", key + b"\xff"):
+            for handle in (self.open(data), self.pipe(data)):
+                self.assertEqual(self.load(handle), ["broker_secret_malformed"])
+        for handle in (self.open(b"a" * 4097), self.pipe(b"a" * 4097)):
+            self.assertEqual(self.load(handle), ["file_over_read_limit"])
+        with mock.patch.object(live_broker, "SECRET_PIPE_SECONDS", 0.1):
+            self.assertEqual(self.load(self.pipe(key, close=False)),
+                             ["broker_secret_unreadable"])
+
+    def test_a_refusal_holds_no_part_of_the_key(self):
+        def broken(*_arguments):
+            raise OSError(self.key)
+
+        for name, handle in (
+            ("malformed", self.open(self.key.encode() + b"\n\n")),
+            ("too long", self.pipe(self.key.encode() * 100)),
+            ("fault", self.open()),
+        ):
+            read = broken if name == "fault" else live_broker._read_file_fd
+            held = []
+            with self.subTest(name=name), mock.patch.object(live_broker, "_read_file_fd", read):
+                # Not with assertRaises(), which clears the frames.
+                try:
+                    BrokerSecret.load_fd(handle, _stat_fn=as_root)
+                except HarnessRefusal as error:
+                    self.assertIsNone(error.__context__)
+                    held.append(str(error))
+                    trace = error.__traceback__.tb_next
+                    while trace is not None:
+                        held += [repr(value) for value in trace.tb_frame.f_locals.values()]
+                        trace = trace.tb_next
+                self.assertGreater(len(held), 1)
+                self.assertNotIn(self.key, " ".join(held))
+
+
+class HardeningTests(BrokerCase):
+    CHILD = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import resource
+import live_broker as b
+print(b._prctl(b.PR_GET_DUMPABLE), b.is_broker_process_hardened(), flush=True)
+b.harden_broker_process()
+print(b._prctl(b.PR_GET_DUMPABLE), resource.getrlimit(resource.RLIMIT_CORE),
+      b.is_broker_process_hardened(), flush=True)
+sys.stdin.read()
+"""
+
+    def test_a_real_process_is_closed_to_its_own_user(self):
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-I", "-c", self.CHILD, common.HARNESS_DIR],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        with child:
+            self.assertEqual(child.stdout.readline(), "1 False\n")
+            self.assertEqual(child.stdout.readline(), "0 (0, 0) True\n")
+            if os.geteuid() != 0:
+                for name in ("mem", "environ", "maps"):
+                    with self.subTest(name=name), self.assertRaises(PermissionError):
+                        os.close(os.open("/proc/%d/%s" % (child.pid, name), os.O_RDONLY))
+            child.stdin.close()
+            self.assertEqual(child.wait(20), 0)
+        # The process of the tests was left alone.
+        self.assertEqual(live_broker._prctl(live_broker.PR_GET_DUMPABLE), 1)
+
+    def test_every_failure_is_a_refusal(self):
+        setrlimit = "live_broker.resource.setrlimit"
+        for name, patches in (
+            ("prctl fails", {"live_broker._prctl": mock.Mock(return_value=-1)}),
+            ("flag stays", {"live_broker._prctl": lambda option, value=0: int(option == 3)}),
+            ("no libc", {"live_broker.ctypes.CDLL": mock.Mock(side_effect=OSError)}),
+            ("no limit", {setrlimit: mock.Mock(side_effect=ValueError),
+                          "live_broker._prctl": mock.Mock(return_value=0)}),
+            ("limit stays", {setrlimit: mock.Mock(), "live_broker._prctl": mock.Mock(return_value=0),
+                             "live_broker.resource.getrlimit": mock.Mock(return_value=(0, 1))}),
+        ):
+            with self.subTest(name=name), contextlib.ExitStack() as stack:
+                for target, value in {setrlimit: mock.Mock(), **patches}.items():
+                    stack.enter_context(mock.patch(target, value))
+                self.assertEqual(codes_of(live_broker.harden_broker_process),
+                                 ["broker_hardening_failed"])
+
+
+@unittest.skipUnless(os.path.isfile(SYSTEM_CA), "this host has no system CA bundle there")
+class SystemCaTests(BrokerCase):
+    def test_the_system_bundle_is_for_live_mode_only(self):
+        context = live_broker.tls_context(SYSTEM_CA, live=True)
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 10)
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertFalse(context.hostname_checks_common_name)
+        self.assertEqual(context.options & ssl.OP_NO_COMPRESSION, ssl.OP_NO_COMPRESSION)
+        old = {c["name"] for c in context.get_ciphers() if c["protocol"] != "TLSv1.3"}
+        self.assertEqual(old, set(live_broker.TLS12_CIPHERS))
+        for live in (False, 1, None):
+            self.assertEqual(codes_of(live_broker.tls_context, SYSTEM_CA, live=live),
+                             ["ca_bundle_not_ephemeral"])
+
+    @unittest.skipIf(os.geteuid() == 0, "needs an ordinary user")
+    def test_live_mode_takes_only_a_bundle_of_root(self):
+        with open(SYSTEM_CA, "rb") as handle:
+            path = self.write("copy.pem", handle.read(), 0o644)
+        link = os.path.join(self.folder, "link.pem")
+        os.symlink(SYSTEM_CA, link)
+        for name, code in ((path, "ca_bundle_not_of_the_system"),
+                           (TRUSTED.ca, "ca_bundle_not_of_the_system"),
+                           (link, "ca_bundle_unreadable")):
+            self.assertEqual(codes_of(live_broker.tls_context, name, live=True), [code])
+
+    def test_the_mode_and_every_directory_of_the_bundle_count(self):
+        real = live_broker._TrustedFile
+
+        def changed(**changes):
+            def opened(*arguments):
+                file = real(*arguments)
+                info = {name: getattr(file.info, name) for name in (
+                    "st_mode", "st_uid", "st_gid")}
+                file.root_owned = changes.get("root_owned", file.root_owned)
+                file.info = types.SimpleNamespace(**{
+                    **info, **{k: v for k, v in changes.items() if k != "root_owned"}})
+                return file
+
+            return mock.patch.object(live_broker, "_TrustedFile", opened)
+
+        for changes, code in (
+            ({"root_owned": False}, "ca_bundle_not_of_the_system"),
+            ({"st_uid": os.getuid() or 1}, None), ({"st_gid": 1}, "ca_bundle_not_of_the_system"),
+            ({"st_mode": 0o100600}, "ca_bundle_not_of_the_system"),
+            ({"st_mode": 0o100664}, "ca_bundle_writable_by_others"),
+        ):
+            with self.subTest(changes=changes), changed(**changes):
+                seen = codes_of(live_broker.tls_context, SYSTEM_CA, live=True)
+                self.assertIn(seen, [[code]] if code else [
+                    ["ca_bundle_not_of_the_system"], ["ca_bundle_writable_by_others"]])
+
+
+class LatchOnRefusalTests(BrokerCase):
+    def test_a_refused_request_can_end_the_whole_budget(self):
+        upstream = self.upstream()
+        budget = live_broker.Budget(CAPS)
+        strict = self.broker(upstream, limits=budget, latch_on_refusal=True)
+        other = self.broker(upstream, limits=budget)
+        self.assertEqual(self.call(other)[0], 200)
+        # Without the option a refusal leaves the budget open.
+        self.refused(other, 403, "policy", "path_not_allowed", target="/v1/files")
+        self.assertEqual(self.call(strict)[0], 200)
+        self.refused(strict, 403, "policy", "model_not_allowed", body={"model": "claude-opus-5"})
+        for broker in (strict, other):
+            self.refused(broker, 403, "budget", "budget_latched")
+        self.assertEqual(budget.snapshot()["latched"], "model_not_allowed")
+        self.assertEqual(upstream.dials, 2)
+
+    def test_a_cap_that_is_reached_ends_the_budget(self):
+        broker = self.broker(self.upstream(), limits=caps(max_output_tokens=20),
+                             latch_on_refusal=True)
+        self.assertEqual(self.call(broker)[0], 200)
+        self.refused(broker, 403, "budget", "output_over_headroom", body={"max_tokens": 19})
+        # This one would fit.
+        self.refused(broker, 403, "budget", "budget_latched", body={"max_tokens": 1})
+        self.assertEqual(broker.snapshot()["budget"]["latched"], "output_over_headroom")
 
 
 # --------------------------------------------------------------------------

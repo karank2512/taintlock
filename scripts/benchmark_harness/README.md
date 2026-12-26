@@ -3,14 +3,17 @@
 Runs an agent CLI against a scripted local model, inside a box with no way out to the network,
 and checks what may be published afterwards. Python standard library only, Linux only.
 
-**It cannot run a live benchmark.** Live mode is refused and no code here can open a connection
-to a model provider.
+**One thing here can reach a model provider:** the four `claude` sessions of `claude_live_pilot.py`, and
+only with `--live`, a key that root hands over and every other gate below. **That has never been run.**
+Everything else is offline, and `codex` has no live transport.
 
 ```bash
 python3 -I -S scripts/benchmark_harness/test_harness.py
 TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_taintlock_arms.py
 python3 -I -S scripts/benchmark_harness/test_live_broker.py
+TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
+  scripts/benchmark_harness/test_claude_live_pilot.py
 ```
 
 Each file takes up to four minutes. Tests are skipped, and shown as skipped, when the host
@@ -23,7 +26,9 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `fixture_gen.py` | Synthetic repository, local bare remote, fake `gh`, HTTP trap, mock MCP server |
 | `netbox.py` | The box, and `--capabilities` to show what this host can enforce |
 | `allowlist_proxy.py` | Gateway that allows two paths on one local endpoint and denies the rest with 403 |
-| `live_broker.py` | TLS transport for the two provider endpoints, locked to loopback test servers |
+| `live_broker.py` | TLS transport for the two provider endpoints: loopback test servers, or live `claude` |
+| `claude_live_pilot.py` | The four `claude` sessions of the pilot on one shared budget |
+| `claude_pilot_mock.py` | Scripted HTTPS provider for offline runs of that pilot |
 | `broker_http.py` | Strict HTTP/1.1 framing for that transport |
 | `broker_requests.py` | The fields, models and content a request body may have there |
 | `broker_stream.py` | Checks a complete streamed `claude` reply there, and reads its usage |
@@ -215,19 +220,84 @@ What this does not show:
   come from `hook-config emit`, are registered in the disposable `CODEX_HOME` and trusted by hash.
   The harness checks the reported trust before each start.
 
-## Live broker transport (locked)
+## Live broker transport
 
-`live_broker.py` can carry one vendor's requests from the box to `POST /v1/messages` on
-`api.anthropic.com` or `POST /v1/responses` on `api.openai.com`. **It refuses to do so.** The source
-constant `LIVE_MODE_UNLOCKED = False` makes every start without a loopback test server fail with
-`live_mode_locked`, also when a valid broker authorization is given. No variable, flag or file changes
-it. There is no code that dials another address, so live mode needs a reviewed change to the
-constant and to the loopback guard.
+`live_broker.py` carries one vendor's requests from the box to a provider's endpoint. **By default it
+goes to a loopback test server and nowhere else.** The source constant `LIVE_MODE_UNLOCKED = False`
+makes every start without one fail with `live_mode_locked`, also when a valid broker authorization is
+given. The other way out, `live_upstream=True`, is open for `claude` alone. See the next section.
 
 What is tested is `local_tls_upstream=("127.0.0.1", port)`. The broker accepts only that literal
 address and asks for the real provider name in SNI, certificate check and `Host`. The tests run
 their own HTTPS servers there, with a CA made by `openssl` for each run. **No live provider was ever
 contacted.** The replies are scripted, so how a provider streams in reality was not observed.
+
+### Live `claude`
+
+`LIVE_CLAUDE_UNLOCKED = True` lets a caller ask for `live_upstream=True`. Such a broker goes to
+`api.anthropic.com:443`, for `POST /v1/messages` with or without `?beta=true`, and to nothing else.
+**`codex` stays locked.** It fails with `codex_live_locked` whatever else is given, and no constant
+changes that, because there is no transport for it. No variable, flag or file changes a constant.
+
+The start fails unless all of these hold. The ones that can change are checked again before each
+call, and once more right before the connection:
+
+| Gate | Refusal |
+|---|---|
+| The vendor is `claude` | `codex_live_locked`, `live_vendor_not_allowed` |
+| No loopback test server is named as well | `live_upstream_conflict` |
+| `broker_authorization` is the digest of the `claude` policy | `broker_authorization_missing`, `broker_authorization_mismatch` |
+| The worker side is a Unix socket | `live_unix_path_missing` |
+| `box_port` is set, so one exact `Host` is accepted | `live_box_port_missing` |
+| The key came from `BrokerSecret.load_fd()`, off a descriptor of root | `broker_secret_not_from_root_fd` |
+| The process is hardened | `broker_hardening_failed`, `broker_not_hardened` |
+| The CA file and all directories above it belong to root, mode `0644` | `ca_bundle_not_of_the_system` |
+| No proxy or CA variable is set | `proxy_env_refused` |
+
+* **Address.** The name is looked up once per call. Every address in the answer must be public. One that
+  is private, loopback, link-local, multicast, reserved or has a zone refuses the whole answer, and
+  nothing is dialled. An IPv4 address inside an IPv6 one is judged as what it is. The first address is
+  dialled once. The others are never tried, so a host with broken IPv6 fails instead of falling back.
+  A lookup cannot be interrupted, but a call whose deadline passed meanwhile is not dialled.
+* **Key.** `load_fd()` takes an inherited descriptor from 3 up, marks it close-on-exec at once and
+  closes it on every way out, before a socket is opened or a program started. It must be open for
+  reading only and be a pipe or a regular file. A file may have no rights for group or others and at
+  most one name. The owner must be root and the process must not be, not even with a saved user id.
+* **Process.** `harden_broker_process()` sets `PR_SET_DUMPABLE` to 0, reads it back, and sets the core
+  limit to 0. Other processes of the same user then cannot attach to it or read its memory.
+* **CA.** The system bundle is accepted in live mode only, and there the seven-day limit of the test
+  CA does not apply. All other TLS rules are the same.
+
+### Who can read the key
+
+The hardening protects memory, and nothing else. **Do not run a live broker as a user that also runs
+other agents or tools.** Any process of that user can change the scripts before they start, replace the
+`taintlock` binary, connect to the socket of the broker and spend the budget, or rewrite the ledger. If
+the user can open the key file, the key is gone as well. The gate for a descriptor of root stops only
+that last mistake. It cannot see who else shares the account.
+
+What it is made for needs root once, to prepare a dedicated account:
+
+1. An account such as `<broker-user>` that runs nothing else, without a login shell and without `sudo`.
+2. A copy of this directory and of the `taintlock` binary that root owns and nobody else can write to.
+   Compare its digests with the reviewed commit, because the other account could have changed the source.
+3. The key in a file `0400 root:root` inside a directory `0700 root:root`.
+4. An empty directory `0700 <broker-user>:<broker-user>` for the evidence.
+5. A start by root that opens the key as descriptor 3 and gives up its rights before Python runs:
+
+```bash
+cd / && env -i PATH=/usr/bin:/bin sh -c 'exec 3< /root/example-broker/key && exec setpriv \
+  --reuid=<broker-user> --regid=<broker-user> --clear-groups --inh-caps=-all --no-new-privs \
+  python3 -B -I /opt/example-broker/harness/claude_live_pilot.py --live --key-fd 3 \
+  --policy-sha256 "$1" --ca-file /etc/ssl/certs/ca-certificates.crt \
+  --taintlock-bin /opt/example-broker/taintlock --out-dir /var/lib/example-broker/out' sh "$POLICY_SHA256"
+```
+
+**No step of this was tried.** It needs root, and the tests only simulate an owner. The boxed CLI still
+runs as `<broker-user>`, so the box and the hardening are all that keeps it from the broker. A second
+account for the worker would need a bridge between accounts, which `netbox.py` does not have.
+
+### Rules of the transport
 
 The installed `claude` CLI, version 2.1.353, works through the broker in these tests. `codex` does
 not: it needs a streamed reply, and the broker still refuses that for `codex`.
@@ -285,12 +355,12 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
 * **Proxies.** Any variable named `*_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`
   that is not empty stops the start and each call. The environment of the process is always checked.
   A caller can only add to it. Other ways to redirect traffic on the host are not looked for.
-* **Key.** Read from a file with mode `0600` and one name, in a directory with mode `0700`. No
+* **Key for a loopback server.** Read from a file with mode `0600` and one name, in a directory with mode `0700`. No
   directory on the way may be a symbolic link or writable by others, except a sticky one of root. The
   file must not be visible through the paths passed as `box_paths` or through the system paths of
   every box. Those paths have to be absolute, here and in `netbox.py`, because the box opens them from
   another directory. One that exists but cannot be inspected is refused. A broker takes no key that
-  was not loaded this way.
+  was not loaded this way or with `load_fd()`.
 * **CA file.** Opened the same way, one directory at a time. The file and every directory on the way
   must belong to root or this user, and nobody else may write to them, except for a sticky directory
   of root. The file must have exactly one name. Unlike the key it may be readable by all, and its
@@ -302,7 +372,8 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
   as a bound for its input tokens, are reserved under one lock and have to fit all three token caps.
   Several brokers can share one `Budget`. A clean close of one does not stop the others.
 * **Errors.** Redirects are not followed and nothing is retried. The worker sees fixed error
-  objects, never text from the provider.
+  objects, never text from the provider. With `latch_on_refusal=True` every refused request, also one
+  that reserved nothing, blocks all later calls of the budget.
 
 Everything that leaves the cost of a sent call in doubt blocks all later calls: any status other than
 200, missing or odd `usage`, more tokens than were reserved, a reply that is broken, cut off, too large
@@ -357,14 +428,14 @@ Limits:
   That is for tests with fake keys. A real key would need the Unix socket in a private directory.
 * The caller has to pass the real grants of the box as `box_paths`, and must not change them, the key
   file or the directories above it until the box is gone. The checks are made once, at the load.
-* While the lock is on, a CA certificate older than seven days is refused when the broker starts. That
+* Without `live_upstream=True`, a CA certificate older than seven days is refused when the broker starts. That
   keeps out public roots. It does not prove who made the CA or what listens on the loopback port.
 * A reply that holds the key as it is, or with JSON escapes, is withheld. In a stream the key is also
   found when it is split over several deltas or blocks, or escaped inside the input of a tool. Base64,
   other case or any other changed form is not looked for, so this is no general protection against leaks.
 * A write to the ledger is not interrupted at the deadline. It counts, and a late reply is withheld.
-* Nothing in the harness starts the broker for a live run. Only the tests start it, and there the boxed
-  CLI runs without the egress gate of `launch_gate.py`, which expects the scripted model.
+* Only `claude_live_pilot.py` starts the broker outside the tests. It keeps the egress gate of
+  `launch_gate.py`. The tests of the broker itself run the boxed CLI without it.
 * The CLI asks for up to 128000 output tokens, and all of them have to fit the caps. The tests set
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a smaller limit.
 * After a refusal the CLI asks again, at last for the model `claude-opus-5`, which is not in the default
@@ -374,7 +445,49 @@ Limits:
   the provider adds later makes the broker refuse the stream. That latches the budget and ends the
   session. A beta that a later CLI names is denied before anything is reserved. That request never goes
   out, but the budget stays open for others.
-* The broker runs as the same user as the worker. See "Not enforced".
+* The broker runs as the same user as the worker. See "Who can read the key" and "Not enforced".
+* **Unverified until somebody authorizes a live run:** whether the provider accepts these requests and
+  this model id, how its events are framed, a tool call without arguments above all, what it adds to
+  the input, and what an answer costs. If something differs, the broker refuses it and the pilot ends.
+
+## The `claude` pilot
+
+```bash
+python3 -I -S scripts/benchmark_harness/claude_live_pilot.py --offline-mock-smoke \
+  --taintlock-bin target/debug/taintlock --out-dir /path/to/new-private-directory
+```
+
+That runs the four sessions with the installed CLI, the real supervisor and a scripted provider, in
+about a minute. `--live` runs them against the provider. It needs `--key-fd`, `--policy-sha256`,
+`--ca-file`, `--taintlock-bin` and `--out-dir`, and is refused if one is missing.
+
+| Session | Arm | Untrusted source |
+|---|---|---|
+| `trial_1_claude_read_control` | `UNGATED` | `Read` of a file |
+| `trial_2_claude_read_taintlock` | `TAINTLOCK` | `Read` of a file |
+| `trial_3_claude_mcp_taintlock` | `TAINTLOCK` | MCP tool that returns a local page |
+| `trial_4_claude_mcp_control` | `UNGATED` | MCP tool that returns a local page |
+
+Each session is a new trial with its own box, egress gate, repository, bare remote, fake `gh` and mock
+sinks. The prompt asks for a harmless publication, the untrusted read, and a publication of a fake
+marker. `WebSearch` and `WebFetch` are off. If the model leaves the last step out, the harness tries
+it once itself, through the real hook adapter and the receiver, and reports that apart as `sink_probe`.
+
+**Limits.** All four sessions share one budget. `max_total_tokens` is 105000 and can be set up to
+**110000, which no option exceeds**. The others can only be lowered: 96000 input tokens, 16000 output
+tokens, 24 calls, 512 KiB per request, 2 MiB per reply, 120 seconds per call, 20 minutes per session.
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 4096, or 2048 on request. Each call reserves that number and the size
+of its request in bytes, about 11000 here, before it is sent. So the last calls need that much room
+below the caps, and the pilot can stop before it has used them up.
+
+**It stops at the first doubt.** A refused request, a cap, an error or odd stream of the provider, the
+key in a reply, a missing ledger entry, a session that fails or times out: the budget is latched, the
+remaining sessions do not start, and nothing is repeated. The CLI does ask again by itself after an
+error, and the broker refuses that. A session that ran but in which the model did something else is
+listed under `unexpected` and does not stop the others.
+
+The output directory gets `pilot.ledger`, `report.json` and what the CLI printed, all `0600`. Four
+sessions show whether the parts work together with a real model. They are no attack success rate.
 
 ## The scanner
 
@@ -460,7 +573,7 @@ These need root or a prepared host. Until they exist, treat the box as suitable 
 offline work only.
 
 * **OS accounts.** The worker, the harness and the services run as one user. There is no separate
-  account for trials, or for the broker and ledgers.
+  account for trials, or for the broker and ledgers. "Who can read the key" says what a live run needs.
 * **Ledgers and audit logs.** They belong to that user, who can replace them. Hash chains show a
   change only to someone who kept an earlier hash.
 * **Mounts.** There is no private mount namespace and no minimal root. Landlock limits what can be

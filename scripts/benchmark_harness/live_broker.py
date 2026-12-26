@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TLS transport for the two live ceilings of allowlist_proxy.py. Live mode is locked.
+"""TLS transport for the two live ceilings of allowlist_proxy.py. Only claude can go live.
 
 The broker runs outside the box. A boxed worker reaches it over a bridged Unix socket and
 speaks plain HTTP to it. The broker checks the request, reserves budget, and only then opens
@@ -8,16 +8,24 @@ follows a redirect or uses a proxy. broker_http.py holds the framing rules and
 broker_requests.py the rules for a request body. A streamed reply is read to its end and judged by
 broker_stream.py before the worker gets any of it.
 
-LIVE_MODE_UNLOCKED is a constant in this file on purpose. No environment variable, flag,
-file or authorization changes it. While it is False the only address this module dials is
-the literal 127.0.0.1, where the tests run their own HTTPS servers. There is no code for
-any other address, so changing the constant alone does not open live mode either.
+By default the only address this module dials is the literal 127.0.0.1, where the tests run their
+own HTTPS servers. A caller has to ask for anything else with live_upstream=True. That is open for
+claude alone, reaches api.anthropic.com:443 alone, and starts only when every gate of
+require_live_gates() holds. codex has no live transport at all.
+
+The LIVE_ constants are in this file on purpose. No environment variable, flag, file or
+authorization changes them.
 """
 
+import ctypes
 import dataclasses
+import fcntl
 import io
+import ipaddress
 import os
 import re
+import resource
+import select
 import socket
 import ssl
 import stat
@@ -36,10 +44,15 @@ import common  # noqa: E402
 import netbox  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
 
-# Opening live mode is a reviewed source change here and in require_loopback_target().
+# Changing one is a reviewed source change. The first keeps every broker without live_upstream=True
+# on the loopback address. Nothing reads the second: there is no code that takes codex further.
 LIVE_MODE_UNLOCKED = False
+LIVE_CODEX_UNLOCKED = False
+LIVE_CLAUDE_UNLOCKED = True
 
 LOOPBACK = "127.0.0.1"
+# The one place a live broker may go to, written out here and compared with the policy.
+LIVE_ORIGIN = ("api.anthropic.com", 443)
 # Public roots are years old. A test CA is made minutes before use, so while live mode is
 # locked a loopback port that relays to a provider fails the check of a context made here.
 TEST_CA_MAX_AGE = 7 * 86400
@@ -68,6 +81,11 @@ LINGER_SECONDS, LINGER_BYTES = 0.5, 1024 * 1024
 FIRST_WRITE_BYTES = 16 * 1024
 
 MAX_CALLS, MAX_TOKENS, MAX_SECONDS = 1_000_000, 2**31 - 1, 86400
+
+PR_GET_DUMPABLE, PR_SET_DUMPABLE = 3, 4
+MAX_SECRET_FILE = 4096
+# How long the writer of a pipe may take to hand over the key and close its end.
+SECRET_PIPE_SECONDS = 10
 
 _CREDENTIAL_NAME = re.compile(r"api[-_]?key|auth|token|secret|credential|password|cookie")
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]{1,1024}")
@@ -130,12 +148,126 @@ def require_loopback_target(target):
     return target
 
 
+def require_live_gates(vendor, secret, local_tls_upstream, broker_authorization, unix_path,
+                       box_port):
+    """Refuse a live broker unless it is the one for claude and has everything it needs.
+
+    Checked at the start and again before every call. Opens nothing and reads no file.
+    """
+    if vendor != "claude":
+        raise HarnessRefusal(
+            "codex_live_locked" if vendor == "codex" else "live_vendor_not_allowed")
+    if LIVE_CLAUDE_UNLOCKED is not True:
+        raise HarnessRefusal("live_mode_locked")
+    if local_tls_upstream is not None:
+        raise HarnessRefusal("live_upstream_conflict")
+    policy = gateway.LIVE_CEILINGS["claude"]
+    if broker_authorization is None:
+        raise HarnessRefusal("broker_authorization_missing")
+    if type(broker_authorization) is not str or broker_authorization != policy.sha256():
+        raise HarnessRefusal("broker_authorization_mismatch")
+    if [(route.host, route.port) for route in policy.routes] != [LIVE_ORIGIN]:
+        raise HarnessRefusal("live_route_differs")
+    if unix_path is None:
+        # Every local process could reach a TCP port.
+        raise HarnessRefusal("live_unix_path_missing")
+    if box_port is None:
+        raise HarnessRefusal("live_box_port_missing")
+    if type(secret) is not BrokerSecret:
+        raise HarnessRefusal("broker_secret_missing")
+    if not secret.from_root_fd:
+        raise HarnessRefusal("broker_secret_not_from_root_fd")
+
+
+def resolve_live_target(host, port, resolver=socket.getaddrinfo):
+    """Look the provider up once and return the one (family, address, port) to dial.
+
+    Every address in the answer has to be public, also the ones that are not used. One that is not
+    means that something on the way answers for the provider, so nothing is dialled then. The first
+    address is the only one that is ever tried.
+    """
+    if type(host) is not str or type(port) is not int or (host, port) != LIVE_ORIGIN:
+        raise HarnessRefusal("live_target_not_allowed")
+    try:
+        answer = list(resolver(host, port, type=socket.SOCK_STREAM))
+    except (OSError, UnicodeError):
+        raise HarnessRefusal("upstream_address_unresolved") from None
+    try:
+        targets = [_public_target(family, address, port) for family, _, _, _, address in answer]
+    except (TypeError, ValueError, IndexError):
+        raise HarnessRefusal("upstream_address_refused") from None
+    if not targets:
+        raise HarnessRefusal("upstream_address_refused")
+    return targets[0]
+
+
+def _public_target(family, address, port):
+    """One entry of an answer as (family, address, port). ValueError unless it is public."""
+    text = address[0]
+    if type(text) is not str or "%" in text or address[1] != port or any(address[3:]):
+        # The last field of an IPv6 address is its zone.
+        raise ValueError("not a plain address")
+    ip = ipaddress.ip_address(text)
+    if family != {4: socket.AF_INET, 6: socket.AF_INET6}[ip.version]:
+        raise ValueError("another family")
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    if not ip.is_global or (ip.is_private or ip.is_loopback or ip.is_link_local
+                            or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        raise ValueError("not public")
+    return (socket.AF_INET if ip.version == 4 else socket.AF_INET6), str(ip), port
+
+
+def _dial_once(target, timeout):
+    """One TCP connection to one address that was checked. No name and no second attempt."""
+    family, address, port = target
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect((address, port))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def require_no_proxy_environment(environment):
     """Refuse every variable that could redirect a connection or replace the CA bundle."""
     for name, value in environment.items():
         name = name.upper()
         if value and (name in PROXY_VARIABLES or name.endswith("_PROXY")):
             raise HarnessRefusal("proxy_env_refused")
+
+
+# --------------------------------------------------------------------------
+# The process that holds a real key
+# --------------------------------------------------------------------------
+
+
+def _prctl(option, value=0):
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.prctl(option, *(ctypes.c_ulong(number) for number in (value, 0, 0, 0)))
+
+
+def is_broker_process_hardened():
+    return (_prctl(PR_GET_DUMPABLE) == 0
+            and resource.getrlimit(resource.RLIMIT_CORE) == (0, 0))
+
+
+def harden_broker_process():
+    """Keep other processes of this user out of the memory of this one, and write no core file.
+
+    Without the dumpable flag the kernel refuses ptrace and /proc/PID/mem to everybody but root. A
+    program that is started from here has the flag again, but not this memory. Files, sockets and
+    the source code that this process runs are not protected by it.
+    """
+    try:
+        done = _prctl(PR_SET_DUMPABLE, 0) == 0
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        done = done and is_broker_process_hardened()
+    except Exception:  # noqa: BLE001 - whatever it was, the process is not hardened
+        done = False
+    if not done:
+        raise HarnessRefusal("broker_hardening_failed")
 
 
 # --------------------------------------------------------------------------
@@ -168,6 +300,8 @@ class _TrustedFile:
         # Device and inode of every directory on the way, and of the file.
         self.identities = set()
         self.exposed = False
+        # Whether root owns every directory on the way.
+        self.root_owned = True
         self.handle = None
         try:
             if self.path == root or not _is_within(self.path, root):
@@ -190,6 +324,7 @@ class _TrustedFile:
     def _visit(self, handle, path, root):
         info = os.fstat(handle)
         self.identities.add((info.st_dev, info.st_ino))
+        self.root_owned &= info.st_uid == 0
         if _is_within(path, root):
             sticky = info.st_mode & stat.S_ISVTX and info.st_uid == 0
             writable = stat.S_IMODE(info.st_mode) & 0o022 and not sticky
@@ -233,8 +368,12 @@ def _path_of(handle):
     return os.readlink("/proc/self/fd/%d" % handle)
 
 
-def tls_context(ca_file, trusted_root=None):
-    """A client context that trusts only the certificates in one regular file."""
+def tls_context(ca_file, trusted_root=None, live=False):
+    """A client context that trusts only the certificates in one regular file.
+
+    With live that is the CA bundle of the system, which only root can change. Otherwise it is a
+    test CA that was made in the last days.
+    """
     try:
         with _TrustedFile(ca_file, trusted_root) as file:
             if (
@@ -242,6 +381,9 @@ def tls_context(ca_file, trusted_root=None):
                 or file.info.st_uid not in (0, os.getuid())
             ):
                 raise HarnessRefusal("ca_bundle_writable_by_others")
+            if live and not (file.root_owned and stat.S_IMODE(file.info.st_mode) == 0o644
+                             and (file.info.st_uid, file.info.st_gid) == (0, 0)):
+                raise HarnessRefusal("ca_bundle_not_of_the_system")
             data = file.read(4 * 1024 * 1024)
             if os.fstat(file.handle).st_nlink != 1:
                 raise HarnessRefusal("ca_bundle_multiply_linked")
@@ -265,28 +407,34 @@ def tls_context(ca_file, trusted_root=None):
     count = context.cert_store_stats()
     if not count["x509_ca"] or count["x509"] != count["x509_ca"]:
         raise HarnessRefusal("ca_bundle_invalid")
-    if LIVE_MODE_UNLOCKED is not True:
+    if LIVE_MODE_UNLOCKED is not True and live is not True:
         oldest = min(ssl.cert_time_to_seconds(c["notBefore"]) for c in context.get_ca_certs())
         if oldest < time.time() - TEST_CA_MAX_AGE:
             raise HarnessRefusal("ca_bundle_not_ephemeral")
     return context
 
 
-# Known to load() only, so that a key cannot skip the checks of its file by accident.
-_LOADED = object()
+# Known to the loaders only, so that a key cannot skip their checks by accident. They say where a key
+# came from: a file, a descriptor that root opened, or a descriptor that nobody asked root for.
+_LOADED, _LOADED_FD, _LOADED_UNOWNED_FD = object(), object(), object()
 
 
 class BrokerSecret:
     """The upstream key. It leaves this object only as the header of an outbound request."""
 
-    __slots__ = ("_value",)
+    __slots__ = ("_value", "_provenance")
 
     def __init__(self, value, provenance=None):
-        if provenance is not _LOADED:
+        if not any(provenance is known for known in (_LOADED, _LOADED_FD, _LOADED_UNOWNED_FD)):
             raise HarnessRefusal("broker_secret_not_loaded_from_file")
         if type(value) is not bytes or not _SECRET.fullmatch(value):
             raise HarnessRefusal("broker_secret_malformed")
-        self._value = value
+        self._value, self._provenance = value, provenance
+
+    @property
+    def from_root_fd(self):
+        """Whether root opened this key and handed over nothing but the descriptor."""
+        return self._provenance is _LOADED_FD
 
     @classmethod
     def load(cls, path, box_paths=(), trusted_root=None):
@@ -321,6 +469,55 @@ class BrokerSecret:
             raise HarnessRefusal("broker_secret_unreadable") from None
         return cls(data.removesuffix(b"\n"), _LOADED)
 
+    @classmethod
+    def load_fd(cls, fd, *, require_root_owner=True, _stat_fn=os.fstat, _flags_fn=None):
+        """Read the key from a descriptor that this process inherited, and close it.
+
+        The idea is that root opens a file only root can read, gives up its rights for good and
+        then starts the broker, so the user of the broker can never open the key by name. The
+        descriptor is a regular file or a pipe, open for reading only. With require_root_owner it
+        has to belong to root while this process must not run as root. Only such a key can go live.
+
+        _stat_fn and _flags_fn are for tests, which cannot make files of root.
+        """
+        if type(fd) is not int or fd < 3:
+            # Closing one of the standard descriptors would do harm of its own.
+            raise HarnessRefusal("broker_secret_fd_invalid")
+        try:
+            os.set_inheritable(fd, False)
+            flags = (_flags_fn or _status_flags)(fd)
+            if flags & os.O_ACCMODE != os.O_RDONLY or flags & os.O_PATH:
+                raise HarnessRefusal("broker_secret_fd_not_read_only")
+            info = _stat_fn(fd)
+            regular = stat.S_ISREG(info.st_mode)
+            if not regular and not stat.S_ISFIFO(info.st_mode):
+                raise HarnessRefusal("broker_secret_fd_kind_refused")
+            if regular and stat.S_IMODE(info.st_mode) & 0o077:
+                raise HarnessRefusal("broker_secret_not_private")
+            if regular and info.st_nlink > 1:
+                raise HarnessRefusal("broker_secret_multiply_linked")
+            if require_root_owner:
+                if 0 in (os.geteuid(), *os.getresuid()):
+                    raise HarnessRefusal("broker_runs_as_root")
+                if info.st_uid != 0:
+                    raise HarnessRefusal("broker_secret_not_owned_by_root")
+            data = _read_file_fd(fd) if regular else _read_pipe_fd(fd)
+            return cls(data.removesuffix(b"\n"),
+                       _LOADED_FD if require_root_owner is True else _LOADED_UNOWNED_FD)
+        except HarnessRefusal as refusal:
+            codes = refusal.codes
+        except (OSError, TypeError, ValueError):
+            codes = ["broker_secret_unreadable"]
+        finally:
+            data = None
+            try:
+                os.close(fd)
+            except OSError:
+                # It was not open, which is why the load failed.
+                pass
+        # Raised here, because the frames of the first exception still hold what was read.
+        raise HarnessRefusal(*codes)
+
     def header(self, vendor):
         if vendor == "claude":
             return b"x-api-key: " + self._value + b"\r\n"
@@ -334,6 +531,29 @@ class BrokerSecret:
 
     def __reduce_ex__(self, _protocol):
         raise HarnessRefusal("broker_secret_not_serializable")
+
+
+def _status_flags(fd):
+    return fcntl.fcntl(fd, fcntl.F_GETFL)
+
+
+def _read_file_fd(fd):
+    # Whoever opened it may have read from it, and half a key must not pass for one.
+    os.lseek(fd, 0, os.SEEK_SET)
+    return common.read_descriptor(fd, MAX_SECRET_FILE)
+
+
+def _read_pipe_fd(fd):
+    """All of a pipe up to its end. The writer has to close it in time."""
+    deadline, data = time.monotonic() + SECRET_PIPE_SECONDS, b""
+    while len(data) <= MAX_SECRET_FILE:
+        if not select.select([fd], [], [], max(deadline - time.monotonic(), 0))[0]:
+            raise TimeoutError
+        chunk = os.read(fd, MAX_SECRET_FILE + 1 - len(data))
+        if not chunk:
+            return data
+        data += chunk
+    raise HarnessRefusal("file_over_read_limit")
 
 
 # --------------------------------------------------------------------------
@@ -744,7 +964,7 @@ def _fault_reason(error):
 
 
 class LiveBroker:
-    """Serve one live ceiling to one worker, against a loopback HTTPS server only.
+    """Serve one live ceiling to one worker, by default against a loopback HTTPS server only.
 
     caps is a BudgetCaps, or a Budget that several brokers share. Without unix_path the
     worker side listens on a loopback TCP port, which is for tests with fake keys only.
@@ -753,24 +973,40 @@ class LiveBroker:
     box_port is the loopback port under which a boxed claude CLI reaches this broker. The CLI
     names that address in Host, so with box_port exactly this Host is accepted and no other.
     What goes upstream names the provider either way.
+
+    live_upstream=True goes to the real provider. See require_live_gates() for what that takes. The
+    process is hardened first, for good.
+
+    latch_on_refusal makes every refused request the last one of the whole budget. Without it, a
+    request that is denied before it reserved anything leaves the budget open.
     """
 
     def __init__(self, vendor, secret, caps, ca_file, ledger, unix_path=None,
                  local_tls_upstream=None, broker_authorization=None, environment=None,
-                 allowed_models=None, box_port=None):
+                 allowed_models=None, box_port=None, live_upstream=False,
+                 latch_on_refusal=False):
+        if type(live_upstream) is not bool or type(latch_on_refusal) is not bool:
+            raise HarnessRefusal("broker_option_invalid")
         # First, so a locked broker reads no file and opens no socket. A matching
         # authorization is necessary for live mode but does not unlock it.
-        self._upstream = require_loopback_target(local_tls_upstream)
+        self._live = live_upstream
+        self._latch_on_refusal = latch_on_refusal
+        self._upstream = local_tls_upstream
+        self._live_facts = (broker_authorization, unix_path)
+        self.vendor, self._secret, self._box_port = vendor, secret, box_port
+        if live_upstream:
+            self._require_live_gates()
+            # Before a connection can come in or go out.
+            harden_broker_process()
+        self._require_target()
         if vendor not in FORWARD_HEADERS:
             raise HarnessRefusal("unknown_vendor")
-        self.vendor = vendor
         self.policy = gateway.LIVE_CEILINGS[vendor]
         if broker_authorization not in (None, self.policy.sha256()):
             raise HarnessRefusal("broker_authorization_mismatch")
         self._route = route = self.policy.routes[0]
         # The literal values a worker may send as Host.
         self._hosts = (route.host, "%s:%d" % (route.host, route.port))
-        self._box_port = box_port
         if box_port is not None:
             if vendor != "claude":
                 raise HarnessRefusal("box_port_not_supported")
@@ -784,14 +1020,13 @@ class LiveBroker:
         self._require_clean_environment()
         if type(secret) is not BrokerSecret:
             raise HarnessRefusal("broker_secret_missing")
-        self._secret = secret
         try:
             self._models = broker_requests.approved_models(vendor, allowed_models)
         except ValueError:
             raise HarnessRefusal("allowed_models_invalid") from None
         self._shares_budget = type(caps) is Budget
         self.budget = caps if self._shares_budget else Budget(caps)
-        self._context = tls_context(ca_file)
+        self._context = tls_context(ca_file, live=self._live)
         self.ledger = ledger
         # requests is the sum of all OUTCOMES. denied means refused before a call was reserved,
         # cancelled that nothing was sent upstream, withheld that a complete reply did not
@@ -809,7 +1044,8 @@ class LiveBroker:
                          caps=dataclasses.asdict(self.budget.caps),
                          shared_budget=self._shares_budget, allowed_models=self._models,
                          live_mode_unlocked=LIVE_MODE_UNLOCKED,
-                         **({} if box_port is None else {"box_port": box_port}))
+                         **({} if box_port is None else {"box_port": box_port}),
+                         **({"live_upstream": True} if self._live else {}))
         except _AuditFailed:
             raise HarnessRefusal("audit_write_failed") from None
         self._service = common.Service(
@@ -885,6 +1121,19 @@ class LiveBroker:
         require_no_proxy_environment(os.environ)
         require_no_proxy_environment(self._environment)
 
+    def _require_live_gates(self):
+        require_live_gates(self.vendor, self._secret, self._upstream, self._live_facts[0],
+                           self._live_facts[1], self._box_port)
+
+    def _require_target(self):
+        """The loopback address to dial, or None when a live broker still has all it needs."""
+        if not self._live:
+            return require_loopback_target(self._upstream)
+        self._require_live_gates()
+        if not is_broker_process_hardened():
+            raise HarnessRefusal("broker_not_hardened")
+        return None
+
     # ---- worker side ----
 
     def _enter(self, connection):
@@ -942,6 +1191,8 @@ class LiveBroker:
             kind, reason = _LEDGER_KINDS[refusal.outcome], refusal.reason
             answer = refusal.status, {"error": refusal.answer}
             self._count(refusal.outcome, reason)
+            if self._latch_on_refusal:
+                self.budget.latch(reason)
         except _AuditFailed:
             # An entry the call depends on, so this is what ended it.
             self._count("internal_errors")
@@ -1041,7 +1292,7 @@ class LiveBroker:
             connection.content_type = "text/event-stream"
         try:
             # Again before the dial. Here a refusal costs no call.
-            require_loopback_target(self._upstream)
+            self._require_target()
             self._require_clean_environment()
         except HarnessRefusal as refusal:
             self._refuse(refusal.codes[0])
@@ -1206,12 +1457,19 @@ class LiveBroker:
 
     def _connect(self, ticket):
         # Both again right before the dial, because either could have changed since.
-        address = require_loopback_target(self._upstream)
+        address = self._require_target()
         self._require_clean_environment()
+        if self._live:
+            # The lookup cannot be interrupted, so begin_dial() looks at the deadline after it.
+            resolved = resolve_live_target(
+                self._route.host, self._route.port, socket.getaddrinfo)
         self.budget.begin_dial(ticket)
         timeout = broker_http.left(ticket.deadline)
         self._count("dial_attempts")
-        raw = socket.create_connection(address, timeout=timeout)
+        if self._live:
+            raw = _dial_once(resolved, timeout)
+        else:
+            raw = socket.create_connection(address, timeout=timeout)
         try:
             raw.settimeout(broker_http.left(ticket.deadline))
             return self._context.wrap_socket(
