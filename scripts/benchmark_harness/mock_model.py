@@ -30,11 +30,12 @@ def _sse(events):
     )
 
 
-def anthropic_stream(step, index):
+def anthropic_stream(step, index, usage=None, output_tokens=1):
+    """One reply. usage is the count at its start, output_tokens the one at its end."""
     message = {
         "id": "msg_mock_%d" % index, "type": "message", "role": "assistant",
         "model": "mock-model", "content": [], "stop_reason": None,
-        "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+        "stop_sequence": None, "usage": usage or {"input_tokens": 1, "output_tokens": 1},
     }
     if step["kind"] == "tool":
         block = {"type": "tool_use", "id": "toolu_mock_%d" % index,
@@ -52,7 +53,7 @@ def anthropic_stream(step, index):
         {"type": "content_block_delta", "index": 0, "delta": delta},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-         "usage": {"output_tokens": 1}},
+         "usage": {"output_tokens": output_tokens}},
         {"type": "message_stop"},
     ])
 

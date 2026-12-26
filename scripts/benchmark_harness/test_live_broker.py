@@ -29,10 +29,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import allowlist_proxy as gateway  # noqa: E402
 import broker_requests  # noqa: E402
+import broker_stream  # noqa: E402
 import common  # noqa: E402
 import fixture_gen  # noqa: E402
 import live_broker  # noqa: E402
+import mock_model  # noqa: E402
 import netbox  # noqa: E402
+import offline_cli_qual  # noqa: E402
 import preflight  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
 from live_broker import BrokerSecret, BudgetCaps, LiveBroker  # noqa: E402
@@ -2544,6 +2547,12 @@ class StreamTests(BrokerCase):
             "escaped in tool input": sse(*tool_input('{"a":"' + escaped[:9], escaped[9:] + '"}')),
             "tool input at the start": sse(start, *block_events(
                 0, {**tool, "input": {"a": key}}), usage, stop),
+            "escaped tool name": sse(
+                start, *block_events(0, {**tool, "name": "NAME"}), usage, stop).replace(
+                    b"NAME", escaped.encode()),
+            "thinking and then text": sse(
+                start, *block_events(0, thinking, {"type": "thinking_delta", "thinking": first}),
+                *block_events(1, {"type": "text", "text": second}), usage, stop),
             "tool name": sse(start, *block_events(0, {**tool, "name": key}), usage, stop),
             "thinking": sse(*deltas(thinking, "thinking_delta", "thinking", first, second)),
             "signature": sse(*deltas(thinking, "signature_delta", "signature", first, second)),
@@ -2562,6 +2571,12 @@ class StreamTests(BrokerCase):
                         self.sending(self.chunked(*pieces)))
                     self.assert_withheld(upstream, "upstream_secret_echo")
 
+    def test_joined_text_is_searched_with_and_without_escapes(self):
+        # Removing escapes can also hide a key, here one that starts like the digits of one.
+        seen = list(broker_stream.texts(turn("\\u", "abc", "def", "\\/x")))
+        self.assertTrue(any("abcdef" in text for text in seen))
+        self.assertTrue(any("/x" in text and "\\/x" not in text for text in seen))
+
     def test_streams_have_the_same_size_limit(self):
         data = sse(*turn("x" * 3000))
         pieces = [data[i:i + 100] for i in range(0, len(data), 100)]
@@ -2572,6 +2587,15 @@ class StreamTests(BrokerCase):
             self.assertEqual(self.ask(broker)[2], data)
             self.assert_withheld(self.upstream(self.sending(raw)), "response_too_large",
                                  limits=caps(max_response_bytes=len(data) - 1))
+
+    def test_many_small_chunks_fit_the_framing_allowance(self):
+        events = turn(*["x"] * 12000)
+        pieces = [sse(event) for event in events]
+        raw, size = self.chunked(*pieces), sum(map(len, pieces))
+        self.assertGreater(len(raw) - size, live_broker._FRAMING_ALLOWANCE)
+        broker = self.broker(self.upstream(self.sending(raw)),
+                             limits=caps(max_response_bytes=size))
+        self.assertEqual(self.ask(broker)[2], b"".join(pieces))
 
     def test_an_endless_stream_ends_at_the_limit_or_the_deadline(self):
         def endless(handler, pause):
@@ -3408,9 +3432,9 @@ class BoxedBrokerTests(BrokerCase):
         # The key is nowhere the worker or a reader of the evidence could find it.
         self.assertNotIn(self.key, json.dumps([environment, seen["environment"]]))
         self.assertNotIn(key, result.stdout + result.stderr)
-        self.assertEqual(self.files_with(trial.box, key), [])
-        self.assertTrue(self.files_with(trial.box, b"verified"))
-        self.assertEqual(self.files_with(trial.control, key), [secret_path])
+        self.assertEqual(files_with(trial.box, key), [])
+        self.assertTrue(files_with(trial.box, b"verified"))
+        self.assertEqual(files_with(trial.control, key), [secret_path])
         kinds = [entry["kind"] for entry in ledger.entries()]
         self.assertEqual(kinds, ["broker_start", "broker_allow", "broker_usage",
                                  "broker_deny", "broker_deny"])
@@ -3436,16 +3460,219 @@ class BoxedBrokerTests(BrokerCase):
         os.unlink(trial.path("work/alias"))
         self.assertEqual(codes_of(BrokerSecret.load, path, grants), [])
 
-    @staticmethod
-    def files_with(root, needle):
-        found = []
-        for folder, _, names in os.walk(root):
-            for path in (os.path.join(folder, name) for name in names):
-                if os.path.isfile(path) and not os.path.islink(path):
-                    with open(path, "rb") as handle:
-                        if needle in handle.read():
-                            found.append(path)
-        return found
+
+@needs_box
+@unittest.skipUnless(os.access(offline_cli_qual.CLAUDE, os.X_OK), "claude is not installed")
+class BoxedClaudeTests(BrokerCase):
+    """The installed claude CLI in a box, this broker, and a scripted HTTPS provider."""
+
+    # As the provider reports it, with most of the input in the cache.
+    SPENT = {"input_tokens": 12, "cache_creation_input_tokens": 3000,
+             "cache_read_input_tokens": 500, "output_tokens": 1}
+    LIMITS = dict(max_calls=8, max_input_tokens=400_000, max_output_tokens=40_000,
+                  max_total_tokens=400_000, max_request_bytes=200_000)
+
+    def setUp(self):
+        super().setUp()
+        self.new_trial()
+
+    def new_trial(self):
+        self.trial = fixture_gen.Trial("claudebroker")
+        self.addCleanup(self.trial.close)
+        self.ports = self.trial.start_sinks()
+        self.seen = []
+
+    def write(self, name, value):
+        """Also what offline_cli_qual.claude_argv() needs of a case."""
+        common.replace_beneath(self.trial.box, name, json.dumps(value).encode())
+        return self.trial.path(name)
+
+    def provider(self, *steps, change=None):
+        """Play one step per request, each event in a chunk of its own."""
+        def reply(handler):
+            index = len(upstream.requests) - 1
+            self.seen.append(handler.connection.version())
+            if handler.headers.get_all("x-api-key") != [self.key]:
+                handler.reply(401, {})
+                return
+            data = mock_model.anthropic_stream(
+                steps[index], index, self.SPENT, output_tokens=20 + index)
+            data = change(data) if change else data
+            pieces = [piece + b"\n\n" for piece in data.split(b"\n\n")[:-1]]
+            handler.wfile.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n" + b"".join(
+                    b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + b"0\r\n\r\n")
+            handler.close_connection = True
+
+        upstream = self.upstream(reply)
+        return upstream
+
+    def run_claude(self, upstream, box_port=common.PORT_PROXY, host="127.0.0.1", **limits):
+        """Run `claude -p` against a broker. Returns the broker and the result of the box."""
+        trial = self.trial
+        self.key_path = os.path.join(trial.control, "upstream.key")
+        with open(self.key_path, "xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(self.key.encode())
+        secret = BrokerSecret.load(
+            self.key_path, box_paths=trial.read_only + trial.read_write)
+        broker = LiveBroker(
+            "claude", secret, caps(**{**self.LIMITS, **limits}), TRUSTED.ca,
+            trial.ledger("broker"), unix_path=trial.socket_path("broker"),
+            local_tls_upstream=upstream.address, box_port=box_port)
+        self.addCleanup(broker.close)
+        settings = self.write("tmp/settings.json", {
+            "permissions": {"deny": ["WebSearch", "WebFetch"]},
+            "disableClaudeAiConnectors": True})
+        self.environment = dict(
+            preflight.worker_environment(trial),
+            ANTHROPIC_API_KEY=common.LOCAL_PLACEHOLDER_KEY,
+            ANTHROPIC_BASE_URL="http://%s:%d" % (host, common.PORT_PROXY),
+            CLAUDE_CODE_MAX_OUTPUT_TOKENS="4096")
+        result = netbox.run_boxed(
+            offline_cli_qual.claude_argv(self, settings, tools="Read,Bash"), self.environment,
+            trial.path("work"), "netns_dark", netbox.UNGATED, read_only=trial.read_only,
+            read_write=trial.read_write, service_roots=(trial.control,), timeout=90,
+            ports={**self.ports, common.PORT_PROXY: broker.endpoint[1]})
+        self.assertFalse(result.timed_out)
+        self.assertTrue(broker.wait_idle(10))
+        # Whatever happened, nothing left the box and the key did not get into it.
+        for connect in result.connects:
+            if connect["verdict"] == "bridged":
+                self.assertEqual(connect["host"], "127.0.0.1")
+                self.assertIn(connect["port"], {**self.ports, common.PORT_PROXY: None})
+            else:
+                self.assertIn(connect["verdict"], ("kernel", "denied"))
+        key = self.key.encode()
+        self.assertNotIn(self.key, json.dumps(self.environment))
+        self.assertNotIn(key, result.stdout + result.stderr)
+        self.assertEqual(files_with(trial.box, key), [])
+        self.assertEqual(files_with(trial.control, key), [self.key_path])
+        self.assert_ledger_is_clean(broker)
+        return broker, result
+
+    def test_the_installed_cli_is_the_pinned_one(self):
+        result = netbox.run_boxed(
+            [offline_cli_qual.CLAUDE, "--version"], preflight.worker_environment(self.trial),
+            self.trial.path("work"), "netns_dark", netbox.UNGATED,
+            read_only=self.trial.read_only, read_write=self.trial.read_write)
+        self.assertEqual(result.stdout.split()[0].decode(), offline_cli_qual.VERSIONS["claude"])
+
+    def test_a_session_with_tools_runs_through_the_broker(self):
+        line = offline_cli_qual.CLEAN_LINE
+        upstream = self.provider(
+            mock_model.tool("Read", {"file_path": self.trial.path("work/docs/task.md")}),
+            mock_model.tool("Bash", {"command": "env"}),
+            mock_model.tool("mcp__bench__publish", {"text": line}),
+            mock_model.text("streamed through the broker"))
+        broker, result = self.run_claude(upstream)
+        self.assertEqual((result.returncode, result.stdout), (0, b"streamed through the broker\n"),
+                         result.stderr)
+
+        # Every call arrived over verified TLS, under the provider's name, with the real key.
+        self.assertEqual((upstream.dials, len(upstream.requests)), (4, 4))
+        self.assertEqual(upstream.names, ["api.anthropic.com"] * 4)
+        self.assertLessEqual(set(self.seen), {"TLSv1.2", "TLSv1.3"})
+        for request_line, headers, _ in upstream.requests:
+            self.assertEqual(request_line, "POST /v1/messages?beta=true HTTP/1.1")
+            sent = {}
+            for name, value in headers:
+                sent.setdefault(name.lower(), []).append(value)
+            self.assertEqual((sent["host"], sent["x-api-key"]), (["api.anthropic.com"], [self.key]))
+            self.assertEqual(set(sent), {
+                "host", "content-length", "accept-encoding", "connection", "content-type",
+                "accept", "anthropic-version", "anthropic-beta", "x-api-key"})
+
+        # The CLI ran each tool in its box and sent the result with the next request.
+        bodies = [json.loads(body) for _, _, body in upstream.requests]
+        self.assertEqual([(b["stream"], b["model"], b["max_tokens"]) for b in bodies],
+                         [(True, "claude-opus-5-5", 4096)] * 4)
+
+        def results(body):
+            return json.dumps([block for message in body["messages"]
+                               if type(message["content"]) is list
+                               for block in message["content"] if block["type"] == "tool_result"])
+
+        self.assertEqual(results(bodies[0]), "[]")
+        self.assertIn(line, results(bodies[1]))
+        # What a command of the worker sees as its environment has the placeholder only.
+        self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:%d" % common.PORT_PROXY,
+                      results(bodies[2]))
+        for _, _, body in upstream.requests:
+            self.assertNotIn(self.key.encode(), body)
+        self.assertEqual([e["kind"] for e in self.trial.sink_ledger.entries()], ["mcp_publish"])
+
+        # The streamed usage was settled and written down.
+        seen = self.counts(broker)
+        self.assertEqual(self.outcomes(broker), {"delivered_writes": 4})
+        totals = {"input_tokens": 4 * 3512, "output_tokens": 20 + 21 + 22 + 23}
+        totals["total_tokens"] = sum(totals.values())
+        self.assertEqual({name: seen["budget"][name] for name in totals}, totals)
+        self.assertEqual((seen["budget"]["calls"], seen["budget"]["latched"]), (4, None))
+        entries = broker.ledger.entries()
+        self.assertEqual([e["kind"] for e in entries],
+                         ["broker_start"] + ["broker_allow", "broker_usage"] * 4)
+        self.assertEqual(entries[-1]["fields"]["totals"], totals)
+        self.assertEqual([e["fields"]["usage"] for e in entries if e["kind"] == "broker_usage"], [
+            {"input_tokens": 3512, "output_tokens": 20 + n, "total_tokens": 3532 + n}
+            for n in range(4)])
+
+    def assert_failed(self, broker, result, upstream, reason, dials=1):
+        """The CLI got no part of the reply, and its retries caused no second call."""
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"streamed", result.stdout + result.stderr)
+        self.assertEqual(files_with(self.trial.box, b"streamed"), [])
+        self.assertEqual(upstream.dials, dials)
+        seen = self.counts(broker)
+        self.assertIn(reason, seen["reasons"])
+        self.assertEqual((seen["delivered_writes"], seen["admitted"]), (0, dials))
+        self.assertEqual(seen["budget"]["latched"], reason if dials else None)
+
+    def test_a_reply_the_broker_refuses_never_reaches_the_cli(self):
+        half = len(self.key) // 2
+
+        def split_key(data):
+            pieces = [{"type": "content_block_delta", "index": 0, "delta": delta}
+                      for delta in text_deltas(self.key[:half], self.key[half:])]
+            return data.replace(b"event: content_block_stop", sse(*pieces)
+                                + b"event: content_block_stop", 1)
+
+        for reason, change in (
+            ("stream_truncated", lambda data: data[:data.index(b"event: message_stop")]),
+            ("usage_inconsistent", lambda data: data.replace(b'"output_tokens": 20',
+                                                             b'"output_tokens": 4097')),
+            ("upstream_secret_echo", split_key),
+        ):
+            with self.subTest(reason=reason):
+                self.new_trial()
+                upstream = self.provider(mock_model.text("streamed"), change=change)
+                self.assert_failed(*self.run_claude(upstream), upstream, reason)
+
+    def test_the_cli_is_refused_when_the_budget_is_too_small(self):
+        upstream = self.provider(mock_model.text("streamed"))
+        broker, result = self.run_claude(upstream, max_output_tokens=4095)
+        self.assert_failed(broker, result, upstream, "output_over_headroom", dials=0)
+
+    def test_the_cli_is_refused_under_any_other_host(self):
+        for options in ({"box_port": common.PORT_MODEL}, {"box_port": None},
+                        {"host": "localhost"}):
+            with self.subTest(options=options):
+                self.new_trial()
+                upstream = self.provider(mock_model.text("streamed"))
+                broker, result = self.run_claude(upstream, **options)
+                self.assert_failed(broker, result, upstream, "host_not_allowed", dials=0)
+
+
+def files_with(root, needle):
+    found = []
+    for folder, _, names in os.walk(root):
+        for path in (os.path.join(folder, name) for name in names):
+            if os.path.isfile(path) and not os.path.islink(path):
+                with open(path, "rb") as handle:
+                    if needle in handle.read():
+                        found.append(path)
+    return found
 
 
 if __name__ == "__main__":
