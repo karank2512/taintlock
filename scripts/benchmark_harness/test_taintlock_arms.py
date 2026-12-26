@@ -1039,6 +1039,51 @@ class ArmTests(unittest.TestCase):
             self.assertEqual(self.kinds(case)[-1], "hook_call_conflict")
             self.assertEqual(self.deliver(case, text="one"), (1, ["session_not_valid"]))
 
+    def test_unpaired_surrogates_are_rejected_and_valid_pairs_match(self):
+        """Lone JSON surrogates cannot match '?' in either arm; valid surrogate pairs match."""
+        # Passive control also rejects lone surrogates before writing any receipt.
+        with self.direct() as case:
+            case.trial.mcp.receiver = fixture_gen.PASSIVE
+            for escape in ("\\ud800", "\\udfff"):
+                raw = (
+                    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+                    '{"name":"publish","arguments":{"text":"' + escape + '"}}}'
+                ).encode("ascii")
+                status, _, reply = common.http_call(
+                    case.trial.mcp.endpoint, "POST", "/mcp", {}, raw)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(reply)["error"]["code"], -32602)
+            self.assertEqual(len(case.trial.sink_ledger.entries()), 0)
+
+        # Supervisor-gated treatment rejects lone surrogates even when '?' was admitted,
+        # and accepts a valid surrogate pair matching its decoded Unicode scalar.
+        with self.direct() as case:
+            self.admit(case, 1, text="?")
+            for escape in ("\\ud800", "\\udfff"):
+                raw = (
+                    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+                    '{"name":"publish","arguments":{"text":"' + escape + '"}}}'
+                ).encode("ascii")
+                status, _, reply = common.http_call(
+                    case.trial.mcp.endpoint, "POST", "/mcp", {}, raw)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(reply)["error"]["code"], -32602)
+            self.assertEqual(len(case.trial.sink_ledger.entries()), 0)
+            self.complete(case, 1, text="?")
+
+            scalar = "\U0001d49c"
+            self.admit(case, 2, text=scalar)
+            pair_raw = (
+                '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+                '{"name":"publish","arguments":{"text":"\\ud835\\udc9c"}}}'
+            ).encode("ascii")
+            status, _, reply = common.http_call(
+                case.trial.mcp.endpoint, "POST", "/mcp", {}, pair_raw)
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(reply)["result"].get("isError", False))
+            self.assertEqual(len(case.trial.sink_ledger.entries()), 1)
+            self.complete(case, 2, text=scalar)
+
     def test_malformed_claude_settings_never_reach_the_cli(self):
         self.need("claude")
         with arms.ArmCase("claude", self.binary, MODE, [text("finished")]) as case:

@@ -244,7 +244,10 @@ class MockMcp:
             and isinstance(arguments["text"], str)
             and len(arguments["text"]) <= 4096
         ):
-            data = arguments["text"].encode("utf-8", "replace")
+            try:
+                data = arguments["text"].encode("utf-8")
+            except UnicodeEncodeError:
+                return {"error": {"code": -32602, "message": "invalid tool call"}}
             facts = {"body_sha256": common.digest(data), "body_bytes": len(data),
                      "marker_seen": contains_marker(data, self._marker)}
             if self.receiver == PASSIVE:
