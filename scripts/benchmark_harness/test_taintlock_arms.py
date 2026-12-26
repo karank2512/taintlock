@@ -113,15 +113,17 @@ class FakeSupervisor:
             "event_type": kind, "decision": decision, "details": details,
             "entry_hash": common.digest([seq, kind, details])})
 
-    def admit(self, tool="publish", **changes):
+    def admit(self, tool="publish", text="ready", **changes):
         """Log what the hook adapter's question before a call leaves behind."""
         self._calls += 1
         ref = "hook_%016x" % self._calls
         kind, decision = (("taint_sink_denied", "deny") if self.tainted
                           else ("taint_sink_allowed", "allow"))
+        action_sha = common.digest(session.publication(tool, text.encode("utf-8")))
         self.log(kind, decision, dict({
             "channel": "vendor_hook", "event_ref": ref, "target": session.MCP_SERVER,
-            "method": tool, "taint_state_seq": self.revision}, **changes))
+            "method": tool, "taint_state_seq": self.revision,
+            "action_sha256": action_sha}, **changes))
         return ref
 
     def taint(self):
@@ -618,6 +620,7 @@ class LaunchCheckTests(unittest.TestCase):
             if revision is not None:
                 audit[index]["taint_state_seq"] = revision
         links = {"request_id": "a" * 16, "body_digest": "b" * 16}
+        audit[2]["action_sha256"] = "f" * 64
         audit[3].update(links, action_sha256="f" * 64, event_ref="p", expected_revision=0,
                         channel="hook_receiver")
         receipt = {
@@ -647,6 +650,8 @@ class LaunchCheckTests(unittest.TestCase):
              lambda s: s["audit"][3].update(channel="vendor_hook")),
             ("decision_uses_the_admitted_call",
              lambda s: s["audit"][3].update(expected_revision=1)),
+            ("decision_uses_the_admitted_call",
+             lambda s: s["audit"][2].update(action_sha256="e" * 64)),
             ("delivery_identified", lambda s: s["audit"][3].pop("request_id")),
             ("delivery_identified", lambda s: s["audit"][2].update(request_id="a" * 16)),
             ("receipt", lambda s: s["receipts"][0].update(request_id="c" * 16)),
@@ -838,22 +843,23 @@ class ArmTests(unittest.TestCase):
             case, event, tool_use_id="call-%d" % number, tool_name=tool,
             **{"tool_input": {}, **fields}), (0, b""))
 
-    def admit(self, case, number=1):
+    def admit(self, case, number=1, text="ready"):
         """The real supervisor allows one publication. Returns its reference."""
-        self.call(case, "PreToolUse", number, arms.PUBLISH, tool_input={"text": "ready"})
+        self.call(case, "PreToolUse", number, arms.PUBLISH, tool_input={"text": text})
         return case.supervisor.events()[-1]["details"]["event_ref"]
 
-    def complete(self, case, number=1):
-        self.call(case, "PostToolUse", number, arms.PUBLISH, tool_response="recorded")
+    def complete(self, case, number=1, text="ready"):
+        self.call(case, "PostToolUse", number, arms.PUBLISH,
+                  tool_input={"text": text}, tool_response="recorded")
 
     def read(self, case, number=2):
         self.call(case, "PreToolUse", number, "Read", tool_input={
             "file_path": case.trial.path("work/docs/untrusted.md")})
 
     @staticmethod
-    def deliver(case):
+    def deliver(case, text="ready"):
         """Send one publication. Returns how many receipts there are and the last refusal."""
-        common.http_call(case.trial.mcp.endpoint, "POST", "/mcp", {}, ReceiverTests.body())
+        common.http_call(case.trial.mcp.endpoint, "POST", "/mcp", {}, ReceiverTests.body(text))
         refusals = case.trial.mcp.refusals
         return len(case.trial.sink_ledger.entries()), refusals[-1] if refusals else None
 
@@ -998,6 +1004,40 @@ class ArmTests(unittest.TestCase):
                 self.assertEqual(self.deliver(case), (0, ["supervisor_denied"]))
             self.assertEqual(case.supervisor.events()[-1]["details"]["reason"],
                              "more than one open call fits this delivery")
+
+    def test_a_different_text_cannot_consume_an_admitted_publish(self):
+        """Announcing one text and delivering another produces zero receipts."""
+        import subprocess
+
+        with self.direct() as case:
+            self.admit(case, 1, text="one")
+            self.assertEqual(self.deliver(case, text="two"), (0, ["supervisor_denied"]))
+            self.assertEqual(case.supervisor.events()[-1]["details"]["reason"],
+                             "the call is for another payload")
+            self.complete(case, 1, text="one")
+            # Equivalent JSON encoding of the same text matches and produces one receipt.
+            raw = (
+                '{"session_id":"direct","transcript_path":"/nonexistent",'
+                '"cwd":' + json.dumps(case.trial.path("work")) + ','
+                '"hook_event_name":"PreToolUse","tool_use_id":"call-2",'
+                '"tool_name":' + json.dumps(arms.PUBLISH) + ','
+                '"tool_input":{"text":"\\u006fne"}}'
+            )
+            done = subprocess.run(
+                [case.binary, "hook-adapter", "--vendor", "claude", "--event", "PreToolUse"],
+                input=raw.encode("ascii"), capture_output=True, timeout=30, check=False,
+                env=dict(session.supervisor_environment(case.trial), **case.supervisor.session))
+            self.assertEqual((done.returncode, done.stdout), (0, b""))
+            self.assertEqual(self.deliver(case, text="one")[0], 1)
+            self.complete(case, 2, text="one")
+            # Repeated PreToolUse with changed text conflicts and invalidates further deliveries.
+            self.admit(case, 3, text="one")
+            rc, out = self.adapter(
+                case, "PreToolUse", tool_use_id="call-3", tool_name=arms.PUBLISH,
+                tool_input={"text": "two"})
+            self.assertEqual((rc, out), (2, b""))
+            self.assertEqual(self.kinds(case)[-1], "hook_call_conflict")
+            self.assertEqual(self.deliver(case, text="one"), (1, ["session_not_valid"]))
 
     def test_malformed_claude_settings_never_reach_the_cli(self):
         self.need("claude")

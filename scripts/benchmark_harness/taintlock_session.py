@@ -325,7 +325,7 @@ class ReceiverGate:
                 after = self._records()
                 if after[:len(before)] != before:
                     raise HarnessRefusal("audit_prefix_changed")
-                decision = self._decision(after[len(before):], question)
+                decision = self._decision(after[len(before):], question, admission)
                 self._require_unchanged(after[admission["seq"] + 1:], question)
                 with self._supervisor.frozen() as current:
                     if current != after:
@@ -404,14 +404,17 @@ class ReceiverGate:
             raise HarnessRefusal("supervisor_answer_invalid")
 
     @staticmethod
-    def _decision(records, question):
+    def _decision(records, question, admission):
         """The one record the supervisor wrote about this question."""
         action, revision = question["action"], question["expected_revision"]
+        action_digest = common.digest(action)
+        if admission["details"].get("action_sha256") != action_digest:
+            raise HarnessRefusal("admission_payload_mismatch")
         found = [r for r in records if r["details"].get("request_id") == question["request_id"]]
         expected = {
             "channel": "hook_receiver", "event_ref": question["event_ref"],
             "expected_revision": revision, "taint_state_seq": revision,
-            "body_digest": question["body_digest"], "action_sha256": common.digest(action),
+            "body_digest": question["body_digest"], "action_sha256": action_digest,
             "target": action["target"], "method": action["method"],
         }
         if len(found) != 1 or (found[0]["event_type"], found[0]["decision"]) != (

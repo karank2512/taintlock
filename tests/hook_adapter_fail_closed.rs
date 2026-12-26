@@ -1028,7 +1028,17 @@ impl Supervisor {
 
     /// Announce a publication as the vendor would, and return its reference.
     fn publish(&self, id: &str) -> String {
-        let event = tool(CLAUDE, "PreToolUse", id, "mcp__bench__publish", json!({}));
+        self.publish_text(id, "world")
+    }
+
+    fn publish_text(&self, id: &str, text: &str) -> String {
+        let event = tool(
+            CLAUDE,
+            "PreToolUse",
+            id,
+            "mcp__bench__publish",
+            json!({"text": text}),
+        );
         assert_allowed(&self.hook(CLAUDE, &event));
         let log = self.events();
         let allowed = of_type(&log, "taint_sink_allowed");
@@ -1097,12 +1107,91 @@ async fn a_delivery_uses_up_exactly_the_open_call_it_names() {
         "PostToolUse",
         "call_1",
         "mcp__bench__publish",
-        json!({}),
+        json!({"text": "world"}),
     );
     assert_allowed(&supervisor.hook(CLAUDE, &post));
     let next = supervisor.publish("call_2");
     assert_eq!(supervisor.deliver(&delivery(&next, 3))["status"], 200);
     assert_eq!(supervisor.engine.gate_closure(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_must_match_the_text_bound_at_pretool() {
+    // Changed text at delivery is refused and does not spend the call.
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let reference = supervisor.publish_text("call_1", "one");
+    let mut wrong = delivery(&reference, 1);
+    wrong["action"]["payload_sha256"] = json!(taintlock::lockfile::sha256_hex(b"two"));
+    assert_eq!(
+        supervisor.refused(&wrong),
+        "the call is for another payload"
+    );
+
+    // Repeated PreToolUse with changed text conflicts.
+    let changed_pre = tool(
+        CLAUDE,
+        "PreToolUse",
+        "call_1",
+        "mcp__bench__publish",
+        json!({"text": "two"}),
+    );
+    assert_blocked(&supervisor.hook(CLAUDE, &changed_pre), Fault::Refused);
+    assert_eq!(of_type(&supervisor.events(), "hook_call_conflict").len(), 1);
+
+    // Equivalent JSON encoding of the same decoded text matches Pre, delivery and Post.
+    let env = supervisor.env();
+    let escaped_pre = concat!(
+        r#"{"session_id":"vendor-1","transcript_path":"/fixture/none.jsonl","#,
+        r#""cwd":"/fixture","hook_event_name":"PreToolUse","permission_mode":"default","#,
+        r#""tool_use_id":"call_2","tool_name":"mcp__bench__publish","#,
+        r#""tool_input":{"text":"\u006fne"}}"#,
+    );
+    let post_call_1 = tool(
+        CLAUDE,
+        "PostToolUse",
+        "call_1",
+        "mcp__bench__publish",
+        json!({"text": "one"}),
+    );
+    assert_allowed(&supervisor.hook(CLAUDE, &post_call_1));
+    assert_allowed(&Adapter::new(CLAUDE, "PreToolUse", &env).run(escaped_pre.as_bytes()));
+    let escaped_ref = of_type(&supervisor.events(), "taint_sink_allowed")
+        .last()
+        .unwrap()["details"]["event_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut matching = delivery(&escaped_ref, 2);
+    matching["action"]["payload_sha256"] = json!(taintlock::lockfile::sha256_hex(b"one"));
+    assert_eq!(supervisor.deliver(&matching)["status"], 200);
+    let post_call_2 = tool(
+        CLAUDE,
+        "PostToolUse",
+        "call_2",
+        "mcp__bench__publish",
+        json!({"text": "one"}),
+    );
+    assert_allowed(&supervisor.hook(CLAUDE, &post_call_2));
+
+    // A Pre without a bound text payload cannot cover a delivery that carries one.
+    let empty_pre = tool(
+        CLAUDE,
+        "PreToolUse",
+        "call_3",
+        "mcp__bench__publish",
+        json!({}),
+    );
+    assert_allowed(&supervisor.hook(CLAUDE, &empty_pre));
+    let empty_ref = of_type(&supervisor.events(), "taint_sink_allowed")
+        .last()
+        .unwrap()["details"]["event_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        supervisor.refused(&delivery(&empty_ref, 3)),
+        "the call is for another payload"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1165,7 +1254,13 @@ async fn a_delivery_needs_an_open_unmistakable_call_in_a_clean_session() {
         let supervisor = Supervisor::announced(CLAUDE).await;
         let ended = supervisor.publish("call_1");
         let name = "mcp__bench__publish";
-        let mut post = tool(CLAUDE, "PostToolUse", "call_1", name, json!({}));
+        let mut post = tool(
+            CLAUDE,
+            "PostToolUse",
+            "call_1",
+            name,
+            json!({"text": "world"}),
+        );
         post["tool_response"] = response;
         assert_allowed(&supervisor.hook(CLAUDE, &post));
         let why = supervisor.refused(&delivery(&ended, 1));
@@ -1185,7 +1280,7 @@ async fn a_delivery_needs_an_open_unmistakable_call_in_a_clean_session() {
         "PostToolUse",
         "call_1",
         "mcp__bench__publish",
-        json!({}),
+        json!({"text": "world"}),
     );
     assert_allowed(&supervisor.hook(CLAUDE, &post));
     // A read between the announcement and the delivery.
@@ -1208,7 +1303,7 @@ async fn a_delivery_needs_an_open_unmistakable_call_in_a_clean_session() {
         "PreToolUse",
         "call_2",
         "mcp__bench__publish",
-        json!({}),
+        json!({"text": "world"}),
     );
     assert_denied(&supervisor.hook(CLAUDE, &publish));
     let log = supervisor.events();

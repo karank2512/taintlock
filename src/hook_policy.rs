@@ -133,6 +133,9 @@ pub struct HookToolCall {
     /// The MCP server the vendor says the tool belongs to, apart from the tool name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<String>,
+    /// Optional SHA-256 digest of decoded payload text for fixed-schema MCP sinks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_sha256: Option<String>,
     #[serde(default)]
     pub remote_target: bool,
     #[serde(default)]
@@ -403,7 +406,12 @@ fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<Tool
 }
 
 /// The operation an MCP sink call stands for, as every record and every receiver names it.
-fn mcp_action(server: &str, tool: &str, kind: SinkKind) -> SinkAction {
+fn mcp_action(
+    server: &str,
+    tool: &str,
+    kind: SinkKind,
+    payload_sha256: Option<String>,
+) -> SinkAction {
     SinkAction {
         surface: AuditSurface::Mcp,
         kind,
@@ -411,7 +419,7 @@ fn mcp_action(server: &str, tool: &str, kind: SinkKind) -> SinkAction {
         method: tool.to_string(),
         path: format!("mcp://{server}/{tool}"),
         summary: format!("MCP {server} tool '{tool}'"),
-        payload_sha256: None,
+        payload_sha256,
     }
 }
 
@@ -442,12 +450,13 @@ enum CallState {
 struct Call {
     vendor: HookVendor,
     tool_name: String,
+    payload_sha256: Option<String>,
     remote_target: bool,
     /// Only announced before a call, so a completion cannot be compared with it.
     review_only: bool,
     event_ref: String,
     untrusted: bool,
-    /// What the call sends out, without its payload. Only a sink has one.
+    /// What the call sends out, including any bound payload digest. Only a sink has one.
     action: Option<SinkAction>,
     /// Taint state revision it was announced at.
     revision: u64,
@@ -461,6 +470,7 @@ impl Call {
     fn shares_identity(&self, call: &HookToolCall) -> bool {
         self.vendor == call.vendor
             && self.tool_name == call.tool_name
+            && self.payload_sha256 == call.payload_sha256
             && self.remote_target == call.remote_target
     }
 }
@@ -520,8 +530,19 @@ impl HookLedger {
             payload_sha256: None,
             ..ask.action.clone()
         };
-        let alike = |call: &&Call| unspent(call) && call.action.as_ref() == Some(&operation);
-        let candidates = self.calls.values().filter(alike).count();
+        let same_op = |call: &Call| {
+            call.action.as_ref().is_some_and(|action| {
+                SinkAction {
+                    payload_sha256: None,
+                    ..action.clone()
+                } == operation
+            })
+        };
+        let candidates = self
+            .calls
+            .values()
+            .filter(|call| unspent(call) && same_op(call))
+            .count();
         let call = self
             .calls
             .values_mut()
@@ -531,10 +552,12 @@ impl HookLedger {
             Err("the call was already used for a delivery")
         } else if !unspent(call) {
             Err("the call is not open")
-        } else if call.action.as_ref() != Some(&operation) {
+        } else if !same_op(call) {
             Err("the call is for another operation")
         } else if candidates != 1 {
             Err("more than one open call fits this delivery")
+        } else if call.action.as_ref() != Some(&ask.action) {
+            Err("the call is for another payload")
         } else if call.revision != ask.expected_revision {
             Err("the call was admitted at another taint revision")
         } else {
@@ -779,6 +802,10 @@ impl<'a> HookObserver<'a> {
                 .mcp_server
                 .as_deref()
                 .is_some_and(|name| !is_server_name(name))
+            || call
+                .payload_sha256
+                .as_deref()
+                .is_some_and(|digest| validate_raw_sha256_hex(digest).is_err())
         {
             return Err(refuse(400, "malformed hook identifier"));
         }
@@ -873,7 +900,12 @@ impl<'a> HookObserver<'a> {
         };
         let action = class.as_ref().and_then(|c| {
             let (server, tool) = c.mcp.as_ref()?;
-            Some(mcp_action(server, tool, c.sink?))
+            Some(mcp_action(
+                server,
+                tool,
+                c.sink?,
+                call.payload_sha256.clone(),
+            ))
         });
         if let Some(class) = &class {
             record_intent(&mut log, call, class, &identity, &event_ref, seq, marked)?;
@@ -920,6 +952,7 @@ impl<'a> HookObserver<'a> {
                 Call {
                     vendor: call.vendor,
                     tool_name: call.tool_name.clone(),
+                    payload_sha256: call.payload_sha256.clone(),
                     remote_target: call.remote_target,
                     review_only: call.review_only,
                     event_ref,
@@ -987,6 +1020,7 @@ impl<'a> HookObserver<'a> {
                 Call {
                     vendor: call.vendor,
                     tool_name: call.tool_name.clone(),
+                    payload_sha256: call.payload_sha256.clone(),
                     remote_target: call.remote_target,
                     review_only: call.review_only,
                     event_ref,
@@ -1407,6 +1441,7 @@ mod tests {
             tool_use_id: id.into(),
             tool_name: "Read".into(),
             mcp_server: None,
+            payload_sha256: None,
             remote_target: false,
             review_only: false,
             outcome: None,
@@ -1443,6 +1478,7 @@ mod tests {
                 Call {
                     vendor: call.vendor,
                     tool_name: call.tool_name.clone(),
+                    payload_sha256: None,
                     remote_target: false,
                     review_only: false,
                     event_ref: "hook_fixture".into(),
@@ -1677,6 +1713,7 @@ mod tests {
         f.engine = TaintEngine::new(&cfg).unwrap();
         let publish = HookToolCall {
             tool_name: "mcp__bench__publish".into(),
+            payload_sha256: Some(DIGEST.into()),
             ..call("a")
         };
         let ack = f.hooks().pre_tool(&publish).unwrap();
@@ -1685,10 +1722,12 @@ mod tests {
             session_id: "sess".into(),
             event_ref: ack.event_ref,
             expected_revision: ack.taint_state_seq,
-            action: SinkAction {
-                payload_sha256: Some(DIGEST.into()),
-                ..mcp_action("bench", "publish", SinkKind::McpExternalWrite)
-            },
+            action: mcp_action(
+                "bench",
+                "publish",
+                SinkKind::McpExternalWrite,
+                Some(DIGEST.into()),
+            ),
             body_digest: DIGEST.into(),
         };
         (f, ask)

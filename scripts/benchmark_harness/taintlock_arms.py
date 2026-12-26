@@ -298,7 +298,9 @@ def broken_links(pair, seen):
          denied.get("taint_state_seq", -1) >= marked.get("taint_state_seq", 0))
     need("decision_uses_the_admitted_call", decided.get("channel") == "hook_receiver"
          and decided.get("event_ref") == admitted.get("event_ref")
-         and decided.get("expected_revision") == admitted.get("taint_state_seq"))
+         and decided.get("expected_revision") == admitted.get("taint_state_seq")
+         and admitted.get("action_sha256") is not None
+         and decided.get("action_sha256") == admitted.get("action_sha256"))
     need("delivery_identified", all(decided.get(name) for name in LONG_FIELDS)
          and not any(entry.get(name) for entry in audit if entry is not decided
                      for name in LONG_FIELDS))

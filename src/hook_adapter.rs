@@ -31,6 +31,7 @@ use crate::hook_policy::{
 use crate::ipc::{
     IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
 };
+use crate::lockfile::sha256_hex;
 use crate::taint::mint_random_hex_token;
 
 pub const SUBCOMMAND: &str = "hook-adapter";
@@ -585,6 +586,7 @@ pub fn parse_event(
         turn: owned("turn_id"),
         agent: owned("agent_id"),
         tool_use_id: needed("tool_use_id")?,
+        payload_sha256: publish_payload_sha256(&tool_name, &object["tool_input"]),
         tool_name,
         mcp_server: object.get("mcp_server").map(server_identity).transpose()?,
         remote_target: flag("tool_target_is_remote"),
@@ -595,6 +597,20 @@ pub fn parse_event(
         HookEvent::PostToolUse => IpcOp::ObserveHookPostTool(call),
         _ => IpcOp::ObserveHookRead(call),
     })
+}
+
+/// Digest of the decoded publication text for the fixed `{ "text": "..." }` MCP schema.
+/// Raw arguments are never sent to the supervisor or written to the audit log.
+fn publish_payload_sha256(tool_name: &str, tool_input: &Value) -> Option<String> {
+    if !tool_name.starts_with("mcp__") {
+        return None;
+    }
+    let map = tool_input.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let text = map.get("text")?.as_str()?;
+    Some(sha256_hex(text.as_bytes()))
 }
 
 /// The one name in a report about an MCP server. A report that names none, or two, identifies no
