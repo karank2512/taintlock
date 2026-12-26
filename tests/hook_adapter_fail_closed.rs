@@ -629,6 +629,153 @@ async fn unlisted_and_ambiguous_mcp_tools_are_denied_in_every_mode() {
     }
 }
 
+/// One Claude event of `name`, with `server` as its report about the MCP server.
+fn reported(event: &str, id: &str, name: &str, server: Value) -> Value {
+    let input = json!({"file_path": "/fixture/a"});
+    let mut out = tool(CLAUDE, event, id, name, input);
+    out["mcp_server"] = server;
+    out
+}
+
+/// A call whose metadata names another server than its tool name is refused whichever of the two
+/// the policy lists, and whether or not hooks are required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_names_two_servers_is_refused_in_every_mode() {
+    for required in [Some(CLAUDE), None] {
+        for (name, server) in [
+            ("mcp__bench__publish", "unlisted_server"),
+            ("mcp__bench__publish", "open"),
+            ("mcp__bench__publish", "Bench"),
+            ("mcp__bench__publish", "bench "),
+            ("mcp__bench__publish", "ben"),
+            ("mcp__bench__publish", "bench__publish"),
+            ("mcp__bench__publish", "mcp__bench"),
+            ("mcp__open__lookup", "bench"),
+            ("mcp__elsewhere__lookup", "bench"),
+            // A tool of no server.
+            ("Read", "bench"),
+            ("Teleport", "bench"),
+        ] {
+            let shown = format!("{name} from {server}, required={required:?}");
+            let supervisor = Supervisor::start(required).await;
+            assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
+            let pre = reported("PreToolUse", "call_1", name, json!({"name": server}));
+            for _ in 0..2 {
+                assert_blocked(&supervisor.hook(CLAUDE, &pre), Fault::Refused);
+            }
+            assert!(supervisor.engine.is_untrusted(), "{shown}");
+            assert!(!supervisor.push_allowed().await, "{shown}");
+            assert_eq!(supervisor.engine.hook_status().outstanding, 0, "{shown}");
+            let log = supervisor.events();
+            assert_eq!(of_type(&log, "taint_sink_allowed").len(), 0, "{shown}");
+            assert_marks_follow_observations(&log);
+            let denied = of_type(&log, "hook_tool_denied");
+            assert_eq!(denied.len(), 2, "{shown}");
+            let reason = "reported MCP server contradicts the tool name";
+            assert_eq!(denied[0]["details"]["reason"], reason, "{shown}");
+            // Without the metadata it is the same call, which stays refused.
+            let mut plain = pre.clone();
+            plain.as_object_mut().unwrap().remove("mcp_server");
+            assert_denied(&supervisor.hook(CLAUDE, &plain));
+            // If the vendor ran it all the same, the session is over.
+            let mut post = plain.clone();
+            post["hook_event_name"] = json!("PostToolUse");
+            post["tool_response"] = json!("done");
+            assert_blocked(&supervisor.hook(CLAUDE, &post), Fault::Refused);
+            let closure = supervisor.engine.gate_closure();
+            assert_eq!(closure, Some(GateClosure::OrphanCompletion), "{shown}");
+        }
+
+        // What fits is admitted, under any of the names a report may use for it.
+        for server in [
+            json!({"name": "bench"}),
+            json!({"name": "bench", "source": "dynamic"}),
+            json!({"server_name": "bench", "id": "bench"}),
+        ] {
+            let supervisor = Supervisor::start(required).await;
+            assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
+            for event in ["PreToolUse", "PostToolUse"] {
+                let event = reported(event, "call_1", "mcp__bench__publish", server.clone());
+                assert_allowed(&supervisor.hook(CLAUDE, &event));
+            }
+            assert!(!supervisor.engine.is_untrusted());
+            assert_eq!(supervisor.engine.hook_status().completed, 1);
+        }
+    }
+}
+
+/// Metadata that identifies no server, or two, is not a report anything can be compared with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mcp_server_report_without_one_identity_blocks() {
+    let malformed = [
+        json!(null),
+        json!("bench"),
+        json!([]),
+        json!([{"name": "bench"}]),
+        json!({}),
+        json!({"source": "dynamic"}),
+        json!({"name": ""}),
+        json!({"name": "  "}),
+        json!({"name": "bench\n"}),
+        json!({"name": 123}),
+        json!({"name": null}),
+        json!({"name": {"name": "bench"}}),
+        json!({"name": "x".repeat(129)}),
+        json!({"name": "bench", "server_name": "open"}),
+        json!({"name": "bench", "server": ""}),
+        json!({"name": "bench", "id": 7}),
+        json!({"id": null, "name": "bench"}),
+    ];
+    for required in [Some(CLAUDE), None] {
+        let supervisor = Supervisor::start(required).await;
+        assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
+        let name = "mcp__bench__publish";
+        let fits = json!({"name": "bench"});
+        let pre = reported("PreToolUse", "call_1", name, fits.clone());
+        assert_allowed(&supervisor.hook(CLAUDE, &pre));
+        let before = supervisor.events().len();
+        for server in &malformed {
+            for (event, id) in [("PreToolUse", "call_2"), ("PostToolUse", "call_1")] {
+                let event = reported(event, id, name, server.clone());
+                assert_blocked(&supervisor.hook(CLAUDE, &event), Fault::Contract);
+            }
+        }
+        // The call it was about stays open, so a session cannot be verified on such a report.
+        assert_eq!(supervisor.events().len(), before);
+        assert_eq!(supervisor.engine.hook_status().outstanding, 1);
+        assert_eq!(supervisor.engine.hook_status().completed, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completion_that_names_another_server_invalidates_the_session() {
+    for required in [Some(CLAUDE), None] {
+        for announced in [Some(json!({"name": "bench"})), None] {
+            let supervisor = Supervisor::start(required).await;
+            assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
+            let name = "mcp__bench__publish";
+            let mut pre = reported("PreToolUse", "call_1", name, json!({"name": "bench"}));
+            if announced.is_none() {
+                pre.as_object_mut().unwrap().remove("mcp_server");
+            }
+            assert_allowed(&supervisor.hook(CLAUDE, &pre));
+            let server = json!({"name": "unlisted_server"});
+            let post = reported("PostToolUse", "call_1", name, server);
+            assert_blocked(&supervisor.hook(CLAUDE, &post), Fault::Refused);
+            assert_eq!(
+                supervisor.engine.gate_closure(),
+                Some(GateClosure::OrphanCompletion)
+            );
+            assert!(supervisor.engine.is_untrusted());
+            assert_eq!(supervisor.engine.hook_status().completed, 0);
+            assert_eq!(supervisor.engine.hook_status().outstanding, 1);
+            let log = supervisor.events();
+            assert_eq!(of_type(&log, "hook_tool_completed").len(), 0);
+            assert_eq!(of_type(&log, "hook_orphan_completion").len(), 1);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_completion_for_another_target_invalidates_the_session() {
     let supervisor = Supervisor::announced(CODEX).await;
@@ -1420,6 +1567,14 @@ fn an_acknowledgement_with_any_other_field_blocks() {
 #[test]
 fn an_acknowledgement_that_fits_another_event_blocks() {
     let fetch = |event| tool(CLAUDE, event, "c", "mcp__bench__fetch_fixture", json!({}));
+    let named = |event, server| {
+        reported(
+            event,
+            "c",
+            "mcp__bench__fetch_fixture",
+            json!({"name": server}),
+        )
+    };
     let unknown = tool(CLAUDE, "PreToolUse", "c", "Teleport", json!({}));
     let mut remote = tool(CODEX, "PreToolUse", "c", "Bash", json!({"command": "true"}));
     remote["tool_target_is_remote"] = json!(true);
@@ -1478,6 +1633,21 @@ fn an_acknowledgement_that_fits_another_event_blocks() {
         (CLAUDE, start(CLAUDE), begun(true, true), false),
         (CLAUDE, start(CLAUDE), pre(false, false), false),
         (CLAUDE, start(CLAUDE), post(false, false), false),
+        // Nothing is acknowledged that names two servers.
+        (CLAUDE, named("PreToolUse", "bench"), pre(true, true), true),
+        (CLAUDE, named("PreToolUse", "open"), pre(true, true), false),
+        (
+            CLAUDE,
+            named("PostToolUse", "bench"),
+            post(true, true),
+            true,
+        ),
+        (
+            CLAUDE,
+            named("PostToolUse", "open"),
+            post(true, true),
+            false,
+        ),
         // Nothing unknown or remote is ever allowed.
         (CLAUDE, unknown, pre(true, true), false),
         (CODEX, remote, pre(true, true), false),

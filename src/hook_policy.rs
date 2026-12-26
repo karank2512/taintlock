@@ -130,6 +130,9 @@ pub struct HookToolCall {
     pub agent: Option<String>,
     pub tool_use_id: String,
     pub tool_name: String,
+    /// The MCP server the vendor says the tool belongs to, apart from the tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
     #[serde(default)]
     pub remote_target: bool,
     #[serde(default)]
@@ -320,6 +323,26 @@ fn unadmitted_mcp(reason: &'static str) -> ToolClass {
         sink: None,
         denied: Some(reason),
     }
+}
+
+const CONTRADICTION: &str = "reported MCP server contradicts the tool name";
+
+/// Whether a tool of `server` can be called `tool_name`. Only an MCP tool has a server.
+pub fn names_server(tool_name: &str, server: &str) -> bool {
+    tool_name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.strip_prefix(server)?.strip_prefix("__"))
+        .is_some_and(|tool| !tool.is_empty())
+}
+
+/// Whether the event names one server in its tool name and another next to it. Where the policy
+/// decides which server the tool name means, that one counts.
+fn contradicts(engine: &TaintEngine, call: &HookToolCall) -> bool {
+    let Some(reported) = &call.mcp_server else {
+        return false;
+    };
+    let meant = classify(engine, call.vendor, &call.tool_name).and_then(|class| class.mcp);
+    !names_server(&call.tool_name, reported) || meant.is_some_and(|(server, _)| server != *reported)
 }
 
 /// `None` for a name that is neither a known built-in tool nor an MCP tool. The answer does not
@@ -618,6 +641,13 @@ pub fn is_event_ref(reference: &str) -> bool {
     })
 }
 
+/// A server name as a vendor reports it, which may hold more than a tool name can.
+pub fn is_server_name(name: &str) -> bool {
+    (1..=MAX_TOOL_NAME_BYTES).contains(&name.len())
+        && !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+}
+
 pub fn is_tool_name(name: &str) -> bool {
     (1..=MAX_TOOL_NAME_BYTES).contains(&name.len())
         && name
@@ -745,6 +775,10 @@ impl<'a> HookObserver<'a> {
         if !ids.into_iter().all(|id| is_wire_id(id))
             || !optional.into_iter().flatten().all(|id| is_wire_id(id))
             || !is_tool_name(&call.tool_name)
+            || call
+                .mcp_server
+                .as_deref()
+                .is_some_and(|name| !is_server_name(name))
         {
             return Err(refuse(400, "malformed hook identifier"));
         }
@@ -791,6 +825,9 @@ impl<'a> HookObserver<'a> {
         }
 
         let key = key_of(call);
+        if contradicts(self.engine, call) {
+            return Err(self.contradicted(&mut ledger, key, call));
+        }
         let known = ledger.calls.get(&key).cloned();
         if let Some(known) = &known {
             let same = known.shares_identity(call) && known.review_only == call.review_only;
@@ -899,6 +936,69 @@ impl<'a> HookObserver<'a> {
             );
         }
         ack
+    }
+
+    /// Refuse a call that names two servers. It may be the read of either, so it is marked, and a
+    /// later completion of it fits no admitted call.
+    fn contradicted(
+        &self,
+        ledger: &mut HookLedger,
+        key: CallKey,
+        call: &HookToolCall,
+    ) -> HookRefusal {
+        let class = unadmitted_mcp(CONTRADICTION);
+        let identity = format!("{}/{}", call.vendor.as_str(), call.tool_name);
+        let seq = self
+            .engine
+            .mark_untrusted_read(class.surface, identity.as_str());
+        let recorded = self.event_ref().and_then(|event_ref| {
+            let mut log = self.recorder()?;
+            record_intent(
+                &mut log,
+                call,
+                &class,
+                &identity,
+                &event_ref,
+                seq,
+                Some(seq),
+            )?;
+            log.append(
+                class.surface,
+                DENIED_EVENT,
+                AuditDecision::Deny,
+                json!({
+                    "channel": HOOK_CHANNEL,
+                    "event_ref": event_ref,
+                    "target": call.vendor,
+                    "method": call.tool_name,
+                    "reason": CONTRADICTION,
+                }),
+            )?;
+            Ok(event_ref)
+        });
+        let event_ref = match recorded {
+            Ok(event_ref) => event_ref,
+            Err(refusal) => return refusal,
+        };
+        // An earlier call with this id keeps its state: it may already have run.
+        if !ledger.calls.contains_key(&key) && ledger.calls.len() < MAX_SESSION_CALLS {
+            ledger.insert(
+                key,
+                Call {
+                    vendor: call.vendor,
+                    tool_name: call.tool_name.clone(),
+                    remote_target: call.remote_target,
+                    review_only: call.review_only,
+                    event_ref,
+                    untrusted: true,
+                    action: None,
+                    revision: seq,
+                    consumed: false,
+                    state: CallState::Denied,
+                },
+            );
+        }
+        refuse(409, CONTRADICTION)
     }
 
     /// Decide an MCP write or exec from the current state, and return the revision of that state.
@@ -1058,7 +1158,7 @@ impl<'a> HookObserver<'a> {
 
     /// Runs after the tool. It links a completion to its call and never lowers taint. A completion
     /// that fits no admitted call means that a call ran without protection, which cannot be
-    /// repaired. That includes one whose tool or target differs from what was admitted.
+    /// repaired. That includes one whose tool, server or target differs from what was admitted.
     pub fn post_tool(&self, call: &HookToolCall) -> HookResult<HookAck> {
         self.check_call(call, true)?;
         let outcome = call.outcome.ok_or(refuse(400, "malformed hook outcome"))?;
@@ -1067,7 +1167,8 @@ impl<'a> HookObserver<'a> {
         let known = ledger
             .calls
             .get(&key)
-            .filter(|known| known.shares_identity(call) && known.state != CallState::Denied);
+            .filter(|known| known.shares_identity(call) && known.state != CallState::Denied)
+            .filter(|_| !contradicts(self.engine, call));
         let Some(known) = known.cloned() else {
             return Err(self.orphan(call));
         };
@@ -1305,6 +1406,7 @@ mod tests {
             agent: None,
             tool_use_id: id.into(),
             tool_name: "Read".into(),
+            mcp_server: None,
             remote_target: false,
             review_only: false,
             outcome: None,

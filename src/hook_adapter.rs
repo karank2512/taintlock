@@ -24,8 +24,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    is_event_ref, is_tool_name, is_wire_id, native_read_surface, HookAck, HookDecision, HookOp,
-    HookOutcome, HookReply, HookSessionStart, HookToolCall, HookVendor, REQUEST_ID_BYTES,
+    is_event_ref, is_server_name, is_tool_name, is_wire_id, names_server, native_read_surface,
+    HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart, HookToolCall,
+    HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
     IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
@@ -302,6 +303,11 @@ fn parse_reply(reply: &[u8]) -> Checked<HookAck> {
 fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> Checked<()> {
     let allowed = ack.decision == HookDecision::Allow;
     let native = |call: &HookToolCall| native_read_surface(call.vendor, &call.tool_name).is_some();
+    // The supervisor refuses a call that names two servers, so no answer to one can be true.
+    let fits = |call: &HookToolCall| {
+        let server = call.mcp_server.as_deref();
+        server.is_none_or(|server| names_server(&call.tool_name, server))
+    };
     let (expected, consistent) = match op {
         IpcOp::ObserveHookSessionStart(_) => {
             (HookOp::ObserveHookSessionStart, allowed && !ack.read_marked)
@@ -313,7 +319,8 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
                 && !call.review_only;
             (
                 HookOp::ObserveHookRead,
-                (admissible || !allowed)
+                fits(call)
+                    && (admissible || !allowed)
                     && (ack.read_marked || !native(call))
                     && (ack.untrusted_read || !ack.read_marked),
             )
@@ -321,7 +328,7 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
         IpcOp::ObserveHookPostTool(call) => (
             HookOp::ObserveHookPostTool,
             // Only a call that is about to run can be denied.
-            allowed && (ack.read_marked || !native(call)),
+            fits(call) && allowed && (ack.read_marked || !native(call)),
         ),
         _ => return Err(Fault::Internal),
     };
@@ -579,6 +586,7 @@ pub fn parse_event(
         agent: owned("agent_id"),
         tool_use_id: needed("tool_use_id")?,
         tool_name,
+        mcp_server: object.get("mcp_server").map(server_identity).transpose()?,
         remote_target: flag("tool_target_is_remote"),
         review_only: flag("review_only"),
         outcome: object.get("tool_response").map(reported_outcome),
@@ -587,6 +595,20 @@ pub fn parse_event(
         HookEvent::PostToolUse => IpcOp::ObserveHookPostTool(call),
         _ => IpcOp::ObserveHookRead(call),
     })
+}
+
+/// The one name in a report about an MCP server. A report that names none, or two, identifies no
+/// server and is refused. Whether the name fits the tool is for the supervisor to judge.
+fn server_identity(report: &Value) -> Checked<String> {
+    let mut names = ["name", "server_name", "server", "id"]
+        .into_iter()
+        .filter_map(|field| report.get(field));
+    let first = names.next().ok_or(Fault::Contract)?;
+    let name = first.as_str().filter(|name| is_server_name(name));
+    if names.any(|other| other != first) {
+        return Err(Fault::Contract);
+    }
+    name.map(str::to_string).ok_or(Fault::Contract)
 }
 
 /// How the vendor describes the end of a call. Text, and any other shape, says no more than that
