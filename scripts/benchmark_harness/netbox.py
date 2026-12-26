@@ -708,6 +708,16 @@ def _require_service_socket(folder, target, missing_ok):
         raise HarnessRefusal("bridge_target_not_protected")
 
 
+def require_absolute_grants(paths):
+    """The box opens its grants from the worker's directory, so a relative one is ambiguous.
+
+    Whoever checks a list of grants outside the box calls this too, and then means the same.
+    """
+    for path in paths:
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise HarnessRefusal("box_grant_not_absolute")
+
+
 def _check_bridge_targets(targets, roots, links, granted):
     """Bridges lead only to sockets in private directories the box was not given.
 
@@ -1018,6 +1028,8 @@ def run_boxed(
         raise HarnessRefusal("no_usable_box_mode")
     if not os.path.isabs(argv[0]):
         raise HarnessRefusal("relative_worker_path")
+    read_only, read_write = list(read_only), list(read_write)
+    require_absolute_grants(read_only + read_write)
     targets = [*(ports or {}).values(), *(unix_paths or {}).values()]
     for path in [*targets, *(unix_paths or {})]:
         if not isinstance(path, str) or not os.path.isabs(path):

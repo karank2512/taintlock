@@ -245,8 +245,13 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
 * **Key.** Read from a file with mode `0600` and one name, in a directory with mode `0700`. No
   directory on the way may be a symbolic link or writable by others, except a sticky one of root. The
   file must not be visible through the paths passed as `box_paths` or through the system paths of
-  every box. A broker takes no key that was not loaded this way. The CA file is opened the same way,
-  but may be readable by all.
+  every box. Those paths have to be absolute, here and in `netbox.py`, because the box opens them from
+  another directory. One that exists but cannot be inspected is refused. A broker takes no key that
+  was not loaded this way.
+* **CA file.** Opened the same way, one directory at a time. The file and every directory on the way
+  must belong to root or this user, and nobody else may write to them, except for a sticky directory
+  of root. The file must have exactly one name. Unlike the key it may be readable by all, and its
+  directory needs no particular mode.
 * **Time.** One deadline runs from the accepted connection to the last byte of the answer. A body
   that is declared too large is refused before it is read. At most 32 connections are open at once.
 * **Caps.** Every request must declare its output limit. That limit, and the size of the body in bytes

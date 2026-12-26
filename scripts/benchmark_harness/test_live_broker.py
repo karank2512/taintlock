@@ -546,6 +546,7 @@ class TlsTests(BrokerCase):
         with open(TRUSTED.issue("api.anthropic.com")[0], "rb") as handle:
             leaf = handle.read()
         self.write("good.pem", good)
+        os.link(self.write("twice.pem", good), os.path.join(self.folder, "alias.pem"))
         linked = self.folder + "-link"
         os.symlink(self.folder, linked)
         self.addCleanup(os.unlink, linked)
@@ -561,6 +562,8 @@ class TlsTests(BrokerCase):
             (self.write("locked.pem", good, 0o000), "ca_bundle_unreadable"),
             (self.folder, "not_a_regular_file"),
             (fifo, "not_a_regular_file"),
+            (os.path.join(self.folder, "twice.pem"), "ca_bundle_multiply_linked"),
+            (os.path.join(self.folder, "alias.pem"), "ca_bundle_multiply_linked"),
             (self.write("empty.pem", b""), "ca_bundle_empty"),
             (self.write("blank.pem", b"\n \n"), "ca_bundle_empty"),
             (self.write("text.pem", b"no certificate"), "ca_bundle_invalid"),
@@ -1161,6 +1164,47 @@ class SecretTests(BrokerCase):
             for grant, visible in ((outside, True), (path, True), (box, False)):
                 self.assertIs(file.is_visible_through([grant]), visible)
         self.assertEqual(codes_of(BrokerSecret.load, path, box), ["box_paths_invalid"])
+
+    def test_a_relative_grant_is_refused_by_the_loader_and_by_the_box(self):
+        # The same name leads to the key from the worker's directory only.
+        worker = os.path.join(self.folder, "worker")
+        os.makedirs(worker + "/private", mode=0o700)
+        path = self.write("worker/private/key", self.key.encode())
+        self.addCleanup(os.chdir, os.getcwd())
+        for folder in (self.folder, worker):
+            os.chdir(folder)
+            for grant in ("private", "./private", "../worker/private", ".", ""):
+                for grants in ([grant], ("/usr", grant), iter([grant])):
+                    self.assertEqual(codes_of(BrokerSecret.load, path, grants),
+                                     ["box_grant_not_absolute"])
+                with mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
+                    for options in ({"read_only": [grant]}, {"read_write": ("/usr", grant)}):
+                        self.assertEqual(
+                            codes_of(netbox.run_boxed, ["/bin/true"], {}, worker, "netns_dark",
+                                     netbox.UNGATED, **options), ["box_grant_not_absolute"])
+            self.assertEqual(codes_of(BrokerSecret.load, path, iter([worker + "/private"])),
+                             ["broker_secret_visible_in_box"])
+        for grant in (None, 1, b"/usr"):
+            self.assertEqual(codes_of(BrokerSecret.load, path, [grant]),
+                             ["box_grant_not_absolute"])
+
+    def test_a_grant_that_cannot_be_inspected_is_refused(self):
+        outside, box, _ = self.layout()
+        path = outside + "/private/key"
+        os.symlink("loop", os.path.join(self.folder, "loop"))
+        for grant in (os.path.join(self.folder, "loop"), box + "/private/key/below"):
+            self.assertEqual(codes_of(BrokerSecret.load, path, [grant]),
+                             ["box_grant_unreadable"])
+        stat = os.stat
+
+        def denied(name, *arguments, **options):
+            if name == box:
+                raise PermissionError
+            return stat(name, *arguments, **options)
+
+        with mock.patch.object(live_broker.os, "stat", denied):
+            self.assertEqual(codes_of(BrokerSecret.load, path, [box]), ["box_grant_unreadable"])
+        self.assertEqual(codes_of(BrokerSecret.load, path, [box, box + "/missing"]), [])
 
     def test_directories_above_may_not_be_writable_by_others(self):
         outside, _, _ = self.layout()

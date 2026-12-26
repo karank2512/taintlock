@@ -189,13 +189,16 @@ class _TrustedFile:
 
     def is_visible_through(self, grants):
         """Whether one of these paths is the file or a directory above it, by any name."""
-        for grant in map(os.path.realpath, grants):
-            if _is_within(self.path, grant):
+        for grant in grants:
+            if _is_within(self.path, os.path.realpath(grant)):
                 return True
             try:
                 info = os.stat(grant)
-            except OSError:
+            except FileNotFoundError:
+                # The box leaves out a grant that does not exist.
                 continue
+            except OSError:
+                raise HarnessRefusal("box_grant_unreadable") from None
             if (info.st_dev, info.st_ino) in self.identities:
                 return True
         return False
@@ -226,6 +229,8 @@ def tls_context(ca_file, trusted_root=None):
             ):
                 raise HarnessRefusal("ca_bundle_writable_by_others")
             data = file.read(4 * 1024 * 1024)
+            if os.fstat(file.handle).st_nlink != 1:
+                raise HarnessRefusal("ca_bundle_multiply_linked")
     except (OSError, TypeError, ValueError):
         raise HarnessRefusal("ca_bundle_unreadable") from None
     if not data.strip():
@@ -273,16 +278,19 @@ class BrokerSecret:
     def load(cls, path, box_paths=(), trusted_root=None):
         """Read a 0600 file in a 0700 directory. One final newline is tolerated.
 
-        box_paths are all paths a box was or will be given. A key that is visible through one
-        of them, or through what every box can read, is refused. So is a file with a second
-        name, because that name could be in a box. For trusted_root see _TrustedFile.
+        box_paths are all paths a box was or will be given, absolute as netbox.py requires. A
+        key that is visible through one of them, or through what every box can read, is refused.
+        So is a file with a second name, because that name could be in a box. For trusted_root
+        see _TrustedFile.
         """
         if isinstance(box_paths, (str, bytes)):
             # It would be read as a list of one-letter paths.
             raise HarnessRefusal("box_paths_invalid")
+        box_paths = (*box_paths, *netbox.SYSTEM_READ_ONLY)
+        netbox.require_absolute_grants(box_paths)
         try:
             with _TrustedFile(path, trusted_root) as file:
-                if file.is_visible_through((*box_paths, *netbox.SYSTEM_READ_ONLY)):
+                if file.is_visible_through(box_paths):
                     raise HarnessRefusal("broker_secret_visible_in_box")
                 if not stat.S_ISREG(file.info.st_mode):
                     raise HarnessRefusal("not_a_regular_file")
