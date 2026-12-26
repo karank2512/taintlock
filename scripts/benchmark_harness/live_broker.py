@@ -62,6 +62,8 @@ PROXY_VARIABLES = {
 MAX_CONNECTIONS = 32
 # How long, and for how many bytes, a refused worker may go on sending before the close.
 LINGER_SECONDS, LINGER_BYTES = 0.5, 1024 * 1024
+# The part of a reply that is handed to the kernel together with the last check.
+FIRST_WRITE_BYTES = 16 * 1024
 
 MAX_CALLS, MAX_TOKENS, MAX_SECONDS = 1_000_000, 2**31 - 1, 86400
 
@@ -73,11 +75,17 @@ _SECRET = re.compile(rb"[A-Za-z0-9._~+/=-]{16,512}")
 # Status line, headers and chunk framing, on top of the body limit.
 _FRAMING_ALLOWANCE = 64 * 1024
 
-# Where a request ended, and the ledger entry that says so.
+# Where a refused request ended, and the ledger entry that says so.
 _LEDGER_KINDS = {
     "denied": "broker_deny", "cancelled": "broker_cancel",
     "upstream_errors": "broker_upstream_error", "withheld": "broker_withheld",
 }
+# Every request ends in exactly one of these.
+OUTCOMES = (*_LEDGER_KINDS, "delivered_writes", "internal_errors")
+# These say what else happened on the way and never decide the outcome.
+_OTHER_COUNTERS = ("requests", "admitted", "dial_attempts", "worker_write_errors",
+                   "audit_failures")
+_FAILED = 500, {"error": {"type": "broker_error"}}
 
 
 class _Refused(Exception):
@@ -94,7 +102,7 @@ class _Refused(Exception):
 
 
 class _AuditFailed(Exception):
-    """A ledger entry could not be written. The budget is latched already."""
+    """A ledger entry could not be written. That is counted, and the budget latched, already."""
 
 
 # --------------------------------------------------------------------------
@@ -389,10 +397,13 @@ class Budget:
         self._lock = threading.Lock()
         self._ends = time.monotonic() + caps.max_wall_seconds
         self._latched = None
+        self._audit_failures = 0
         self._call_ids = self._brokers = self._calls = 0
         self._closed = set()
         # call_id to (ticket, phase), from the reservation to the end of the call.
         self._live = {}
+        # call_id to the ticket of a settled call whose reply may be delivered, once.
+        self._settled = {}
         # Every call_id that ever had a ticket. None gets a second one.
         self._ticketed = set()
         self._used = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -503,9 +514,18 @@ class Budget:
             self._require_open(ticket.broker, ticket.deadline)
             self._live[ticket.call_id] = (ticket, DIALING if dial_only else SENDING)
 
-    def require_deliverable(self, ticket):
+    def commit_delivery(self, ticket, first_write):
+        """Run first_write, or refuse if the reply of this settled call has to be withheld.
+
+        latch() and close_broker() come before the first bytes of a reply or after them, never
+        in between. first_write must not block, because everything else waits for it.
+        """
         with self._lock:
+            if type(ticket) is not Ticket or self._settled.get(ticket.call_id) is not ticket:
+                raise HarnessRefusal("ticket_invalid_state")
+            del self._settled[ticket.call_id]
             self._require_open(ticket.broker, ticket.deadline)
+            return first_write()
 
     def settle(self, ticket, usage):
         """End a sent call with the reported usage.
@@ -526,7 +546,9 @@ class Budget:
             )
             for name, count in usage.items():
                 self._used[name] += count
-            if not consistent:
+            if consistent:
+                self._settled[ticket.call_id] = ticket
+            else:
                 self._latched = self._latched or "usage_inconsistent"
             return dict(self._used), consistent
 
@@ -548,6 +570,12 @@ class Budget:
         with self._lock:
             self._latched = self._latched or reason
 
+    def audit_failed(self):
+        """Counted apart from the latch, which keeps the first reason only."""
+        with self._lock:
+            self._audit_failures += 1
+            self._latched = self._latched or "audit_write_failed"
+
     def _end(self, ticket):
         """Give back what a live ticket reserved."""
         del self._live[ticket.call_id]
@@ -558,7 +586,7 @@ class Budget:
     def snapshot(self):
         with self._lock:
             return dict(self._used, calls=self._calls, in_flight=len(self._live),
-                        latched=self._latched)
+                        latched=self._latched, audit_failures=self._audit_failures)
 
 
 def read_usage(vendor, reply):
@@ -607,9 +635,13 @@ class _Admission:
                                  daemon=True).start()
                 return
             except RuntimeError:
-                self.broker._leave(request)
-        self.broker._turn_away(request, accepted)
-        self.shutdown_request(request)
+                pass
+        # No thread for it. It counts as active until its refusal is written down and sent.
+        try:
+            self.broker._turn_away(request, accepted)
+            self.shutdown_request(request)
+        finally:
+            self.broker._leave(request)
 
     def process_request_thread(self, request, accepted):
         try:
@@ -622,15 +654,9 @@ class _Admission:
         return
 
 
-def _write(connection, data, deadline, may_be_late):
-    """Send a whole reply before the deadline.
-
-    A short fixed error may still go out after it, if that needs no waiting.
-    """
-    remaining = deadline - time.monotonic()
-    if remaining <= 0 and not may_be_late:
-        raise TimeoutError
-    connection.settimeout(max(remaining, 0))
+def _write_error(connection, data, deadline):
+    """Send a short fixed error, after the deadline only if that needs no waiting."""
+    connection.settimeout(max(deadline - time.monotonic(), 0))
     connection.sendall(data)
 
 
@@ -653,10 +679,11 @@ class _Connection(common.QuietHandler):
         if self.stream.started():
             self.broker._handle(self)
 
-    def deliver(self, status, reply, may_be_late):
-        """Format a reply, which only collects it in wfile, and send it in one piece."""
+    def render(self, status, reply):
+        """The bytes of a reply. Sends nothing, because the base class writes to wfile."""
+        self.wfile = io.BytesIO()
         self.reply(status, reply, close=True)
-        _write(self.connection, self.wfile.getvalue(), self.deadline, may_be_late)
+        return self.wfile.getvalue()
 
     def finish(self):
         """Close in a way that lets a worker that is still sending read its answer."""
@@ -730,17 +757,16 @@ class LiveBroker:
         self.budget = caps if self._shares_budget else Budget(caps)
         self._context = tls_context(ca_file)
         self.ledger = ledger
-        # Every request adds one to exactly one of denied, admitted and, if it fails before
-        # either, internal_errors. Every admitted one then ends in one of cancelled (nothing
-        # was sent), upstream_errors, withheld (complete, but not to be delivered),
-        # delivered_writes, worker_write_errors or internal_errors. worker_write_errors also
-        # counts error replies that could not be written.
-        self.counters = dict.fromkeys((
-            "denied", "admitted", "dial_attempts", "cancelled", "upstream_errors", "withheld",
-            "delivered_writes", "worker_write_errors", "internal_errors"), 0)
+        # requests is the sum of all OUTCOMES. denied means refused before a call was reserved,
+        # cancelled that nothing was sent upstream, withheld that a complete reply did not
+        # reach the kernel as a whole. The other counters overlap with these.
+        self.counters = dict.fromkeys((*OUTCOMES, *_OTHER_COUNTERS), 0)
+        # How often each fixed reason came up, also those that decided no outcome.
         self.reasons = {}
         self._lock = threading.Condition()
-        self._connections = set()
+        # The connections with a thread, and the ones that are being turned away.
+        self._connections, self._turning_away = set(), set()
+        self._shutdown_incomplete = False
         self._broker = self.budget.add_broker()
         try:
             self._record("broker_start", {}, policy_sha256=self.policy.sha256(),
@@ -754,14 +780,23 @@ class LiveBroker:
             type("Admission", (_Admission,), {"broker": self}))
         self.endpoint = self._service.endpoint
 
-    def close(self):
-        """Start no more calls, let the ones that were sent settle, then return.
+    def close(self, timeout=None):
+        """Start no more calls and let the ones that were sent settle.
 
-        On a shared budget the other brokers go on.
+        Returns once every handler has finished and written its last ledger entry. If that
+        takes longer than timeout seconds, it raises HarnessRefusal("shutdown_incomplete") and
+        latches the budget. Handlers then still need the ledger, so keep it open until another
+        close() returns. After a clean close, other brokers on a shared budget go on.
         """
+        if timeout is None:
+            timeout = self.budget.caps.request_timeout_seconds + 5
+        deadline = time.monotonic() + timeout
         self.budget.close_broker(
             self._broker, None if self._shares_budget else "broker_closed")
-        self._service.close()
+        # In a thread, because the accept loop may be busy with a connection it turns away.
+        stopping = threading.Thread(target=self._service.close, daemon=True)
+        stopping.start()
+        stopping.join(max(timeout, 0))
         with self._lock:
             for connection in self._connections:
                 try:
@@ -769,17 +804,29 @@ class LiveBroker:
                     connection.shutdown(socket.SHUT_RD)
                 except OSError:
                     pass
-        if not self.wait_idle(self.budget.caps.request_timeout_seconds + 5):
+        idle = self.wait_idle(max(deadline - time.monotonic(), 0))
+        incomplete = stopping.is_alive() or not idle
+        with self._lock:
+            # Kept apart from the latch, which may hold an earlier reason.
+            self._shutdown_incomplete = incomplete
+        if incomplete:
             self.budget.latch("shutdown_incomplete")
+            raise HarnessRefusal("shutdown_incomplete")
 
     def wait_idle(self, timeout):
-        """Wait until every connection is finished. The counters are final only then."""
+        """Wait until every accepted connection is finished, also those turned away.
+
+        Returns whether that happened. The counters are final only then.
+        """
         with self._lock:
-            return self._lock.wait_for(lambda: not self._connections, timeout)
+            return self._lock.wait_for(
+                lambda: not self._connections and not self._turning_away, timeout)
 
     def snapshot(self):
         with self._lock:
-            counters = dict(self.counters, reasons=dict(self.reasons))
+            counters = dict(self.counters, reasons=dict(self.reasons),
+                            audit_failed=self.counters["audit_failures"] > 0,
+                            shutdown_incomplete=self._shutdown_incomplete)
         return dict(counters, budget=self.budget.snapshot())
 
     def _count(self, name, reason=None):
@@ -793,7 +840,8 @@ class LiveBroker:
         try:
             self.ledger.append(kind, **{**facts, **more})
         except Exception:  # noqa: BLE001 - whatever it was, the entry is missing
-            self.budget.latch("audit_write_failed")
+            self.budget.audit_failed()
+            self._count("audit_failures", "audit_write_failed")
             raise _AuditFailed from None
 
     def _require_clean_environment(self):
@@ -803,26 +851,34 @@ class LiveBroker:
     # ---- worker side ----
 
     def _enter(self, connection):
+        """Whether this connection may have a thread. Either way it is active until _leave()."""
         with self._lock:
-            if len(self._connections) >= MAX_CONNECTIONS:
-                return False
-            self._connections.add(connection)
-            return True
+            free = len(self._connections) < MAX_CONNECTIONS
+            (self._connections if free else self._turning_away).add(connection)
+            return free
 
     def _leave(self, connection):
         with self._lock:
             self._connections.discard(connection)
+            self._turning_away.discard(connection)
             self._lock.notify_all()
+
+    def _new_request(self):
+        """Count a request. Returns the facts for its ledger entries."""
+        self._count("requests")
+        return {"call_id": self.budget.next_call_id()}
 
     def _turn_away(self, connection, accepted):
         """Answer a connection there is no thread for. Never waits for the worker."""
-        facts = {"call_id": self.budget.next_call_id()}
-        _, status, answer = self._outcome(facts, self._refuse_busy)
+        facts = self._new_request()
+        status, answer = self._outcome(facts, self._refuse_busy)
         body = common.canonical(answer).encode()
         head = "HTTP/1.1 %d Refused\r\nContent-Type: application/json\r\n" \
             "Content-Length: %d\r\nConnection: close\r\n\r\n" % (status, len(body))
-        self._send(facts, status, lambda: _write(
-            connection, head.encode("ascii") + body, accepted, may_be_late=True))
+        try:
+            _write_error(connection, head.encode("ascii") + body, accepted)
+        except OSError:
+            self._write_failed(facts, status)
 
     @staticmethod
     def _refuse_busy():
@@ -833,48 +889,87 @@ class LiveBroker:
         raise _Refused(status, kind, reason)
 
     def _handle(self, connection):
-        facts = {"call_id": self.budget.next_call_id()}
-        success, status, reply = self._outcome(facts, lambda: self._serve(connection, facts))
-        self._send(facts, status,
-                   lambda: connection.deliver(status, reply, may_be_late=not success), success)
+        facts = self._new_request()
+        self._send(connection, facts,
+                   *self._outcome(facts, lambda: self._serve(connection, facts)))
 
     def _outcome(self, facts, work):
-        """Run work and return (success, status, reply). No reply quotes an exception."""
-        try:
-            try:
-                return True, 200, work()
-            except _Refused as refusal:
-                self._count(refusal.outcome, refusal.reason)
-                self._record(_LEDGER_KINDS[refusal.outcome], facts, reason=refusal.reason)
-                return False, refusal.status, {"error": refusal.answer}
-        except _AuditFailed:
-            self._count("internal_errors", "audit_write_failed")
-        except Exception:  # noqa: BLE001 - its text could hold request data
-            self.budget.latch("internal_error")
-            self._count("internal_errors", "internal_error")
-            try:
-                self._record("broker_internal_error", facts, reason="internal_error")
-            except _AuditFailed:
-                pass
-        return False, 500, {"error": {"type": "broker_error"}}
+        """Run work and return 200 and its result, or the status and body of an error.
 
-    def _send(self, facts, status, write, success=False):
-        """Write a reply. Success means that the kernel took it, not that it was read."""
+        An error is the outcome of the request. It is counted once, here, and stays the outcome
+        when it cannot be written down. No answer quotes an exception.
+        """
         try:
-            write()
+            return 200, work()
+        except _Refused as refusal:
+            kind, reason = _LEDGER_KINDS[refusal.outcome], refusal.reason
+            answer = refusal.status, {"error": refusal.answer}
+            self._count(refusal.outcome, reason)
+        except _AuditFailed:
+            # An entry the call depends on, so this is what ended it.
+            self._count("internal_errors")
+            return _FAILED
+        except Exception:  # noqa: BLE001 - its text could hold request data
+            kind, reason, answer = "broker_internal_error", "internal_error", _FAILED
+            self.budget.latch(reason)
+            self._count("internal_errors", reason)
+        try:
+            self._record(kind, facts, reason=reason)
+        except _AuditFailed:
+            return _FAILED
+        return answer
+
+    def _send(self, connection, facts, status, reply):
+        """Answer the worker. With 200, reply is what _serve() returned, not yet delivered."""
+        if status == 200:
+            status, reply = self._outcome(
+                facts, lambda: self._deliver(connection, facts, *reply))
+            if status == 200:
+                return
+        try:
+            _write_error(connection.connection, connection.render(status, reply),
+                         connection.deadline)
         except OSError:
-            self._count("worker_write_errors", "worker_write_failed")
-            try:
-                self._record("broker_write_error", facts, reply_status=status,
-                             reason="worker_write_failed")
-            except _AuditFailed:
-                pass
+            self._write_failed(facts, status)
+
+    def _deliver(self, connection, facts, ticket, data):
+        """Write a complete reply, unless a latch, a close or the deadline came first.
+
+        The bytes are ready before that is decided, and the first of them go to the kernel in
+        the same step. From then on the rest follows, and only the deadline cuts it off.
+        """
+        sock = connection.connection
+        try:
+            message = memoryview(connection.render(200, data))
+            sock.settimeout(0)
+            sent = self.budget.commit_delivery(
+                ticket, lambda: sock.send(message[:FIRST_WRITE_BYTES]))
+            if sent < len(message):
+                sock.settimeout(broker_http.left(ticket.deadline))
+                sock.sendall(message[sent:])
+        except _Refused as refusal:
+            refusal.outcome = "withheld"
+            raise
+        except OSError:
+            # Part of the reply may be out, so no other answer can follow.
+            self._count("withheld")
+            self._write_failed(facts, 200)
         else:
-            if success:
-                self._count("delivered_writes")
+            # The kernel took it. That does not mean that the worker read it.
+            self._count("delivered_writes")
+
+    def _write_failed(self, facts, status):
+        """Note that the worker did not get its answer. The outcome was counted before."""
+        self._count("worker_write_errors", "worker_write_failed")
+        try:
+            self._record("broker_write_error", facts, reply_status=status,
+                         reason="worker_write_failed")
+        except _AuditFailed:
+            # Counted and latched, and there is nobody left to tell.
+            pass
 
     def _serve(self, connection, facts):
-        """Check one request and make the call. Returns the body of a 200 reply."""
+        """Check one request and make the call. Returns its ticket and the body of the reply."""
         stream = connection.stream
         try:
             method, target, headers = broker_http.read_request(stream)
@@ -912,7 +1007,7 @@ class LiveBroker:
             self._refuse(refusal.codes[0])
         ticket = self.budget.reserve(
             size, limit, facts["call_id"], self._broker, connection.deadline)
-        return self._call(ticket, facts, forward, body)
+        return ticket, self._call(ticket, facts, forward, body)
 
     def _check_head(self, method, target, headers, facts):
         """Apply the policy to everything but the body. Returns the headers to forward."""
@@ -1009,11 +1104,6 @@ class LiveBroker:
                     status if status >= 400 else 502, "upstream_error", "upstream_non_200",
                     "upstream_errors", {"type": "upstream_error", "status": status})
             self._settle(ticket, facts, data)
-            try:
-                self.budget.require_deliverable(ticket)
-            except _Refused as refusal:
-                refusal.outcome = "withheld"
-                raise
             return data
         finally:
             self.budget.abandon(ticket, unless_ended=True)

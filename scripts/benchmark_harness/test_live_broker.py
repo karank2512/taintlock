@@ -279,7 +279,17 @@ class BrokerCase(unittest.TestCase):
     def counts(self, broker):
         """The counters after every handler has finished."""
         self.assertTrue(broker.wait_idle(10))
-        return broker.snapshot()
+        seen = broker.snapshot()
+        # Whatever a test does, each request has one outcome, and admitted ones are not denied.
+        self.assertEqual(sum(seen[name] for name in live_broker.OUTCOMES), seen["requests"])
+        early = seen["requests"] - seen["denied"] - seen["admitted"]
+        self.assertTrue(0 <= early <= seen["internal_errors"], seen)
+        self.assertEqual(seen["audit_failed"], seen["audit_failures"] > 0)
+        return seen
+
+    def outcomes(self, broker):
+        seen = self.counts(broker)
+        return {name: seen[name] for name in live_broker.OUTCOMES if seen[name]}
 
     def events(self, broker):
         """Kind, call and reason of each ledger entry after the start."""
@@ -296,6 +306,18 @@ class BrokerCase(unittest.TestCase):
                 left.remove(kind)
                 raise error
             return append(kind, **fields)
+
+        return mock.patch.object(broker.ledger, "append", failing)
+
+    def fail_sync(self, broker, kind):
+        """Make the real sync of entries of this kind fail, so the ledger itself notices."""
+        append = broker.ledger.append
+
+        def failing(name, **fields):
+            if name != kind:
+                return append(name, **fields)
+            with mock.patch.object(common.os, "fsync", side_effect=OSError):
+                return append(name, **fields)
 
         return mock.patch.object(broker.ledger, "append", failing)
 
@@ -1459,7 +1481,7 @@ class CapTests(BrokerCase):
         seen = self.counts(broker)
         self.assertEqual((seen["admitted"], seen["denied"], seen["delivered_writes"]), (3, 14, 3))
         self.assertEqual(seen["budget"], {
-            "calls": 3, "in_flight": 0, "latched": None,
+            "calls": 3, "in_flight": 0, "latched": None, "audit_failures": 0,
             "input_tokens": 9, "output_tokens": 6, "total_tokens": 15})
 
     def test_request_bytes(self):
@@ -1815,7 +1837,7 @@ class CapTests(BrokerCase):
         budget.abandon(ticket, unless_ended=True)
         budget.abandon(budget.reserve(3, 2))
         self.assertEqual(budget.snapshot(), {**usage, "calls": 2, "in_flight": 0,
-                                             "latched": None})
+                                             "latched": None, "audit_failures": 0})
         self.assertEqual(set(budget._reserved.values()), {0})
         # Once bytes may have been sent, an end without usage latches.
         ticket = budget.reserve(3, 2)
@@ -1827,7 +1849,8 @@ class CapTests(BrokerCase):
     def assert_not_a_live_ticket(self, budget, ticket):
         """No step takes this ticket, and trying changes nothing."""
         def state():
-            return budget.snapshot(), dict(budget._reserved), dict(budget._live)
+            return (budget.snapshot(), dict(budget._reserved), dict(budget._live),
+                    dict(budget._settled))
 
         before = state()
         usage = live_broker.read_usage("claude", {"usage": USAGE})
@@ -1862,8 +1885,20 @@ class CapTests(BrokerCase):
         for wrong in (None, {}, {**usage, "input_tokens": -1}, {**usage, "total_tokens": True},
                       {**usage, "calls": 1}, {"input_tokens": 1}):
             self.assertEqual(codes_of(budget.settle, ticket, wrong), ["usage_invalid"])
+        write = mock.Mock(return_value=7)
+        self.assertEqual(codes_of(budget.commit_delivery, ticket, write),
+                         ["ticket_invalid_state"])
         budget.settle(ticket, usage)
         self.assertEqual(set(budget._reserved.values()), {0})
+        # Only a settled call has a reply to deliver, and only once.
+        for wrong in (foreign, dataclasses.replace(ticket), None):
+            self.assertEqual(codes_of(budget.commit_delivery, wrong, write),
+                             ["ticket_invalid_state"])
+        write.assert_not_called()
+        self.assertEqual(budget.commit_delivery(ticket, write), 7)
+        self.assertEqual(codes_of(budget.commit_delivery, ticket, write),
+                         ["ticket_invalid_state"])
+        write.assert_called_once_with()
         self.assertEqual((budget.snapshot()["total_tokens"], budget.snapshot()["latched"]),
                          (5, None))
 
@@ -1979,6 +2014,48 @@ class DeadlineTests(BrokerCase):
                 ("broker_deny", n, "too_many_connections") for n in range(1, 5)])
             self.assertEqual(self.call(broker)[0], 200)
 
+    def test_a_connection_that_is_turned_away_is_not_idle(self):
+        reached, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        with mock.patch.object(live_broker, "MAX_CONNECTIONS", 1):
+            broker = self.broker(self.upstream())
+            append = broker.ledger.append
+
+            def held(kind, **fields):
+                reached.set()
+                resume.wait(10)
+                return append(kind, **fields)
+
+            idle = common.dial(broker.endpoint)
+            deadline = time.monotonic() + 5
+            while not broker._connections and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with mock.patch.object(broker.ledger, "append", held), \
+                    common.dial(broker.endpoint) as extra:
+                self.assertTrue(reached.wait(10))
+                idle.close()
+                self.assertFalse(broker.wait_idle(0.5))
+                self.assertEqual((len(broker._connections), len(broker.ledger.entries())), (0, 1))
+                # The accept loop is held up as well, and close() still keeps to its time.
+                started = time.monotonic()
+                self.assertEqual(codes_of(broker.close, timeout=0.2), ["shutdown_incomplete"])
+                self.assertLess(time.monotonic() - started, 2)
+                resume.set()
+                self.assertTrue(broker.wait_idle(10))
+                self.assertTrue(extra.recv(4096).startswith(b"HTTP/1.1 503 "))
+            self.assertEqual(self.events(broker), [("broker_deny", 1, "too_many_connections")])
+            self.assertEqual(self.outcomes(broker), {"denied": 1})
+            broker.close()
+            self.assertFalse(broker.snapshot()["shutdown_incomplete"])
+
+    def test_a_connection_without_a_thread_is_turned_away(self):
+        broker = self.broker(self.upstream())
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with common.dial(broker.endpoint) as sock:
+                self.assertTrue(sock.recv(4096).startswith(b"HTTP/1.1 503 "))
+            self.assertEqual(self.outcomes(broker), {"denied": 1})
+        self.assertEqual(self.call(broker)[0], 200)
+
     def slow_ledger(self, broker, kind, seconds):
         append = broker.ledger.append
 
@@ -2026,7 +2103,7 @@ class DeadlineTests(BrokerCase):
             started = time.monotonic()
             seen = self.counts(broker)
             self.assertLess(time.monotonic() - started, 4)
-        self.assertEqual((seen["delivered_writes"], seen["worker_write_errors"]), (0, 1))
+        self.assertEqual((seen["withheld"], seen["worker_write_errors"]), (1, 1))
         self.assertEqual(self.events(broker)[-1],
                          ("broker_write_error", 1, "worker_write_failed"))
 
@@ -2136,6 +2213,163 @@ class OrderTests(BrokerCase):
         worker.join(10)
         self.assertEqual(results, [self.cancelled("broker_closed")])
 
+    def start_closing(self, broker, failures, **options):
+        """Close in a thread. Returns it once no call of this broker may start any more."""
+        thread = threading.Thread(
+            target=lambda: failures.extend(codes_of(broker.close, **options)))
+        thread.start()
+        deadline = time.monotonic() + 5
+        while broker._broker not in broker.budget._closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return thread
+
+    def assert_withheld(self, broker, reason, latched):
+        """The one call was paid for, written down and not delivered."""
+        seen = self.counts(broker)
+        self.assertEqual(self.outcomes(broker), {"withheld": 1})
+        self.assertEqual((seen["admitted"], seen["worker_write_errors"], seen["audit_failures"],
+                          seen["shutdown_incomplete"]), (1, 0, 0, False))
+        self.assertEqual((seen["budget"]["in_flight"], seen["budget"]["latched"]), (0, latched))
+        self.assertEqual([(kind, why) for kind, _, why in self.events(broker)], [
+            ("broker_allow", None), ("broker_usage", None), ("broker_withheld", reason)])
+
+    def test_a_latch_before_the_first_write_withholds_the_reply(self):
+        # On a shared budget the latch comes from another broker.
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                budget = live_broker.Budget(CAPS)
+                first = self.broker(self.upstream(), limits=budget if shared else CAPS)
+                second = self.broker(self.upstream((200, {}, b"{}")), limits=budget)
+
+                def latch():
+                    if shared:
+                        self.refused(second, 502, "upstream_error", "usage_missing_or_invalid")
+                    else:
+                        first.budget.latch("usage_missing_or_invalid")
+
+                self.assertEqual(self.held(first, "_send", latch),
+                                 self.cancelled("budget_latched"))
+                self.assert_withheld(first, "budget_latched", "usage_missing_or_invalid")
+
+    def test_a_close_before_the_first_write_withholds_the_reply(self):
+        # Paused after the settlement, and before it.
+        for stage in ("_send", "_settle"):
+            for shared in (False, True):
+                with self.subTest(stage=stage, shared=shared):
+                    budget = live_broker.Budget(CAPS)
+                    first = self.broker(self.upstream(), limits=budget if shared else CAPS)
+                    second = self.broker(self.upstream(), limits=budget)
+                    failures, closing = [], []
+
+                    def close():
+                        closing.append(self.start_closing(first, failures))
+                        closing[0].join(0.3)
+                        self.assertTrue(closing[0].is_alive())
+
+                    self.assertEqual(self.held(first, stage, close),
+                                     self.cancelled("broker_closed"))
+                    closing[0].join(10)
+                    self.assertFalse(closing[0].is_alive())
+                    self.assertEqual(failures, [])
+                    self.assertEqual(first.snapshot()["budget"]["total_tokens"], 5)
+                    self.assert_withheld(first, "broker_closed",
+                                         None if shared else "broker_closed")
+                    # An ordinary close of one broker does not concern the other.
+                    self.assertEqual(self.call(second)[0], 200)
+
+    def test_a_close_that_cannot_wait_long_enough_says_so(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                budget = live_broker.Budget(CAPS)
+                first = self.broker(self.upstream(), limits=budget if shared else CAPS)
+                second = self.broker(self.upstream(), limits=budget)
+                latched = "shutdown_incomplete" if shared else "broker_closed"
+
+                def close():
+                    self.assertEqual(codes_of(first.close, timeout=0.2), ["shutdown_incomplete"])
+                    seen = first.snapshot()
+                    self.assertIs(seen["shutdown_incomplete"], True)
+                    self.assertEqual((seen["budget"]["in_flight"], seen["budget"]["latched"]),
+                                     (1, latched))
+                    self.assertFalse(first.wait_idle(0))
+
+                status, reply = self.held(first, "_settle", close)
+                self.assertEqual((status, reply["error"]["reason"]), (403, "broker_closed"))
+                # The settlement was late, not lost, and a repeated close is a clean one.
+                first.close()
+                self.assertEqual(first.snapshot()["budget"]["total_tokens"], 5)
+                self.assert_withheld(first, "broker_closed", latched)
+                if shared:
+                    self.refused(second, 403, "budget", "budget_latched")
+
+    def test_the_last_check_comes_after_the_reply_is_formatted(self):
+        broker = self.broker(self.upstream())
+        render = live_broker._Connection.render
+
+        def latch_after(connection, status, reply):
+            data = render(connection, status, reply)
+            if status == 200:
+                broker.budget.latch("usage_unknown")
+            return data
+
+        with mock.patch.object(live_broker._Connection, "render", latch_after):
+            self.assertEqual(self.call(broker), self.cancelled("budget_latched"))
+        self.assert_withheld(broker, "budget_latched", "usage_unknown")
+
+    def test_a_reply_whose_first_bytes_are_out_is_completed(self):
+        text = "x" * (4 * live_broker.FIRST_WRITE_BYTES)
+        broker = self.broker(self.upstream(ok(text=text)),
+                             limits=caps(max_response_bytes=200000))
+        commit = broker.budget.commit_delivery
+
+        def latch_after(ticket, first_write):
+            sent = commit(ticket, first_write)
+            self.assertLessEqual(sent, live_broker.FIRST_WRITE_BYTES)
+            broker.budget.latch("usage_unknown")
+            return sent
+
+        with mock.patch.object(broker.budget, "commit_delivery", latch_after):
+            self.assertEqual(self.call(broker), (200, {"text": text, "usage": USAGE}))
+        self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
+        self.refused(broker, 403, "budget", "budget_latched")
+
+    def test_no_latch_or_close_fits_between_the_check_and_the_first_write(self):
+        for name in ("latch", "close_broker"):
+            budget = live_broker.Budget(CAPS)
+            ticket = budget.reserve(3, 2)
+            budget.begin_send(ticket)
+            budget.settle(ticket, live_broker.read_usage("claude", {"usage": USAGE}))
+            other = threading.Thread(target=getattr(budget, name), args=(1,))
+
+            def first_write():
+                other.start()
+                other.join(0.2)
+                return other.is_alive()
+
+            self.assertTrue(budget.commit_delivery(ticket, first_write))
+            other.join(10)
+            self.assertFalse(other.is_alive())
+
+    def test_a_latch_after_the_authorization_does_not_undo_it(self):
+        # Allowed to dial: the connection is made, and nothing is sent. Allowed to send: the
+        # request goes out, is paid for, and its reply is withheld.
+        for dial_only, requests, outcome in ((True, 0, "cancelled"), (False, 1, "withheld")):
+            with self.subTest(dial_only=dial_only):
+                upstream = self.upstream()
+                broker = self.broker(upstream)
+                begin = broker.budget.begin_send
+
+                def latch_after(ticket, **options):
+                    begin(ticket, **options)
+                    if options.get("dial_only", False) is dial_only:
+                        broker.budget.latch("usage_unknown")
+
+                with mock.patch.object(broker.budget, "begin_send", latch_after):
+                    self.assertEqual(self.call(broker), self.cancelled("budget_latched"))
+                self.assertEqual((self.outcomes(broker), broker.snapshot()["dial_attempts"]),
+                                 ({outcome: 1}, 1))
+                self.assertEqual(len(upstream.requests), requests)
+
     def test_a_latch_also_withholds_calls_that_are_still_open(self):
         broker = self.broker(self.upstream())
         self.assertEqual(
@@ -2149,13 +2383,15 @@ class EvidenceTests(BrokerCase):
     FAILED = 500, {"error": {"type": "broker_error"}}
 
     def test_a_missing_entry_stops_every_later_call(self):
-        # The stage, the reply that leads to it, the request, and what was spent.
-        for kind, reply, request, dials, spent in (
-            ("broker_allow", ok(), {}, 0, 0),
-            ("broker_usage", ok(), {}, 1, 5),
-            ("broker_deny", ok(), {"method": "GET"}, 0, 0),
-            ("broker_upstream_error", (500, {}, b"{}"), {}, 1, 0),
-            ("broker_upstream_error", ok({"input_tokens": 1, "output_tokens": 17}), {}, 1, 18),
+        # The stage, the reply that leads to it, the request, what was spent and the outcome.
+        # A call that had an outcome keeps it when that cannot be written down.
+        for kind, reply, request, dials, spent, outcome in (
+            ("broker_allow", ok(), {}, 0, 0, "internal_errors"),
+            ("broker_usage", ok(), {}, 1, 5, "internal_errors"),
+            ("broker_deny", ok(), {"method": "GET"}, 0, 0, "denied"),
+            ("broker_upstream_error", (500, {}, b"{}"), {}, 1, 0, "upstream_errors"),
+            ("broker_upstream_error", ok({"input_tokens": 1, "output_tokens": 17}), {}, 1, 18,
+             "upstream_errors"),
         ):
             for error in (OSError, HarnessRefusal("ledger_short_write"), RuntimeError):
                 with self.subTest(kind=kind, error=error):
@@ -2171,7 +2407,9 @@ class EvidenceTests(BrokerCase):
                     self.assertEqual((budget["in_flight"], budget["total_tokens"]), (0, spent))
                     self.assertEqual(set(broker.budget._reserved.values()), {0})
                     self.assertEqual(seen["reasons"]["audit_write_failed"], 1)
-                    self.assertEqual((seen["internal_errors"], seen["delivered_writes"]), (1, 0))
+                    self.assertEqual(self.outcomes(broker), {outcome: 1})
+                    self.assertEqual((seen["audit_failed"], seen["audit_failures"],
+                                      budget["audit_failures"]), (True, 1, 1))
                     upstream.reply = ok()
                     self.refused(broker, 403, "budget", "budget_latched")
                     self.assertEqual(upstream.dials, dials)
@@ -2203,6 +2441,77 @@ class EvidenceTests(BrokerCase):
                 self.assertEqual(upstream.dials, 0)
                 self.assertEqual(codes_of(broker.ledger.append, "x"),
                                  ["ledger_write_failed_before"])
+
+    def test_a_request_with_several_faults_has_one_outcome(self):
+        failed = (503, {}, b"")
+        get, internal = {"method": "GET"}, mock.Mock(side_effect=KeyError)
+        # The reply, the request, whether the worker is gone, the entry whose sync fails, then
+        # the outcome, the latch, and how many write errors and audit failures were counted.
+        for name, reply, request, gone, kind, outcome, latched, errors, gaps in (
+            ("503, worker gone", failed, {}, True, None,
+             "upstream_errors", "upstream_non_200", 1, 0),
+            ("503, worker gone, entry about that lost", failed, {}, True, "broker_write_error",
+             "upstream_errors", "upstream_non_200", 1, 1),
+            ("503, entry lost", failed, {}, False, "broker_upstream_error",
+             "upstream_errors", "upstream_non_200", 0, 1),
+            ("503, entry lost, worker gone", failed, {}, True, "broker_upstream_error",
+             "upstream_errors", "upstream_non_200", 1, 2),
+            ("denied, entry lost", ok(), get, False, "broker_deny",
+             "denied", "audit_write_failed", 0, 1),
+            ("denied, entry lost, worker gone", ok(), get, True, "broker_deny",
+             "denied", "audit_write_failed", 1, 2),
+            ("200, worker gone", ok(), {}, True, None, "withheld", None, 1, 0),
+            ("200, worker gone, entry about that lost", ok(), {}, True, "broker_write_error",
+             "withheld", "audit_write_failed", 1, 1),
+            ("200, settlement lost, worker gone", ok(), {}, True, "broker_usage",
+             "internal_errors", "audit_write_failed", 1, 2),
+            ("internal error before admission", ok(), internal, False, None,
+             "internal_errors", "internal_error", 0, 0),
+            ("internal error, entry lost", ok(), internal, False, "broker_internal_error",
+             "internal_errors", "internal_error", 0, 1),
+        ):
+            with self.subTest(name=name):
+                broker = self.broker(self.upstream(reply))
+                body = body_for("claude")
+                data = self.head(broker, length=len(body)) + body
+                if request is get:
+                    data = data.replace(b"POST", b"GET", 1)
+                with self.fail_sync(broker, kind), \
+                        mock.patch.object(live_broker._Connection, "render", side_effect=(
+                            BrokenPipeError if gone else live_broker._Connection.render),
+                            autospec=True), \
+                        mock.patch.object(broker, "_check_body", (
+                            internal if request is internal else broker._check_body)):
+                    answer = self.raw(broker, data)
+                    self.assertEqual(self.outcomes(broker), {outcome: 1})
+                self.assertEqual(not answer, gone)
+                if gaps and not gone:
+                    self.assertTrue(answer.startswith(b"HTTP/1.1 500 "), answer)
+                seen = self.counts(broker)
+                self.assertEqual((seen["requests"], seen["worker_write_errors"],
+                                  seen["audit_failures"], seen["budget"]["audit_failures"]),
+                                 (1, errors, gaps, gaps))
+                self.assertEqual(seen["admitted"], int(request == {}))
+                self.assertEqual(seen["reasons"].get("audit_write_failed", 0), gaps)
+                # The first reason stays, whatever else went wrong.
+                self.assertEqual(seen["budget"]["latched"], latched)
+                self.assertEqual(codes_of(broker.ledger.append, "x"),
+                                 ["ledger_write_failed_before"] if gaps else [])
+
+    def test_a_withheld_reply_whose_entry_is_lost_stays_withheld(self):
+        broker = self.broker(self.upstream())
+        commit = broker.budget.commit_delivery
+
+        def latch_before(*arguments):
+            broker.budget.latch("usage_unknown")
+            return commit(*arguments)
+
+        with self.fail_sync(broker, "broker_withheld"), \
+                mock.patch.object(broker.budget, "commit_delivery", latch_before):
+            self.assertEqual(self.call(broker), self.FAILED)
+        seen = self.counts(broker)
+        self.assertEqual((self.outcomes(broker), seen["audit_failures"],
+                          seen["budget"]["latched"]), ({"withheld": 1}, 1, "usage_unknown"))
 
     def test_a_broker_that_cannot_record_its_start_does_not_start(self):
         ledger = self.new_ledger()
@@ -2245,8 +2554,8 @@ class EvidenceTests(BrokerCase):
             body = body_for("claude")
             self.assertEqual(self.raw(broker, self.head(broker, length=len(body)) + body), b"")
             seen = self.counts(broker)
-        self.assertEqual((seen["denied"], seen["admitted"], seen["delivered_writes"],
-                          seen["worker_write_errors"], seen["dial_attempts"]), (1, 1, 0, 2, 1))
+        self.assertEqual((seen["denied"], seen["admitted"], seen["withheld"],
+                          seen["worker_write_errors"], seen["dial_attempts"]), (1, 1, 1, 2, 1))
         self.assertEqual(seen["budget"]["total_tokens"], 5)
         self.assertEqual([kind for kind, _, _ in self.events(broker)], [
             "broker_deny", "broker_write_error", "broker_allow", "broker_usage",
@@ -2264,9 +2573,10 @@ class EvidenceTests(BrokerCase):
         reasons = seen.pop("reasons")
         seen.pop("budget")
         self.assertEqual(seen, {
-            "admitted": 3, "denied": 4, "dial_attempts": 3, "cancelled": 0,
+            "requests": 7, "admitted": 3, "denied": 4, "dial_attempts": 3, "cancelled": 0,
             "upstream_errors": 1, "withheld": 0, "delivered_writes": 2,
-            "worker_write_errors": 0, "internal_errors": 0})
+            "worker_write_errors": 0, "internal_errors": 0, "audit_failures": 0,
+            "audit_failed": False, "shutdown_incomplete": False})
         self.assertEqual(sum(reasons.values()), 5)
 
 
