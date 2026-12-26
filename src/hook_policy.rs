@@ -6,7 +6,7 @@
 //! nothing here lets it remove taint or claim that a tool is harmless. A read the vendor never
 //! reports cannot be seen here.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 use clap::ValueEnum;
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::config::{McpServerConfig, TaintSinkClass, TaintSourceClass};
+use crate::hook_adapter::HookEvent;
 use crate::lockfile::sha256_hex;
 use crate::provenance::{
     classify_tool_read, new_ref, Classification, HOOK_CHANNEL, ORPHAN_BASIS, PRETOOL_BASIS,
@@ -24,17 +25,23 @@ use crate::taint::{GateClosure, SinkAction, SinkEvaluation, SinkKind, TaintEngin
 
 /// Calls that were admitted and have no completion yet. A new call is refused at the limit.
 pub const MAX_OUTSTANDING_CALLS: usize = 4096;
-/// Finished and denied calls remembered to recognize a reused id.
-const MAX_FINISHED_CALLS: usize = 16 * 1024;
+/// Calls a session may announce in total. No call is ever forgotten, because a forgotten id could
+/// be used again unnoticed. New calls are refused once the ledger is full.
+pub const MAX_SESSION_CALLS: usize = 64 * 1024;
 const MAX_VENDOR_SESSIONS: usize = 256;
 pub const MAX_ID_BYTES: usize = 256;
+pub const REQUEST_ID_BYTES: usize = 16;
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
 
 pub const SESSION_START_EVENT: &str = "hook_session_start";
 pub const COMPLETED_EVENT: &str = "hook_tool_completed";
+pub const FAILED_EVENT: &str = "hook_tool_failed";
 pub const DENIED_EVENT: &str = "hook_tool_denied";
 pub const ORPHAN_EVENT: &str = "hook_orphan_completion";
 pub const CONFLICT_EVENT: &str = "hook_call_conflict";
+pub const VERIFIED_EVENT: &str = "hook_session_verified";
+pub const INCOMPLETE_EVENT: &str = "hook_session_incomplete";
+pub const INVALIDATED_EVENT: &str = "hook_session_invalidated";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -62,10 +69,41 @@ pub enum HookStartSource {
     Fork,
 }
 
+/// The operation a hook request asks for. An answer names it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookOp {
+    ObserveHookSessionStart,
+    ObserveHookRead,
+    ObserveHookPostTool,
+}
+
+impl HookOp {
+    pub fn event(self) -> HookEvent {
+        match self {
+            Self::ObserveHookSessionStart => HookEvent::SessionStart,
+            Self::ObserveHookRead => HookEvent::PreToolUse,
+            Self::ObserveHookPostTool => HookEvent::PostToolUse,
+        }
+    }
+}
+
+/// How the vendor says a call ended. It comes from the child tree and says nothing about which
+/// bytes were produced or delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
 /// Receipt sent for a `SessionStart` hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookSessionStart {
+    /// Fresh random value of one adapter process, which its answer must repeat.
+    pub request_id: String,
     pub vendor: HookVendor,
     /// Supervisor session the adapter believes it belongs to.
     pub session_id: String,
@@ -77,6 +115,8 @@ pub struct HookSessionStart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookToolCall {
+    /// Fresh random value of one adapter process, which its answer must repeat.
+    pub request_id: String,
     pub vendor: HookVendor,
     pub session_id: String,
     pub vendor_session: String,
@@ -90,6 +130,9 @@ pub struct HookToolCall {
     pub remote_target: bool,
     #[serde(default)]
     pub review_only: bool,
+    /// Present exactly when the tool has ended.
+    #[serde(default)]
+    pub outcome: Option<HookOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,15 +142,33 @@ pub enum HookDecision {
     Deny,
 }
 
-/// Sent only after every record of the event is in the audit log.
+/// Sent only after every record of the event is in the audit log. It repeats what identifies the
+/// request, so that an answer to another request is not taken for it. That does not authenticate
+/// the sender: every process of the session holds the same token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookAck {
+    pub request_id: String,
+    pub op: HookOp,
+    pub event: HookEvent,
     pub session_id: String,
     pub event_ref: String,
+    /// Taint state revision at the moment of the answer.
     pub taint_state_seq: u64,
+    /// Whether the session was tainted at that moment.
     pub untrusted_read: bool,
+    /// Whether this call counts as an untrusted read.
+    pub read_marked: bool,
     pub decision: HookDecision,
+}
+
+/// The whole answer to an accepted hook request. It shares no field but `status` with the answers
+/// of other operations, and neither accepts a field of the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookReply {
+    pub status: u16,
+    pub hook: HookAck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,12 +250,23 @@ struct ToolClass {
     denied: Option<&'static str>,
 }
 
-fn classify(
-    engine: &TaintEngine,
-    vendor: HookVendor,
-    name: &str,
-    enforced: bool,
-) -> Option<ToolClass> {
+/// An MCP call without an explicit policy entry. No server default applies to it. It is marked
+/// all the same, in case the vendor runs it despite the denial.
+fn unadmitted_mcp(reason: &'static str) -> ToolClass {
+    ToolClass {
+        surface: AuditSurface::Mcp,
+        untrusted: true,
+        basis: PRETOOL_BASIS,
+        policy_rule: "mcp_servers".to_string(),
+        mcp: None,
+        sink: None,
+        denied: Some(reason),
+    }
+}
+
+/// `None` for a name that is neither a known built-in tool nor an MCP tool. The answer does not
+/// depend on whether hooks are required.
+fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<ToolClass> {
     if let Some(surface) = native_read_surface(vendor, name) {
         return Some(ToolClass {
             surface,
@@ -211,22 +283,23 @@ fn classify(
         let tool = rest.strip_prefix(&server.name)?.strip_prefix("__")?;
         (!tool.is_empty()).then_some((server, tool))
     });
-    // Names that fit two configured servers identify neither.
-    let (Some((server, tool)), None) = (configured.next(), configured.next()) else {
-        let (server, tool) = rest.split_once("__")?;
-        if server.is_empty() || tool.is_empty() {
-            return None;
+    let (server, tool) = match (configured.next(), configured.next()) {
+        (Some(only), None) => only,
+        // Names that fit two configured servers identify neither.
+        (Some(_), Some(_)) => return Some(unadmitted_mcp("MCP server name is ambiguous")),
+        (None, _) => {
+            let (server, tool) = rest.split_once("__")?;
+            if server.is_empty() || tool.is_empty() {
+                return None;
+            }
+            return Some(unadmitted_mcp("MCP server is not in the policy"));
         }
-        return Some(ToolClass {
-            surface: AuditSurface::Mcp,
-            untrusted: true,
-            basis: PRETOOL_BASIS,
-            policy_rule: "mcp_servers".to_string(),
-            mcp: Some((server.to_string(), tool.to_string())),
-            sink: None,
-            denied: enforced.then_some("MCP server is not in the policy"),
-        });
     };
+    // A server's defaults describe tools nobody looked at, so they admit nothing here. That
+    // includes the exemption of a pure sink from the mark.
+    if !server.tools.contains_key(tool) {
+        return Some(unadmitted_mcp("MCP tool is not listed for its server"));
+    }
     let (class, sink) = classify_mcp_pretool(server, tool);
     let untrusted = class.is_untrusted();
     Some(ToolClass {
@@ -267,7 +340,7 @@ fn key_of(call: &HookToolCall) -> CallKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallState {
     Outstanding,
-    Completed,
+    Ended(HookOutcome),
     Denied,
 }
 
@@ -275,19 +348,21 @@ enum CallState {
 struct Call {
     vendor: HookVendor,
     tool_name: String,
-    flags: (bool, bool),
+    remote_target: bool,
+    /// Only announced before a call, so a completion cannot be compared with it.
+    review_only: bool,
     event_ref: String,
-    taint_state_seq: u64,
     untrusted: bool,
     sink: bool,
     state: CallState,
 }
 
 impl Call {
-    fn same_as(&self, call: &HookToolCall) -> bool {
+    /// Whether every field that both kinds of event carry is the same.
+    fn shares_identity(&self, call: &HookToolCall) -> bool {
         self.vendor == call.vendor
             && self.tool_name == call.tool_name
-            && self.flags == (call.remote_target, call.review_only)
+            && self.remote_target == call.remote_target
     }
 }
 
@@ -295,18 +370,23 @@ impl Call {
 #[derive(Debug, Default)]
 pub struct HookLedger {
     required: Option<HookVendor>,
+    sealed: bool,
     sessions: BTreeSet<(HookVendor, String)>,
     calls: BTreeMap<CallKey, Call>,
-    finished: VecDeque<CallKey>,
-    outstanding: usize,
+    status: HookStatus,
 }
 
 /// What the supervisor needs to judge a finished or running session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HookStatus {
     pub session_started: bool,
     /// Admitted calls without a completion. Their results may still have been used.
     pub outstanding: usize,
+    /// Calls the vendor reported as finished. Not a statement about their results.
+    pub completed: usize,
+    /// Calls the vendor reported as failed or interrupted. They are accounted for too.
+    pub failed: usize,
+    pub interrupted: usize,
 }
 
 impl HookLedger {
@@ -315,37 +395,33 @@ impl HookLedger {
     }
 
     pub(crate) fn status(&self) -> HookStatus {
-        HookStatus {
-            session_started: !self.sessions.is_empty(),
-            outstanding: self.outstanding,
-        }
+        self.status
+    }
+
+    pub(crate) fn seal(&mut self) -> HookStatus {
+        self.sealed = true;
+        self.status
     }
 
     fn insert(&mut self, key: CallKey, call: Call) {
         if call.state == CallState::Outstanding {
-            self.outstanding += 1;
-        } else {
-            self.remember_finished(key.clone());
+            self.status.outstanding += 1;
         }
         self.calls.insert(key, call);
     }
 
-    fn complete(&mut self, key: &CallKey) {
-        if let Some(call) = self.calls.get_mut(key) {
-            if call.state == CallState::Outstanding {
-                call.state = CallState::Completed;
-                self.outstanding -= 1;
-                self.remember_finished(key.clone());
-            }
-        }
-    }
-
-    fn remember_finished(&mut self, key: CallKey) {
-        self.finished.push_back(key);
-        if self.finished.len() > MAX_FINISHED_CALLS {
-            if let Some(oldest) = self.finished.pop_front() {
-                self.calls.remove(&oldest);
-            }
+    fn end(&mut self, key: &CallKey, outcome: HookOutcome) {
+        let Some(call) = self.calls.get_mut(key) else {
+            return;
+        };
+        if call.state == CallState::Outstanding {
+            call.state = CallState::Ended(outcome);
+            self.status.outstanding -= 1;
+            *match outcome {
+                HookOutcome::Completed => &mut self.status.completed,
+                HookOutcome::Failed => &mut self.status.failed,
+                HookOutcome::Interrupted => &mut self.status.interrupted,
+            } += 1;
         }
     }
 }
@@ -402,9 +478,25 @@ fn audit_failed(engine: &TaintEngine) -> HookRefusal {
     refuse(503, "audit unavailable")
 }
 
+fn closed(closure: GateClosure) -> HookRefusal {
+    match closure {
+        GateClosure::AuditFailed => refuse(503, "audit unavailable"),
+        GateClosure::SessionStartMissing => refuse(409, "session start came after its deadline"),
+        _ => refuse(409, "session is invalidated"),
+    }
+}
+
 /// Vendor ids are opaque labels. Anything but short printable ASCII is refused.
 pub fn is_wire_id(id: &str) -> bool {
     (1..=MAX_ID_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// A request id is 16 random bytes in lowercase hex.
+pub fn is_request_id(id: &str) -> bool {
+    id.len() == 2 * REQUEST_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn is_tool_name(name: &str) -> bool {
@@ -432,33 +524,66 @@ impl<'a> HookObserver<'a> {
     }
 
     /// Checks shared by every event: the right supervisor session, and one that is still valid.
-    fn admit(&self, session_id: &str) -> HookResult<()> {
+    fn admit(&self, session_id: &str, request_id: &str) -> HookResult<()> {
         if session_id != self.session_id {
             return Err(refuse(403, "hook belongs to another supervisor session"));
         }
-        match self.engine.gate_closure() {
-            Some(GateClosure::AuditFailed) => Err(refuse(503, "audit unavailable")),
-            Some(closure) if closure.is_final() => Err(refuse(409, "session is invalidated")),
-            _ => Ok(()),
+        if !is_request_id(request_id) {
+            return Err(refuse(400, "malformed hook request id"));
         }
+        self.engine.admission().map(|_| ()).map_err(closed)
     }
 
-    fn ack(&self, event_ref: String, seq: u64, decision: HookDecision) -> HookAck {
-        HookAck {
+    /// Wait for the turn of this event. Whatever invalidated the session in the meantime counts.
+    fn ledger(&self) -> HookResult<MutexGuard<'a, HookLedger>> {
+        #[cfg(test)]
+        tests::reached(tests::Point::BeforeLedger);
+        let ledger = self.engine.hook_ledger();
+        if ledger.sealed {
+            return Err(refuse(409, "session has ended"));
+        }
+        self.engine.admission().map_err(closed)?;
+        Ok(ledger)
+    }
+
+    /// The last step of every event. Gates and taint are read together, so a session that was
+    /// invalidated while the event was handled gets no acknowledgement.
+    fn ack(
+        &self,
+        op: HookOp,
+        request_id: &str,
+        event_ref: String,
+        read_marked: bool,
+        decision: HookDecision,
+    ) -> HookResult<HookAck> {
+        #[cfg(test)]
+        tests::reached(tests::Point::BeforeAck);
+        let (taint_state_seq, untrusted_read) = self.engine.admission().map_err(closed)?;
+        if op == HookOp::ObserveHookRead && read_marked && !untrusted_read {
+            return Err(refuse(
+                409,
+                "taint was cleared after this call was admitted",
+            ));
+        }
+        Ok(HookAck {
+            request_id: request_id.to_string(),
+            op,
+            event: op.event(),
             session_id: self.session_id.to_string(),
             event_ref,
-            taint_state_seq: seq,
-            untrusted_read: self.engine.is_untrusted(),
+            taint_state_seq,
+            untrusted_read,
+            read_marked,
             decision,
-        }
+        })
     }
 
     pub fn session_start(&self, start: &HookSessionStart) -> HookResult<HookAck> {
-        self.admit(&start.session_id)?;
+        self.admit(&start.session_id, &start.request_id)?;
         if !is_wire_id(&start.vendor_session) {
             return Err(refuse(400, "malformed hook identifier"));
         }
-        let mut ledger = self.engine.hook_ledger();
+        let mut ledger = self.ledger()?;
         if ledger.required.is_some_and(|v| v != start.vendor) {
             return Err(refuse(403, "unexpected hook vendor"));
         }
@@ -481,13 +606,21 @@ impl<'a> HookObserver<'a> {
                 "vendor_session_sha256": sha256_hex(start.vendor_session.as_bytes()),
             }),
         )?;
+        // Writing the record took time. The receipt counts only if it is still in time now.
+        self.engine.open_after_session_start().map_err(closed)?;
         ledger.sessions.insert(session);
-        self.engine.open_after_session_start();
-        Ok(self.ack(event_ref, self.engine.revision(), HookDecision::Allow))
+        ledger.status.session_started = true;
+        self.ack(
+            HookOp::ObserveHookSessionStart,
+            &start.request_id,
+            event_ref,
+            false,
+            HookDecision::Allow,
+        )
     }
 
-    fn check_call(&self, call: &HookToolCall) -> HookResult<()> {
-        self.admit(&call.session_id)?;
+    fn check_call(&self, call: &HookToolCall, ended: bool) -> HookResult<()> {
+        self.admit(&call.session_id, &call.request_id)?;
         let ids = [&call.vendor_session, &call.tool_use_id];
         let optional = [&call.turn, &call.agent];
         if !ids.into_iter().all(|id| is_wire_id(id))
@@ -496,19 +629,42 @@ impl<'a> HookObserver<'a> {
         {
             return Err(refuse(400, "malformed hook identifier"));
         }
+        if call.outcome.is_some() != ended {
+            return Err(refuse(400, "malformed hook outcome"));
+        }
         Ok(())
+    }
+
+    fn conflict(&self, known: &Call, call: &HookToolCall) -> HookRefusal {
+        let recorded = self.recorder().and_then(|mut log| {
+            log.append(
+                AuditSurface::Supervisor,
+                CONFLICT_EVENT,
+                AuditDecision::Deny,
+                json!({
+                    "channel": HOOK_CHANNEL,
+                    "event_ref": known.event_ref,
+                    "target": call.vendor,
+                    "method": call.tool_name,
+                    "reason": "a tool call id was reused",
+                }),
+            )
+        });
+        recorded
+            .err()
+            .unwrap_or(refuse(409, "tool call id was reused"))
     }
 
     /// Runs before the tool. The mark comes first, then the records, then the answer.
     pub fn pre_tool(&self, call: &HookToolCall) -> HookResult<HookAck> {
-        self.check_call(call)?;
-        let mut ledger = self.engine.hook_ledger();
-        let enforced = ledger.required.is_some();
+        self.check_call(call, false)?;
+        let op = HookOp::ObserveHookRead;
+        let mut ledger = self.ledger()?;
         if ledger.required.is_some_and(|v| v != call.vendor) {
             return Err(refuse(403, "unexpected hook vendor"));
         }
         let session = (call.vendor, call.vendor_session.clone());
-        if enforced && !ledger.sessions.contains(&session) {
+        if ledger.required.is_some() && !ledger.sessions.contains(&session) {
             return Err(refuse(
                 409,
                 "no session start receipt for this vendor session",
@@ -518,40 +674,26 @@ impl<'a> HookObserver<'a> {
         let key = key_of(call);
         let known = ledger.calls.get(&key).cloned();
         if let Some(known) = &known {
-            if !known.same_as(call) || known.state == CallState::Completed {
-                self.recorder()?.append(
-                    AuditSurface::Supervisor,
-                    CONFLICT_EVENT,
-                    AuditDecision::Deny,
-                    json!({
-                        "channel": HOOK_CHANNEL,
-                        "event_ref": known.event_ref,
-                        "target": call.vendor,
-                        "method": call.tool_name,
-                        "reason": "a tool call id was reused",
-                    }),
-                )?;
-                return Err(refuse(409, "tool call id was reused"));
+            let same = known.shares_identity(call) && known.review_only == call.review_only;
+            if !same || matches!(known.state, CallState::Ended(_)) {
+                return Err(self.conflict(known, call));
             }
             // An admitted sink is decided again, because taint may have been raised since.
             if !known.sink || known.state == CallState::Denied {
-                if known.untrusted && !self.engine.is_untrusted() {
-                    return Err(refuse(
-                        409,
-                        "taint was cleared after this call was admitted",
-                    ));
-                }
                 let decision = match known.state {
                     CallState::Denied => HookDecision::Deny,
                     _ => HookDecision::Allow,
                 };
-                return Ok(self.ack(known.event_ref.clone(), known.taint_state_seq, decision));
+                let event_ref = known.event_ref.clone();
+                return self.ack(op, &call.request_id, event_ref, known.untrusted, decision);
             }
-        } else if ledger.outstanding >= MAX_OUTSTANDING_CALLS {
+        } else if ledger.status.outstanding >= MAX_OUTSTANDING_CALLS {
             return Err(refuse(429, "too many outstanding tool calls"));
+        } else if ledger.calls.len() >= MAX_SESSION_CALLS {
+            return Err(refuse(429, "too many tool calls in this session"));
         }
 
-        let class = classify(self.engine, call.vendor, &call.tool_name, enforced);
+        let class = classify(self.engine, call.vendor, &call.tool_name);
         let identity = format!("{}/{}", call.vendor.as_str(), call.tool_name);
         let marked = class.as_ref().filter(|c| c.untrusted).map(|c| {
             self.engine
@@ -599,27 +741,39 @@ impl<'a> HookObserver<'a> {
         }
         drop(log);
 
-        let (state, decision) = match denied {
-            Some(_) => (CallState::Denied, HookDecision::Deny),
-            None => (CallState::Outstanding, HookDecision::Allow),
+        let decision = match denied {
+            Some(_) => HookDecision::Deny,
+            None => HookDecision::Allow,
         };
+        let ack = self.ack(
+            op,
+            &call.request_id,
+            event_ref.clone(),
+            marked.is_some(),
+            decision,
+        );
         // A repeated event does not change its call: the first copy may already have run.
         if known.is_none() {
+            let admitted = ack.is_ok() && decision == HookDecision::Allow;
             ledger.insert(
                 key,
                 Call {
                     vendor: call.vendor,
                     tool_name: call.tool_name.clone(),
-                    flags: (call.remote_target, call.review_only),
-                    event_ref: event_ref.clone(),
-                    taint_state_seq: seq,
+                    remote_target: call.remote_target,
+                    review_only: call.review_only,
+                    event_ref,
                     untrusted: marked.is_some(),
                     sink: class.as_ref().is_some_and(|c| c.sink.is_some()),
-                    state,
+                    state: if admitted {
+                        CallState::Outstanding
+                    } else {
+                        CallState::Denied
+                    },
                 },
             );
         }
-        Ok(self.ack(event_ref, seq, decision))
+        ack
     }
 
     /// Decide an MCP write or exec from the current state. Nobody can be asked within a hook's
@@ -685,35 +839,55 @@ impl<'a> HookObserver<'a> {
     }
 
     /// Runs after the tool. It links a completion to its call and never lowers taint. A completion
-    /// nobody announced means that a call ran without protection, which cannot be repaired.
+    /// that fits no admitted call means that a call ran without protection, which cannot be
+    /// repaired. That includes one whose tool or target differs from what was admitted.
     pub fn post_tool(&self, call: &HookToolCall) -> HookResult<HookAck> {
-        self.check_call(call)?;
-        let mut ledger = self.engine.hook_ledger();
+        self.check_call(call, true)?;
+        let outcome = call.outcome.ok_or(refuse(400, "malformed hook outcome"))?;
+        let mut ledger = self.ledger()?;
         let key = key_of(call);
-        let known = ledger.calls.get(&key).filter(|known| {
-            known.vendor == call.vendor
-                && known.tool_name == call.tool_name
-                && known.state != CallState::Denied
-        });
+        let known = ledger
+            .calls
+            .get(&key)
+            .filter(|known| known.shares_identity(call) && known.state != CallState::Denied);
         let Some(known) = known.cloned() else {
             return Err(self.orphan(call));
         };
-        if known.state == CallState::Outstanding {
-            self.recorder()?.append(
-                AuditSurface::Supervisor,
-                COMPLETED_EVENT,
-                AuditDecision::Info,
-                json!({
-                    "schema": PROVENANCE_SCHEMA,
-                    "channel": HOOK_CHANNEL,
-                    "stage": "tool_completed",
-                    "event_ref": known.event_ref,
-                    "tool_or_method": call.tool_name,
-                }),
-            )?;
-            ledger.complete(&key);
+        match known.state {
+            CallState::Ended(earlier) if earlier != outcome => {
+                return Err(self.conflict(&known, call));
+            }
+            CallState::Outstanding => {
+                let (event_type, stage) = match outcome {
+                    HookOutcome::Completed => (COMPLETED_EVENT, "tool_completed"),
+                    HookOutcome::Failed => (FAILED_EVENT, "tool_failed"),
+                    HookOutcome::Interrupted => (FAILED_EVENT, "tool_interrupted"),
+                };
+                self.recorder()?.append(
+                    AuditSurface::Supervisor,
+                    event_type,
+                    AuditDecision::Info,
+                    json!({
+                        "schema": PROVENANCE_SCHEMA,
+                        "channel": HOOK_CHANNEL,
+                        "stage": stage,
+                        "event_ref": known.event_ref,
+                        "tool_or_method": call.tool_name,
+                        // No hook shows what a tool returned to the client or the model.
+                        "delivered_bytes": "not_observed",
+                    }),
+                )?;
+                ledger.end(&key, outcome);
+            }
+            _ => {}
         }
-        Ok(self.ack(known.event_ref, known.taint_state_seq, HookDecision::Allow))
+        self.ack(
+            HookOp::ObserveHookPostTool,
+            &call.request_id,
+            known.event_ref,
+            known.untrusted,
+            HookDecision::Allow,
+        )
     }
 
     fn orphan(&self, call: &HookToolCall) -> HookRefusal {
@@ -838,14 +1012,73 @@ fn record_intent(
 mod tests {
     use super::*;
     use crate::config::{AuthMode, Config};
+    use std::cell::RefCell;
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Places where a test can hold one thread to put another event exactly there.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        BeforeLedger,
+        BeforeAck,
+    }
+
+    type Pause = (Point, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn reached(point: Point) {
+        let due = PAUSE.with_borrow_mut(|slot| slot.take_if(|(at, _)| *at == point));
+        if let Some((_, then)) = due {
+            then();
+        }
+    }
+
+    fn pause_at(point: Point, then: impl FnOnce() + 'static) {
+        PAUSE.set(Some((point, Box::new(then))));
+    }
 
     fn engine() -> TaintEngine {
         TaintEngine::new(&Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap())
             .unwrap()
     }
 
+    struct Fixture {
+        dir: tempfile::TempDir,
+        engine: TaintEngine,
+        audit: Mutex<AuditLogger>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let audit = Mutex::new(AuditLogger::open(dir.path().join("audit")).unwrap());
+            Self {
+                dir,
+                engine: engine(),
+                audit,
+            }
+        }
+
+        fn hooks(&self) -> HookObserver<'_> {
+            HookObserver {
+                engine: &self.engine,
+                audit: Some(&self.audit),
+                session_id: "sess",
+            }
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("audit")).unwrap()
+        }
+    }
+
     fn call(id: &str) -> HookToolCall {
         HookToolCall {
+            request_id: "0123456789abcdef0123456789abcdef".into(),
             vendor: HookVendor::Claude,
             session_id: "sess".into(),
             vendor_session: "vendor".into(),
@@ -855,68 +1088,165 @@ mod tests {
             tool_name: "Read".into(),
             remote_target: false,
             review_only: false,
+            outcome: None,
         }
     }
 
-    #[test]
-    fn outstanding_calls_are_bounded_and_completion_frees_a_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let audit = Mutex::new(AuditLogger::open(dir.path().join("audit")).unwrap());
-        let engine = engine();
-        {
-            let mut ledger = engine.hook_ledger();
-            for n in 0..MAX_OUTSTANDING_CALLS {
-                let call = call(&format!("filler-{n}"));
-                ledger.insert(
-                    key_of(&call),
-                    Call {
-                        vendor: call.vendor,
-                        tool_name: call.tool_name.clone(),
-                        flags: (false, false),
-                        event_ref: "hook_fixture".into(),
-                        taint_state_seq: 1,
-                        untrusted: true,
-                        sink: false,
-                        state: CallState::Outstanding,
-                    },
-                );
-            }
+    fn ended(id: &str, outcome: HookOutcome) -> HookToolCall {
+        HookToolCall {
+            outcome: Some(outcome),
+            ..call(id)
         }
-        let observer = HookObserver {
-            engine: &engine,
-            audit: Some(&audit),
-            session_id: "sess",
-        };
-        assert_eq!(
-            observer.pre_tool(&call("one-more")).unwrap_err().status,
-            429
-        );
-        observer.post_tool(&call("filler-0")).unwrap();
-        assert!(observer.pre_tool(&call("one-more")).is_ok());
     }
 
-    #[test]
-    fn finished_calls_are_forgotten_oldest_first() {
-        let mut ledger = HookLedger::default();
-        for n in 0..=MAX_FINISHED_CALLS {
-            let call = call(&n.to_string());
+    fn done(id: &str) -> HookToolCall {
+        ended(id, HookOutcome::Completed)
+    }
+
+    fn start() -> HookSessionStart {
+        HookSessionStart {
+            request_id: call("").request_id,
+            vendor: HookVendor::Claude,
+            session_id: "sess".into(),
+            vendor_session: "vendor".into(),
+            source: HookStartSource::Startup,
+        }
+    }
+
+    fn fill(engine: &TaintEngine, count: usize, state: CallState) {
+        let mut ledger = engine.hook_ledger();
+        for n in 0..count {
+            let call = call(&format!("filler-{n}"));
             ledger.insert(
                 key_of(&call),
                 Call {
                     vendor: call.vendor,
                     tool_name: call.tool_name.clone(),
-                    flags: (false, false),
-                    event_ref: String::new(),
-                    taint_state_seq: 0,
-                    untrusted: false,
+                    remote_target: false,
+                    review_only: false,
+                    event_ref: "hook_fixture".into(),
+                    untrusted: true,
                     sink: false,
-                    state: CallState::Denied,
+                    state,
                 },
             );
         }
-        assert_eq!(ledger.calls.len(), MAX_FINISHED_CALLS);
-        assert!(!ledger.calls.contains_key(&key_of(&call("0"))));
-        assert_eq!(ledger.outstanding, 0);
+    }
+
+    #[test]
+    fn outstanding_calls_are_bounded_and_completion_frees_a_place() {
+        let f = Fixture::new();
+        fill(&f.engine, MAX_OUTSTANDING_CALLS, CallState::Outstanding);
+        assert_eq!(
+            f.hooks().pre_tool(&call("one-more")).unwrap_err().status,
+            429
+        );
+        f.hooks().post_tool(&done("filler-0")).unwrap();
+        assert!(f.hooks().pre_tool(&call("one-more")).is_ok());
+    }
+
+    #[test]
+    fn a_full_session_refuses_new_calls_and_still_knows_the_first_id() {
+        let f = Fixture::new();
+        f.hooks().pre_tool(&call("running")).unwrap();
+        let ended = CallState::Ended(HookOutcome::Completed);
+        fill(&f.engine, MAX_SESSION_CALLS - 1, ended);
+
+        let full = f.hooks().pre_tool(&call("one-more")).unwrap_err();
+        assert_eq!(full.reason, "too many tool calls in this session");
+        for id in ["filler-0", "filler-20000"] {
+            let reused = f.hooks().pre_tool(&call(id)).unwrap_err();
+            assert_eq!(reused.reason, "tool call id was reused", "{id}");
+        }
+        // A call that was admitted before can still finish, and frees no place.
+        f.hooks().post_tool(&done("running")).unwrap();
+        assert_eq!(f.engine.gate_closure(), None);
+        assert_eq!(f.hooks().pre_tool(&call("one-more")).unwrap_err(), full);
+    }
+
+    #[test]
+    fn a_completion_for_another_target_is_not_the_admitted_call() {
+        let f = Fixture::new();
+        f.hooks().pre_tool(&call("a")).unwrap();
+        let elsewhere = HookToolCall {
+            remote_target: true,
+            ..done("a")
+        };
+        assert_eq!(f.hooks().post_tool(&elsewhere).unwrap_err().status, 409);
+        assert_eq!(f.engine.gate_closure(), Some(GateClosure::OrphanCompletion));
+        assert_eq!(f.engine.hook_status().outstanding, 1);
+    }
+
+    #[test]
+    fn a_repeated_announcement_with_other_flags_conflicts() {
+        let f = Fixture::new();
+        f.hooks().pre_tool(&call("a")).unwrap();
+        for changed in [
+            HookToolCall {
+                remote_target: true,
+                ..call("a")
+            },
+            HookToolCall {
+                review_only: true,
+                ..call("a")
+            },
+        ] {
+            let refused = f.hooks().pre_tool(&changed).unwrap_err();
+            assert_eq!(refused.reason, "tool call id was reused");
+        }
+    }
+
+    #[test]
+    fn failed_and_interrupted_calls_are_told_apart_from_completed_ones() {
+        let f = Fixture::new();
+        for (id, outcome) in [
+            ("a", HookOutcome::Completed),
+            ("b", HookOutcome::Failed),
+            ("c", HookOutcome::Interrupted),
+        ] {
+            f.hooks().pre_tool(&call(id)).unwrap();
+            f.hooks().post_tool(&ended(id, outcome)).unwrap();
+            f.hooks().post_tool(&ended(id, outcome)).unwrap();
+        }
+        f.hooks().pre_tool(&call("d")).unwrap();
+        // The first report stands.
+        let changed = f.hooks().post_tool(&ended("b", HookOutcome::Completed));
+        assert_eq!(changed.unwrap_err().reason, "tool call id was reused");
+
+        let status = f.engine.hook_status();
+        assert_eq!(
+            (status.completed, status.failed, status.interrupted),
+            (1, 1, 1)
+        );
+        assert_eq!(status.outstanding, 1);
+        let log = f.log();
+        for (stage, times) in [
+            ("tool_completed", 1),
+            ("tool_failed", 1),
+            ("tool_interrupted", 1),
+        ] {
+            assert_eq!(
+                log.matches(&format!("\"stage\":\"{stage}\"")).count(),
+                times
+            );
+        }
+        assert_eq!(
+            log.matches("\"delivered_bytes\":\"not_observed\"").count(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_outcome_belongs_to_the_end_of_a_call_only() {
+        let f = Fixture::new();
+        assert_eq!(f.hooks().pre_tool(&done("a")).unwrap_err().status, 400);
+        f.hooks().pre_tool(&call("a")).unwrap();
+        assert_eq!(f.hooks().post_tool(&call("a")).unwrap_err().status, 400);
+        let mut anonymous = call("b");
+        for id in ["", "0123", "0123456789ABCDEF0123456789ABCDEF"] {
+            anonymous.request_id = id.into();
+            assert_eq!(f.hooks().pre_tool(&anonymous).unwrap_err().status, 400);
+        }
     }
 
     #[test]
@@ -930,5 +1260,97 @@ mod tests {
         assert_eq!(observer.pre_tool(&call("a")).unwrap_err().status, 503);
         assert!(engine.is_untrusted());
         assert_eq!(engine.gate_closure(), Some(GateClosure::AuditFailed));
+    }
+
+    /// The announcement has passed its first check and waits for its turn when a completion that
+    /// nobody announced invalidates the session.
+    #[test]
+    fn an_event_that_waited_during_an_invalidation_is_refused() {
+        for admitted_before in [false, true] {
+            let f = Fixture::new();
+            if admitted_before {
+                f.hooks().pre_tool(&call("a")).unwrap();
+            }
+            let meet = std::sync::Arc::new(Barrier::new(2));
+            let refused = thread::scope(|scope| {
+                let waiting = std::sync::Arc::clone(&meet);
+                let hooks = f.hooks();
+                let pre = scope.spawn(move || {
+                    pause_at(Point::BeforeLedger, move || {
+                        waiting.wait();
+                        waiting.wait();
+                    });
+                    hooks.pre_tool(&call("a"))
+                });
+                meet.wait();
+                assert_eq!(f.engine.gate_closure(), None);
+                f.hooks().post_tool(&done("orphan")).unwrap_err();
+                meet.wait();
+                pre.join().unwrap().unwrap_err()
+            });
+            assert_eq!(refused.reason, "session is invalidated");
+            let expected = usize::from(admitted_before);
+            assert_eq!(f.engine.hook_status().outstanding, expected);
+        }
+    }
+
+    #[test]
+    fn a_session_invalidated_while_an_event_is_handled_admits_nothing() {
+        let f = std::sync::Arc::new(Fixture::new());
+        let other = std::sync::Arc::clone(&f);
+        pause_at(Point::BeforeAck, move || {
+            other.engine.close_gates(GateClosure::HookConfigChanged);
+        });
+        let refused = f.hooks().pre_tool(&call("a")).unwrap_err();
+        assert_eq!(refused.reason, "session is invalidated");
+        assert_eq!(f.engine.hook_status().outstanding, 0);
+    }
+
+    #[test]
+    fn a_receipt_after_the_deadline_never_opens_the_gates() {
+        // Nothing polls here. The receipt is late when it arrives, or becomes late while it waits.
+        for point in [None, Some(Point::BeforeLedger)] {
+            let f = Fixture::new();
+            f.engine.require_hooks(HookVendor::Claude);
+            f.engine
+                .set_hook_start_deadline(Instant::now() + Duration::from_millis(60));
+            let wait = || thread::sleep(Duration::from_millis(80));
+            match point {
+                None => wait(),
+                Some(point) => pause_at(point, wait),
+            }
+            let late = f.hooks().session_start(&start()).unwrap_err();
+            assert_eq!(late.reason, "session start came after its deadline");
+            assert_eq!(
+                f.engine.gate_closure(),
+                Some(GateClosure::SessionStartMissing)
+            );
+            assert!(!f.engine.hook_status().session_started);
+        }
+
+        let f = Fixture::new();
+        f.engine.require_hooks(HookVendor::Claude);
+        f.engine
+            .set_hook_start_deadline(Instant::now() + Duration::from_millis(300));
+        f.hooks().session_start(&start()).unwrap();
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(f.engine.gate_closure(), None, "it was in time");
+        f.hooks().session_start(&start()).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_recorded_or_counted_after_the_ledger_is_sealed() {
+        let f = Fixture::new();
+        f.hooks().pre_tool(&call("a")).unwrap();
+        let before = f.log();
+        assert_eq!(f.engine.seal_hooks().outstanding, 1);
+        assert_eq!(
+            f.hooks().post_tool(&done("a")).unwrap_err().reason,
+            "session has ended"
+        );
+        f.hooks().pre_tool(&call("b")).unwrap_err();
+        f.hooks().session_start(&start()).unwrap_err();
+        assert_eq!(f.log(), before);
+        assert_eq!(f.engine.hook_status().outstanding, 1);
     }
 }

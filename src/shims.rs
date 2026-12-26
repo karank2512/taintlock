@@ -344,7 +344,6 @@ mod shim_response_tests {
             reason: Some("fictional policy reason".to_string()),
             snapshot: None,
             pending_id: pending_id.map(str::to_string),
-            hook: None,
         }
     }
 

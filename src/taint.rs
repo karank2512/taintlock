@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -464,6 +465,21 @@ struct TaintState {
     sensitive_read: bool,
     sources: Vec<TaintEventRecord>,
     closure: Option<GateClosure>,
+    /// When waiting for the first session start receipt ends.
+    start_deadline: Option<Instant>,
+}
+
+impl TaintState {
+    /// The closure in force now. A passed start deadline counts from that moment, whether or not
+    /// anything polled since, so no receipt can slip in between two polls.
+    fn current_closure(&mut self) -> Option<GateClosure> {
+        if self.closure == Some(GateClosure::AwaitingSessionStart)
+            && self.start_deadline.is_some_and(|at| Instant::now() >= at)
+        {
+            self.closure = Some(GateClosure::SessionStartMissing);
+        }
+        self.closure
+    }
 }
 
 /// Thread-safe cross-surface session taint state machine shared across the TLS proxy,
@@ -510,28 +526,55 @@ impl TaintEngine {
         self.lock_state().closure = Some(GateClosure::AwaitingSessionStart);
     }
 
+    /// Give up on the first session start receipt at `at`. The clock is monotonic.
+    pub fn set_hook_start_deadline(&self, at: Instant) {
+        self.lock_state().start_deadline = Some(at);
+    }
+
     /// Refuse every sink from now on. The first lasting reason is kept, and nothing reopens the
     /// gates: neither clearing taint nor an approval.
     pub fn close_gates(&self, reason: GateClosure) {
         let mut guard = self.lock_state();
-        if !guard.closure.is_some_and(GateClosure::is_final) {
+        if !guard.current_closure().is_some_and(GateClosure::is_final) {
             guard.closure = Some(reason);
         }
     }
 
     pub fn gate_closure(&self) -> Option<GateClosure> {
-        self.lock_state().closure
+        self.lock_state().current_closure()
     }
 
-    pub(crate) fn open_after_session_start(&self) {
+    /// Open the gates for a session start receipt. The deadline is checked under the same lock,
+    /// so a receipt is either in time or refused.
+    pub(crate) fn open_after_session_start(&self) -> std::result::Result<(), GateClosure> {
         let mut guard = self.lock_state();
-        if guard.closure == Some(GateClosure::AwaitingSessionStart) {
-            guard.closure = None;
+        match guard.current_closure() {
+            Some(closure) if closure.is_final() => Err(closure),
+            _ => {
+                guard.closure = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Revision and `UNTRUSTED_READ`, unless the session is invalidated. All of it is read under
+    /// one lock, so an answer built from it was true at one instant.
+    pub(crate) fn admission(&self) -> std::result::Result<(u64, bool), GateClosure> {
+        let mut guard = self.lock_state();
+        match guard.current_closure() {
+            Some(closure) if closure.is_final() => Err(closure),
+            _ => Ok((guard.seq, guard.untrusted_read)),
         }
     }
 
     pub fn hook_status(&self) -> HookStatus {
         self.hook_ledger().status()
+    }
+
+    /// Refuse every further hook event and return the final state of the calls. An event being
+    /// handled finishes first, so its records are complete and counted.
+    pub fn seal_hooks(&self) -> HookStatus {
+        self.hook_ledger().seal()
     }
 
     pub(crate) fn hook_ledger(&self) -> MutexGuard<'_, HookLedger> {
@@ -638,14 +681,14 @@ impl TaintEngine {
     /// lock, so the record names exactly the state the verdict was based on.
     fn decide(&self, action: &SinkAction) -> SinkDecisionRecord {
         let (flags, taint_state_seq, closure) = {
-            let guard = self.lock_state();
+            let mut guard = self.lock_state();
             (
                 TaintFlags {
                     untrusted_read: guard.untrusted_read,
                     sensitive_read: guard.sensitive_read,
                 },
                 guard.seq,
-                guard.closure,
+                guard.current_closure(),
             )
         };
         let decision = if closure.is_some() {

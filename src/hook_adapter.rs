@@ -20,24 +20,27 @@ use std::time::Duration;
 
 use clap::{Args, Parser, ValueEnum};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
-use serde::Deserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    is_tool_name, is_wire_id, native_read_surface, HookAck, HookDecision, HookSessionStart,
-    HookToolCall, HookVendor,
+    is_tool_name, is_wire_id, native_read_surface, HookAck, HookDecision, HookOp, HookOutcome,
+    HookReply, HookSessionStart, HookToolCall, HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
-    IpcOp, IpcRequest, IpcResponse, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
+    IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
 };
+use crate::taint::mint_random_hex_token;
 
 pub const SUBCOMMAND: &str = "hook-adapter";
 /// Exit code that both vendors treat as a block when stderr holds a reason.
 pub const EXIT_BLOCK: u8 = 2;
-/// Covers reading stdin, connecting, sending and receiving.
+/// Covers the whole process: reading stdin, the exchange, and writing the answer.
 pub const DEFAULT_TIMEOUT_MS: u64 = 2000;
 /// Must stay below [`VENDOR_TIMEOUT_SECS`], or the vendor would stop the adapter first.
 const MAX_TIMEOUT_MS: u64 = 4500;
+/// Most of the deadline that is kept for writing the answer.
+const MAX_OUTPUT_RESERVE: Duration = Duration::from_millis(200);
 /// Timeout written into generated vendor configuration.
 pub const VENDOR_TIMEOUT_SECS: u64 = 5;
 
@@ -46,9 +49,9 @@ pub const MAX_POST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 64;
 
 /// The only text ever written to stdout.
-const DENY_OUTPUT: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
+pub(crate) const DENY_OUTPUT: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum HookEvent {
     #[value(name = "SessionStart")]
     SessionStart,
@@ -87,7 +90,7 @@ pub struct HookAdapterArgs {
     #[arg(long, value_enum)]
     pub event: HookEvent,
 
-    /// Deadline in milliseconds for the whole exchange, below the 5 second vendor timeout.
+    /// Deadline in milliseconds for the whole process, below the 5 second vendor timeout.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS,
           value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS))]
     pub timeout_ms: u64,
@@ -153,7 +156,10 @@ pub fn intercept(argv: impl IntoIterator<Item = OsString>) -> Option<u8> {
     }
     Some(match Direct::try_parse_from(argv) {
         Ok(direct) => run(&direct.args),
-        Err(_) => block(Fault::Arguments),
+        Err(_) if end_process_after(Duration::from_millis(DEFAULT_TIMEOUT_MS)) => {
+            block(Fault::Arguments)
+        }
+        Err(_) => EXIT_BLOCK,
     })
 }
 
@@ -162,10 +168,27 @@ fn block(fault: Fault) -> u8 {
     EXIT_BLOCK
 }
 
-/// Run one event under a watchdog. Reading stdin and the socket can block forever, so they happen
-/// on a worker thread that is abandoned at the deadline; returning ends the process.
+/// End the process with the blocking exit code after `limit`, whatever it is doing then. A write
+/// to a full pipe that nobody reads never returns, so no other thread can be relied on for this.
+/// Returns whether the watchdog runs.
+fn end_process_after(limit: Duration) -> bool {
+    let watchdog = thread::Builder::new().spawn(move || {
+        thread::sleep(limit);
+        std::process::exit(i32::from(EXIT_BLOCK));
+    });
+    watchdog.is_ok()
+}
+
+/// Run one event. The watchdog bounds all of it. Reading stdin and the socket can block forever,
+/// so they happen on a worker thread that is abandoned a little earlier, which leaves time to say
+/// why the call is blocked.
 pub fn run(args: &HookAdapterArgs) -> u8 {
     let (vendor, event) = (args.vendor, args.event);
+    let deadline = Duration::from_millis(args.timeout_ms);
+    if !end_process_after(deadline) {
+        return EXIT_BLOCK;
+    }
+    let exchange_limit = deadline - MAX_OUTPUT_RESERVE.min(deadline / 4);
     let (tx, rx) = mpsc::channel();
     let worker = thread::Builder::new().spawn(move || {
         let _ = tx.send(exchange(vendor, event));
@@ -173,7 +196,7 @@ pub fn run(args: &HookAdapterArgs) -> u8 {
     if worker.is_err() {
         return block(Fault::Internal);
     }
-    let outcome = match rx.recv_timeout(Duration::from_millis(args.timeout_ms)) {
+    let outcome = match rx.recv_timeout(exchange_limit) {
         Ok(outcome) => outcome,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(Fault::Timeout),
         // The worker panicked.
@@ -195,9 +218,10 @@ pub fn run(args: &HookAdapterArgs) -> u8 {
 fn exchange(vendor: HookVendor, event: HookEvent) -> Checked<HookDecision> {
     let input = read_bounded(io::stdin().lock(), event.max_bytes())?;
     let session = SessionEnv::load()?;
-    let op = parse_event(vendor, event, &input, &session.id)?;
+    let request_id = mint_random_hex_token(REQUEST_ID_BYTES).map_err(|_| Fault::Internal)?;
+    let op = parse_event(vendor, event, &input, &session.id, &request_id)?;
     let ack = session.send(&op)?;
-    verify_ack(&op, &ack, &session.id)?;
+    verify_ack(&op, &ack, &session.id, &request_id)?;
     Ok(ack.decision)
 }
 
@@ -260,36 +284,62 @@ impl SessionEnv {
     }
 }
 
-/// Accept exactly one newline-terminated answer.
+/// Accept exactly one newline-terminated answer of the shape only hook requests get. Any other
+/// field, known to other operations or not, makes it invalid.
 fn parse_reply(reply: &[u8]) -> Checked<HookAck> {
     let line = reply.strip_suffix(b"\n").ok_or(Fault::Ack)?;
     let value = parse_strict_object(line).map_err(|_| Fault::Ack)?;
-    let reply: IpcResponse =
-        serde_json::from_value(Value::Object(value)).map_err(|_| Fault::Ack)?;
-    match (reply.status, reply.hook) {
-        (200, Some(ack)) => Ok(ack),
-        (200, None) => Err(Fault::Ack),
-        _ => Err(Fault::Refused),
+    match value.get("status").and_then(Value::as_u64) {
+        Some(200) => serde_json::from_value::<HookReply>(Value::Object(value))
+            .map(|reply| reply.hook)
+            .map_err(|_| Fault::Ack),
+        Some(_) => Err(Fault::Refused),
+        None => Err(Fault::Ack),
     }
 }
 
-fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str) -> Checked<()> {
-    let linked = ack.event_ref.strip_prefix("hook_").is_some_and(|hex| {
-        hex.len() == 16
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    let consistent = match op {
-        // A built-in read-capable tool is always marked, so any other answer is not about it.
-        IpcOp::ObserveHookRead(call) => {
-            native_read_surface(call.vendor, &call.tool_name).is_none()
-                || (ack.untrusted_read && ack.taint_state_seq > 0)
+/// Whether `ack` answers this very request, and says nothing that cannot be true of it.
+fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> Checked<()> {
+    let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let linked = ack
+        .event_ref
+        .strip_prefix("hook_")
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(lower_hex));
+    let allowed = ack.decision == HookDecision::Allow;
+    let native = |call: &HookToolCall| native_read_surface(call.vendor, &call.tool_name).is_some();
+    let (expected, consistent) = match op {
+        IpcOp::ObserveHookSessionStart(_) => {
+            (HookOp::ObserveHookSessionStart, allowed && !ack.read_marked)
         }
-        // Only a call that is about to run can be denied.
-        _ => ack.decision == HookDecision::Allow,
+        IpcOp::ObserveHookRead(call) => {
+            // Only a built-in or an MCP tool can be known, and neither of these flags is admitted.
+            let admissible = (native(call) || call.tool_name.starts_with("mcp__"))
+                && !call.remote_target
+                && !call.review_only;
+            (
+                HookOp::ObserveHookRead,
+                (admissible || !allowed)
+                    && (ack.read_marked || !native(call))
+                    && (ack.untrusted_read || !ack.read_marked),
+            )
+        }
+        IpcOp::ObserveHookPostTool(call) => (
+            HookOp::ObserveHookPostTool,
+            // Only a call that is about to run can be denied.
+            allowed && (ack.read_marked || !native(call)),
+        ),
+        _ => return Err(Fault::Internal),
     };
-    if ack.session_id == session_id && linked && consistent {
+    // Every mark raises the revision, so neither can be true of a session at revision 0.
+    let revised = ack.taint_state_seq > 0 || !(ack.untrusted_read || ack.read_marked);
+    if ack.request_id == request_id
+        && ack.op == expected
+        && ack.event == expected.event()
+        && ack.session_id == session_id
+        && linked
+        && consistent
+        && revised
+    {
         Ok(())
     } else {
         Err(Fault::Ack)
@@ -357,6 +407,17 @@ const CLAUDE_COMMON: &[Field] = &[
 const CLAUDE_START: &[Field] = &[
     must("source", Kind::StartSource),
     may("session_title", Kind::Text),
+    may("seconds_since_last_response", Kind::Number),
+    may("context_tokens", Kind::Number),
+    may("prompt_cache_likely_expired", Kind::Bool),
+    may("estimated_cache_write_usd", Kind::Number),
+];
+/// Sent only by a session that continues an earlier one.
+const CLAUDE_CONTINUED: [&str; 4] = [
+    "seconds_since_last_response",
+    "context_tokens",
+    "prompt_cache_likely_expired",
+    "estimated_cache_write_usd",
 ];
 const CLAUDE_TOOL: &[Field] = &[
     must("tool_name", Kind::ToolName),
@@ -467,6 +528,7 @@ pub fn parse_event(
     event: HookEvent,
     input: &[u8],
     session_id: &str,
+    request_id: &str,
 ) -> Checked<IpcOp> {
     let object = parse_strict_object(input).map_err(|_| Fault::Json)?;
     let fields = contract(vendor, event);
@@ -474,20 +536,11 @@ pub fn parse_event(
     if known().any(|f| f.required && !object.contains_key(f.name)) {
         return Err(Fault::Contract);
     }
-    for (name, value) in &object {
-        let accepted = match known().find(|f| f.name == name) {
-            Some(field) => matches_kind(field.kind, value),
-            // Resumed Claude sessions add metrics whose names are not documented. They are plain
-            // values, ignored here and never forwarded. Nothing else may be unknown.
-            None => {
-                (vendor, event) == (HookVendor::Claude, HookEvent::SessionStart)
-                    && !value.is_object()
-                    && !value.is_array()
-            }
-        };
-        if !accepted {
-            return Err(Fault::Contract);
-        }
+    let accepted = |(name, value): (&String, &Value)| {
+        known().any(|field| field.name == name && matches_kind(field.kind, value))
+    };
+    if !object.iter().all(accepted) {
+        return Err(Fault::Contract);
     }
     let text = |name: &str| object.get(name).and_then(Value::as_str);
     let owned = |name: &str| text(name).map(str::to_string);
@@ -498,8 +551,13 @@ pub fn parse_event(
     }
 
     if event == HookEvent::SessionStart {
+        let continued = |name| object.contains_key(name);
+        if text("source") == Some("startup") && CLAUDE_CONTINUED.into_iter().any(continued) {
+            return Err(Fault::Contract);
+        }
         let source = object.get("source").cloned().unwrap_or_default();
         return Ok(IpcOp::ObserveHookSessionStart(HookSessionStart {
+            request_id: request_id.to_string(),
             vendor,
             session_id: session_id.to_string(),
             vendor_session: needed("session_id")?,
@@ -518,6 +576,7 @@ pub fn parse_event(
         return Err(Fault::Contract);
     }
     let call = HookToolCall {
+        request_id: request_id.to_string(),
         vendor,
         session_id: session_id.to_string(),
         vendor_session: needed("session_id")?,
@@ -527,11 +586,25 @@ pub fn parse_event(
         tool_name,
         remote_target: flag("tool_target_is_remote"),
         review_only: flag("review_only"),
+        outcome: object.get("tool_response").map(reported_outcome),
     };
     Ok(match event {
         HookEvent::PostToolUse => IpcOp::ObserveHookPostTool(call),
         _ => IpcOp::ObserveHookRead(call),
     })
+}
+
+/// How the vendor describes the end of a call. Text, and any other shape, says no more than that
+/// the call ended.
+fn reported_outcome(response: &Value) -> HookOutcome {
+    let says = |name: &str| response.get(name) == Some(&Value::Bool(true));
+    if says("interrupted") {
+        HookOutcome::Interrupted
+    } else if says("isError") || says("is_error") {
+        HookOutcome::Failed
+    } else {
+        HookOutcome::Completed
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -656,7 +729,7 @@ mod tests {
     }
 
     fn parse(vendor: HookVendor, event: HookEvent, value: &Value) -> Checked<IpcOp> {
-        parse_event(vendor, event, value.to_string().as_bytes(), "sess_1")
+        parse_event(vendor, event, value.to_string().as_bytes(), "sess_1", "req")
     }
 
     #[test]
@@ -785,16 +858,47 @@ mod tests {
     }
 
     #[test]
-    fn claude_start_ignores_plain_metrics_but_not_structures() {
-        let mut event = json!({
-            "session_id": "vendor-1", "transcript_path": "/fixture/t", "cwd": "/fixture",
-            "hook_event_name": "SessionStart", "source": "resume", "resume_metric": 3,
+    fn claude_start_accepts_only_the_fields_it_is_known_to_send() {
+        let start = |source: &str, extra: Value| {
+            let mut event = json!({
+                "session_id": "vendor-1", "transcript_path": "/fixture/t", "cwd": "/fixture",
+                "hook_event_name": "SessionStart", "source": source,
+            });
+            let fields = extra.as_object().unwrap().clone();
+            event.as_object_mut().unwrap().extend(fields);
+            parse(HookVendor::Claude, HookEvent::SessionStart, &event)
+        };
+        let resumed = json!({
+            "seconds_since_last_response": 1, "context_tokens": 2,
+            "prompt_cache_likely_expired": false, "estimated_cache_write_usd": 0.5,
         });
-        assert!(parse(HookVendor::Claude, HookEvent::SessionStart, &event).is_ok());
-        event["resume_metric"] = json!({"nested": true});
-        assert!(parse(HookVendor::Claude, HookEvent::SessionStart, &event).is_err());
-        event.as_object_mut().unwrap().remove("resume_metric");
-        event["source"] = json!("elsewhere");
-        assert!(parse(HookVendor::Claude, HookEvent::SessionStart, &event).is_err());
+        assert!(start("startup", json!({})).is_ok());
+        assert!(start("startup", json!({"session_title": "x", "model": "m"})).is_ok());
+        assert!(start("resume", resumed.clone()).is_ok());
+        assert!(start("elsewhere", json!({})).is_err());
+        for (name, value) in resumed.as_object().unwrap() {
+            assert!(start("startup", json!({name: value})).is_err(), "{name}");
+            assert!(start("resume", json!({name: "text"})).is_err(), "{name}");
+        }
+        for source in ["startup", "resume"] {
+            for value in [json!(3), json!(true), json!("x"), json!(null), json!({})] {
+                let got = start(source, json!({"other_metric": value}));
+                assert_eq!(got.unwrap_err(), Fault::Contract, "{source} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_or_interrupted_tool_is_not_reported_as_completed() {
+        for (response, outcome) in [
+            (json!("text"), HookOutcome::Completed),
+            (json!([{"type": "text"}]), HookOutcome::Completed),
+            (json!({"interrupted": false}), HookOutcome::Completed),
+            (json!({"isError": false}), HookOutcome::Completed),
+            (json!({"isError": true}), HookOutcome::Failed),
+            (json!({"interrupted": true}), HookOutcome::Interrupted),
+        ] {
+            assert_eq!(reported_outcome(&response), outcome, "{response}");
+        }
     }
 }

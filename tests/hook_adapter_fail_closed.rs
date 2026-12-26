@@ -7,10 +7,11 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,6 +73,34 @@ mcp_servers:
       publish:
         source: trusted
         sink: external_write
+  - name: open
+    command: [python3, open.py]
+    require_lock: true
+    default_source: trusted
+    default_sink: none
+    tools:
+      lookup:
+        source: trusted
+        sink: none
+  - name: files
+    command: [python3, files.py]
+    require_lock: true
+    default_source: trusted
+    default_sink: local_read
+  - name: outbox
+    command: [python3, outbox.py]
+    require_lock: true
+    default_source: trusted
+    default_sink: external_write
+  - name: open__nested
+    command: [python3, nested.py]
+    require_lock: true
+    default_source: trusted
+    default_sink: none
+    tools:
+      lookup:
+        source: trusted
+        sink: none
 audit:
   path: "{}"
   fail_closed: true
@@ -280,6 +309,19 @@ impl Supervisor {
         verify_audit_log(&self.audit).unwrap();
         events(&self.audit)
     }
+
+    /// Send one line as it is and return the answer, `None` if the connection just ends.
+    fn raw(&self, line: &str) -> Option<Value> {
+        exchange(self.ipc.socket_path(), line)
+    }
+}
+
+fn exchange(socket: &Path, line: &str) -> Option<Value> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    serde_json::from_str(&answer).ok()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -541,6 +583,155 @@ async fn unknown_tools_are_denied_with_the_fixed_answer() {
         event[flag] = json!(true);
         assert_denied(&supervisor.hook(CODEX, &event));
     }
+}
+
+/// A server's defaults, however permissive, admit no tool that is not listed. That holds whether or
+/// not hooks are required, because a vendor can also register them on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlisted_and_ambiguous_mcp_tools_are_denied_in_every_mode() {
+    for (vendor, required) in [
+        (CLAUDE, true),
+        (CODEX, true),
+        (CLAUDE, false),
+        (CODEX, false),
+    ] {
+        for name in [
+            "mcp__open__unlisted",       // trusted, no sink
+            "mcp__files__unlisted",      // trusted, local read
+            "mcp__outbox__unlisted",     // trusted, a pure sink
+            "mcp__bench__unlisted",      // untrusted, a sink
+            "mcp__bench__publish_all",   // starts like a listed name
+            "mcp__open__nested__lookup", // fits two servers, listed for one
+            "mcp__elsewhere__lookup",    // no such server
+            "mcp__open_____lookup",      // no such tool
+        ] {
+            let supervisor = Supervisor::start(required.then_some(vendor)).await;
+            assert_allowed(&supervisor.hook(vendor, &start(vendor)));
+            let event = tool(vendor, "PreToolUse", "call_1", name, json!({}));
+            assert_denied(&supervisor.hook(vendor, &event));
+            let shown = format!("{name} required={required}");
+            assert!(supervisor.engine.is_untrusted(), "{shown}");
+            let log = supervisor.events();
+            assert_eq!(of_type(&log, "hook_tool_denied").len(), 1, "{shown}");
+            assert_eq!(of_type(&log, "taint_sink_allowed").len(), 0, "{shown}");
+            let observed = &of_type(&log, "source_read_observed")[0]["details"];
+            assert_eq!(observed["classification"], "untrusted", "{shown}");
+            assert_eq!(supervisor.engine.hook_status().outstanding, 0, "{shown}");
+        }
+        // The listed tools of the same servers.
+        let supervisor = Supervisor::start(required.then_some(vendor)).await;
+        assert_allowed(&supervisor.hook(vendor, &start(vendor)));
+        for (id, name) in [("a", "mcp__open__lookup"), ("b", "mcp__bench__publish")] {
+            let event = tool(vendor, "PreToolUse", id, name, json!({}));
+            assert_allowed(&supervisor.hook(vendor, &event));
+        }
+        assert!(!supervisor.engine.is_untrusted());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completion_for_another_target_invalidates_the_session() {
+    let supervisor = Supervisor::announced(CODEX).await;
+    let input = json!({"command": "true"});
+    let pre = tool(CODEX, "PreToolUse", "call_1", "Bash", input.clone());
+    assert_allowed(&supervisor.hook(CODEX, &pre));
+    let mut post = tool(CODEX, "PostToolUse", "call_1", "Bash", input);
+    post["tool_target_is_remote"] = json!(true);
+    assert_blocked(&supervisor.hook(CODEX, &post), Fault::Refused);
+    assert_eq!(
+        supervisor.engine.gate_closure(),
+        Some(GateClosure::OrphanCompletion)
+    );
+    assert_eq!(supervisor.engine.hook_status().outstanding, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_start_after_the_deadline_is_refused_without_any_poll() {
+    let supervisor = Supervisor::start(Some(CLAUDE)).await;
+    let deadline = Instant::now() + Duration::from_millis(50);
+    supervisor.engine.set_hook_start_deadline(deadline);
+    thread::sleep(Duration::from_millis(60));
+    assert_blocked(&supervisor.hook(CLAUDE, &start(CLAUDE)), Fault::Refused);
+    assert_eq!(
+        supervisor.engine.gate_closure(),
+        Some(GateClosure::SessionStartMissing)
+    );
+    assert!(!supervisor.push_allowed().await);
+    assert!(!supervisor.engine.hook_status().session_started);
+    assert_eq!(of_type(&supervisor.events(), "hook_session_start").len(), 0);
+}
+
+/// Completions race the end of the session. Each is either acknowledged, recorded and counted, or
+/// none of these, and nothing is written once the server has stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_counts_every_acknowledged_completion() {
+    const CALLS: usize = 24;
+    let line = |token: &str, op: &str, id: usize| {
+        let mut call = json!({
+            "op": op, "request_id": format!("{id:032x}"), "vendor": "claude",
+            "session_id": SESSION, "vendor_session": "vendor-1",
+            "tool_use_id": format!("call_{id}"), "tool_name": "Read",
+        });
+        if op == "observe_hook_post_tool" {
+            call["outcome"] = json!("completed");
+        }
+        format!("{}\n", json!({"token": token, "op": call}))
+    };
+    for delay in [0, 2, 5, 10, 20] {
+        let Supervisor {
+            _dir,
+            audit,
+            engine,
+            ipc,
+        } = Supervisor::announced(CLAUDE).await;
+        let token = ipc.client_token().to_string();
+        let socket = ipc.socket_path().to_path_buf();
+        for id in 0..CALLS {
+            let answer = exchange(&socket, &line(&token, "observe_hook_read", id));
+            assert_eq!(answer.unwrap()["status"], 200);
+        }
+        let posts: Vec<_> = (0..CALLS)
+            .map(|id| {
+                let (socket, line) = (socket.clone(), line(&token, "observe_hook_post_tool", id));
+                thread::spawn(move || exchange(&socket, &line))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        assert_eq!(ipc.shutdown().await, 0, "every connection finished in time");
+        let status = engine.seal_hooks();
+        let recorded = fs::read(&audit).unwrap();
+
+        let acknowledged = posts
+            .into_iter()
+            .filter_map(|post| post.join().unwrap())
+            .inspect(|answer| assert_eq!(answer["status"], 200))
+            .count();
+        assert_eq!(status.completed, acknowledged);
+        assert_eq!(status.outstanding, CALLS - acknowledged);
+        let log = events(&audit);
+        assert_eq!(of_type(&log, "hook_tool_completed").len(), acknowledged);
+        assert!(exchange(&socket, &line(&token, "observe_hook_read", 99)).is_none());
+        assert_eq!(fs::read(&audit).unwrap(), recorded);
+    }
+}
+
+/// A connection that never finishes its request cannot hold the end of a session, and is reported
+/// because nobody knows what it was about to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_ends_a_stalled_connection_and_reports_it() {
+    let Supervisor {
+        _dir, audit, ipc, ..
+    } = Supervisor::announced(CLAUDE).await;
+    let mut stalled = UnixStream::connect(ipc.socket_path()).unwrap();
+    stalled.write_all(b"{\"token\":").unwrap();
+    // One finished exchange shows that the earlier connection was accepted.
+    let client = IpcClient::new(ipc.socket_path(), ipc.client_token());
+    client.status().await.unwrap();
+    let begun = Instant::now();
+    assert_eq!(ipc.shutdown().await, 1);
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(stalled.read(&mut [0; 16]).unwrap(), 0, "it was closed");
+    assert_eq!(events(&audit).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -825,6 +1016,9 @@ async fn a_denial_that_cannot_be_written_blocks() {
 
 // --- a supervisor that answers wrongly --------------------------------------------------------
 
+/// Stands for the id of whatever request arrives.
+const ECHO: &str = "@request-id@";
+
 /// Accept one connection, read one line and answer with `reply`, or never if it is `None`.
 /// Returns the environment for the adapter and the request that arrived.
 fn fake_supervisor(
@@ -847,7 +1041,10 @@ fn fake_supervisor(
             .unwrap();
         match reply {
             Some(reply) => {
-                let _ = stream.write_all(&reply);
+                let reply = String::from_utf8(reply)
+                    .unwrap()
+                    .replace(ECHO, &request_id(&request));
+                let _ = stream.write_all(reply.as_bytes());
             }
             // Until the adapter gives up and its end closes.
             None => {
@@ -859,25 +1056,35 @@ fn fake_supervisor(
     (env, server)
 }
 
+fn request_id(request: &str) -> String {
+    let request: Value = serde_json::from_str(request).unwrap();
+    request["op"]["request_id"].as_str().unwrap().to_string()
+}
+
+/// The answer to an admitted read, for whichever request it is sent to.
 fn ack() -> Value {
     json!({"status": 200, "hook": {
+        "request_id": ECHO, "op": "observe_hook_read", "event": "PreToolUse",
         "session_id": SESSION, "event_ref": "hook_0123456789abcdef", "taint_state_seq": 1,
-        "untrusted_read": true, "decision": "allow",
+        "untrusted_read": true, "read_marked": true, "decision": "allow",
     }})
+}
+
+/// Run the adapter against a supervisor that gives this one answer.
+fn ask(vendor: HookVendor, event: &Value, reply: impl Into<Vec<u8>>) -> (Output, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, server) = fake_supervisor(dir.path(), Some(reply.into()));
+    let name = event["hook_event_name"].as_str().unwrap();
+    let out = Adapter::new(vendor, name, &env).run(event.to_string().as_bytes());
+    (out, server.join().unwrap())
 }
 
 #[test]
 fn only_a_matching_acknowledgement_lets_the_call_continue() {
-    let dir = tempfile::tempdir().unwrap();
-    let ask = |reply: Vec<u8>| {
-        let (env, server) = fake_supervisor(dir.path(), Some(reply));
-        let out =
-            Adapter::new(CLAUDE, "PreToolUse", &env).run(read_event("c").to_string().as_bytes());
-        (out, server.join().unwrap())
-    };
+    let ask = |reply: String| ask(CLAUDE, &read_event("c"), reply);
 
     let good = format!("{}\n", ack());
-    let (out, request) = ask(good.clone().into());
+    let (out, request) = ask(good.clone());
     assert_allowed(&out);
     for private in [MARKER, "/fixture", "transcript", "tool_input", "file_path"] {
         assert!(!request.contains(private), "sent {private}");
@@ -911,13 +1118,23 @@ fn only_a_matching_acknowledgement_lets_the_call_continue() {
             Fault::Ack,
         ),
         (hook("untrusted_read", json!(false)), Fault::Ack),
+        (hook("read_marked", json!(false)), Fault::Ack),
+        (
+            hook("request_id", json!("0123456789abcdef0123456789abcdef")),
+            Fault::Ack,
+        ),
+        (hook("request_id", json!("")), Fault::Ack),
+        (hook("request_id", Value::Null), Fault::Ack),
+        (hook("op", json!("observe_hook_post_tool")), Fault::Ack),
+        (hook("op", json!("status")), Fault::Ack),
+        (hook("event", json!("PostToolUse")), Fault::Ack),
         (hook("taint_state_seq", json!(0)), Fault::Ack),
         (hook("decision", json!("maybe")), Fault::Ack),
         (" ".repeat(4 * 1024 * 1024), Fault::Ack),
     ];
     for (reply, fault) in cases {
         let shown: String = reply.chars().take(80).collect();
-        let (out, _) = ask(reply.into());
+        let (out, _) = ask(reply);
         assert_eq!(
             String::from_utf8_lossy(&out.stderr).trim_end(),
             fault.reason(),
@@ -925,6 +1142,238 @@ fn only_a_matching_acknowledgement_lets_the_call_continue() {
         );
         assert_blocked(&out, fault);
     }
+}
+
+/// Fields of the answers to other requests, in the envelope and next to the acknowledgement.
+#[test]
+fn an_acknowledgement_with_any_other_field_blocks() {
+    for (field, value) in [
+        ("allowed", json!(true)),
+        ("allowed", json!(false)),
+        ("allowed", Value::Null),
+        ("reason", json!("held")),
+        ("pending_id", json!("pend_0123456789abcdef0123456789abcdef")),
+        ("action_sha256", json!("00")),
+        ("snapshot", Value::Null),
+        ("surprise", json!(1)),
+    ] {
+        for inside in [false, true] {
+            let mut reply = ack();
+            let place = if inside {
+                &mut reply["hook"]
+            } else {
+                &mut reply
+            };
+            place[field] = value.clone();
+            let (out, _) = ask(CLAUDE, &read_event("c"), format!("{reply}\n"));
+            assert_blocked(&out, Fault::Ack);
+        }
+    }
+    for field in ack()["hook"].as_object().unwrap().keys() {
+        let mut reply = ack();
+        reply["hook"].as_object_mut().unwrap().remove(field);
+        let (out, _) = ask(CLAUDE, &read_event("c"), format!("{reply}\n"));
+        assert_blocked(&out, Fault::Ack);
+    }
+    // What another request would be answered with.
+    let other = json!({"status": 200, "allowed": true, "action_sha256": "00", "reason": null,
+                       "snapshot": null});
+    let (out, _) = ask(CLAUDE, &read_event("c"), format!("{other}\n"));
+    assert_blocked(&out, Fault::Ack);
+}
+
+/// Every answer here carries the right request id. What it says cannot be about this event.
+#[test]
+fn an_acknowledgement_that_fits_another_event_blocks() {
+    let fetch = |event| tool(CLAUDE, event, "c", "mcp__bench__fetch_fixture", json!({}));
+    let unknown = tool(CLAUDE, "PreToolUse", "c", "Teleport", json!({}));
+    let mut remote = tool(CODEX, "PreToolUse", "c", "Bash", json!({"command": "true"}));
+    remote["tool_target_is_remote"] = json!(true);
+    let base = |op: &str, event: &str, tainted: bool, marked: bool| {
+        let mut reply = ack();
+        let hook = &mut reply["hook"];
+        hook["op"] = json!(op);
+        hook["event"] = json!(event);
+        hook["untrusted_read"] = json!(tainted);
+        hook["read_marked"] = json!(marked);
+        hook["taint_state_seq"] = json!(u64::from(tainted || marked));
+        reply
+    };
+    let pre = |tainted, marked| base("observe_hook_read", "PreToolUse", tainted, marked);
+    let post = |tainted, marked| base("observe_hook_post_tool", "PostToolUse", tainted, marked);
+    let begun = |tainted, marked| {
+        base(
+            "observe_hook_session_start",
+            "SessionStart",
+            tainted,
+            marked,
+        )
+    };
+    let with = |mut reply: Value, field: &str, value: Value| {
+        reply["hook"][field] = value;
+        reply
+    };
+    for (vendor, event, reply, accepted) in [
+        // An MCP call: marked in a tainted session, or not marked at all.
+        (CLAUDE, fetch("PreToolUse"), pre(true, true), true),
+        (CLAUDE, fetch("PreToolUse"), pre(false, false), true),
+        (CLAUDE, fetch("PreToolUse"), pre(false, true), false),
+        (
+            CLAUDE,
+            fetch("PreToolUse"),
+            with(pre(true, true), "taint_state_seq", json!(0)),
+            false,
+        ),
+        (
+            CLAUDE,
+            fetch("PreToolUse"),
+            with(pre(true, false), "taint_state_seq", json!(0)),
+            false,
+        ),
+        (CLAUDE, fetch("PreToolUse"), post(true, true), false),
+        (CLAUDE, fetch("PreToolUse"), begun(true, false), false),
+        (CLAUDE, fetch("PostToolUse"), post(true, true), true),
+        (CLAUDE, fetch("PostToolUse"), pre(true, true), false),
+        (
+            CLAUDE,
+            fetch("PostToolUse"),
+            with(post(true, true), "decision", json!("deny")),
+            false,
+        ),
+        (CLAUDE, start(CLAUDE), begun(false, false), true),
+        (CLAUDE, start(CLAUDE), begun(true, true), false),
+        (CLAUDE, start(CLAUDE), pre(false, false), false),
+        (CLAUDE, start(CLAUDE), post(false, false), false),
+        // Nothing unknown or remote is ever allowed.
+        (CLAUDE, unknown, pre(true, true), false),
+        (CODEX, remote, pre(true, true), false),
+    ] {
+        let (out, _) = ask(vendor, &event, format!("{reply}\n"));
+        if accepted {
+            assert_allowed(&out);
+        } else {
+            assert_blocked(&out, Fault::Ack);
+        }
+    }
+}
+
+/// The real supervisor's answer to one call, given again to the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_answer_does_not_fit_the_next_call() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seen = Vec::new();
+    for name in ["Read", "mcp__open__lookup"] {
+        let event = |id| match name {
+            "Read" => read_event(id),
+            _ => tool(CLAUDE, "PreToolUse", &format!("mcp_{id}"), name, json!({})),
+        };
+        // Take the request a real adapter sends, and get it answered.
+        let (mut env, server) = fake_supervisor(dir.path(), None);
+        env[1].1 = supervisor.ipc.client_token().to_string();
+        let adapter = Adapter::new(CLAUDE, "PreToolUse", &env).arg(&["--timeout-ms", "300"]);
+        assert_blocked(
+            &adapter.run(event("one").to_string().as_bytes()),
+            Fault::Timeout,
+        );
+        let request = server.join().unwrap();
+        let answer = supervisor.raw(&request).unwrap();
+        assert_eq!(answer["hook"]["request_id"], request_id(&request));
+        assert_eq!(answer["hook"]["decision"], "allow");
+
+        for id in ["one", "two"] {
+            let (out, sent) = ask(CLAUDE, &event(id), format!("{answer}\n"));
+            assert_blocked(&out, Fault::Ack);
+            seen.push(request_id(&sent));
+            // Only the id was wrong.
+            let mut fresh = answer.clone();
+            fresh["hook"]["request_id"] = json!(ECHO);
+            assert_allowed(&ask(CLAUDE, &event(id), format!("{fresh}\n")).0);
+        }
+        seen.push(request_id(&request));
+    }
+    let total = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), total, "every process draws its own id");
+}
+
+/// A pipe nobody reads, already full. The writer stays blocked, so it remains full.
+fn full_pipe() -> (Child, Stdio) {
+    let mut holder = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = OwnedFd::from(holder.stdin.take().unwrap());
+    let mut writer = fs::File::from(pipe.try_clone().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || while writer.write_all(&[b'x'; 4096]).is_ok() && tx.send(()).is_ok() {});
+    while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+    (holder, Stdio::from(pipe))
+}
+
+/// Wait for the exit code, but not forever: a hang is what these tests look for.
+fn exit_within(child: &mut Child, limit: Duration) -> Option<i32> {
+    let begun = Instant::now();
+    while begun.elapsed() < limit {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.kill().unwrap();
+    panic!("still running after {limit:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deadline_holds_when_output_is_never_read() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let run = |args: &[&str], stdout: Stdio, stderr: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_taintlock"))
+            .args([
+                "hook-adapter",
+                "--vendor",
+                "claude",
+                "--event",
+                "PreToolUse",
+            ])
+            .args(args)
+            .envs(supervisor.env())
+            .stdin(Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap()
+    };
+    // Nothing arrives, and the reason cannot be written.
+    let (mut holder, stderr) = full_pipe();
+    let begun = Instant::now();
+    let mut stalled = run(&["--timeout-ms", "400"], Stdio::null(), stderr);
+    let limit = Duration::from_secs(3);
+    assert_eq!(exit_within(&mut stalled, limit), Some(2));
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    // The arguments are wrong, so there is no deadline but the default one.
+    let (mut holder, stderr) = full_pipe();
+    let mut refused = run(&["--timeout-ms", "soon"], Stdio::null(), stderr);
+    assert_eq!(exit_within(&mut refused, Duration::from_secs(4)), Some(2));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    // The supervisor denied the call, and the denial cannot be written.
+    let (mut holder, stdout) = full_pipe();
+    let mut denied = run(&["--timeout-ms", "1000"], stdout, Stdio::null());
+    let event = tool(CLAUDE, "PreToolUse", "call_1", "Teleport", json!({}));
+    let mut stdin = denied.stdin.take().unwrap();
+    stdin.write_all(event.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    assert_eq!(exit_within(&mut denied, limit), Some(2));
+    assert_eq!(of_type(&supervisor.events(), "hook_tool_denied").len(), 1);
+    holder.kill().unwrap();
+    holder.wait().unwrap();
 }
 
 #[test]
@@ -936,7 +1385,8 @@ fn a_stalled_input_or_supervisor_ends_at_the_deadline() {
     let begun = Instant::now();
     let adapter = Adapter::new(CLAUDE, "PreToolUse", &env).arg(&["--timeout-ms", "300"]);
     assert_blocked(&adapter.run(input.as_bytes()), Fault::Timeout);
-    assert!(begun.elapsed() >= Duration::from_millis(300));
+    // The last quarter is kept for writing the reason.
+    assert!(begun.elapsed() >= Duration::from_millis(225));
     assert!(begun.elapsed() < Duration::from_secs(4));
     server.join().unwrap();
 

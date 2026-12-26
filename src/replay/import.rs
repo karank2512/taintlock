@@ -17,15 +17,17 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 29] = [
+const NON_DECISION_EVENTS: [&str; 31] = [
     "egress_denied",
     "hook_call_conflict",
     "hook_orphan_completion",
+    "hook_session_incomplete",
     "hook_session_invalidated",
     "hook_session_start",
     "hook_session_verified",
     "hook_tool_completed",
     "hook_tool_denied",
+    "hook_tool_failed",
     "http_body_too_large",
     "http_request_authorized",
     "http_response_head",

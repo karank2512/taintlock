@@ -23,7 +23,8 @@ use crate::lockfile::sha256_hex;
 use crate::provenance::{new_ref, PROVENANCE_SCHEMA, SOURCE_READ_EVENT, SOURCE_SUPPLIED_EVENT};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::taint::{
-    ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome, SinkKind, TaintEngine,
+    ApprovalGate, GateClosure, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome,
+    SinkKind, TaintEngine,
 };
 use crate::vault::SecretVault;
 
@@ -112,21 +113,26 @@ impl ProxyState {
         decision: AuditDecision,
         details: serde_json::Value,
     ) -> Result<()> {
-        if let Some(audit) = &self.audit {
-            crate::audit::append_shared(
-                audit,
-                AuditEvent {
-                    session_id: self.session_id.clone(),
-                    surface: AuditSurface::Http,
-                    event_type: event_type.to_string(),
-                    owasp_tag,
-                    decision,
-                    details,
-                    timestamp: None,
-                },
-            )?;
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let written = crate::audit::append_shared(
+            audit,
+            AuditEvent {
+                session_id: self.session_id.clone(),
+                surface: AuditSurface::Http,
+                event_type: event_type.to_string(),
+                owasp_tag,
+                decision,
+                details,
+                timestamp: None,
+            },
+        );
+        // Later decisions could no longer be explained, on this surface or any other.
+        if let (Err(_), Some(taint)) = (&written, &self.taint) {
+            taint.close_gates(GateClosure::AuditFailed);
         }
-        Ok(())
+        written
     }
 }
 
