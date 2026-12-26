@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unicodedata
 import urllib.parse
 import zlib
@@ -63,12 +64,18 @@ _SECRET_NAME = (
     r"(?:password|passwd|passphrase|passcode|pwd|secret(?:[_-]?key)?|token|credential|"
     r"api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?(?:id|key)|auth[_-]?key|nonce)"
 )
+# The end of a key, which may be quoted, dotted or indexed.
+_SECRET_KEY = re.compile(r"(?i)" + _SECRET_NAME + r"[\W_]*$")
 # A named value is refused whatever its length or entropy. It may stand on an indented
-# next line, as in YAML. Brackets alone only open a structure, whose content is read too.
+# next line, as in YAML, or be the first one of a list. Three quotes are tried before one.
+# An opening quote that is never closed counts as an unquoted value and is thus refused.
 ASSIGNMENT = re.compile(
     r"(?i)" + _SECRET_NAME + r"\\?[\"']?[ \t]*(?::=|=>|[:=])[ \t]*"
     r"(?:[|>][-+0-9]*[ \t]*)?(?:\r?\n[ \t]+)?"
-    r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|(\S[^\s\"',;]*))"
+    r"(?:(?:[\[(][ \t\r\n]{0,80}){0,8}"
+    r"(?:\"\"\"([\s\S]{0,4096}?)\"\"\"(?![\w\"])|\'\'\'([\s\S]{0,4096}?)\'\'\'(?![\w'])"
+    r"|\"((?:[^\"\\\r\n]|\\.)*)\"(?![\w\"])|'([^'\r\n]*)'(?![\w']))"
+    r"|(\S[^\s\"',;]*))"
 )
 PLACEHOLDER = re.compile(
     r"(?i)\[?<?(?:redacted|removed|withheld|none|null|true|false|undefined)>?\]?|\*{3,}"
@@ -103,6 +110,8 @@ _ANSI = re.compile(
     r"|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]|\x9b[0-?]*[ -/]*[@-~]"
 )
 _BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_SHORT_BASE64 = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{10,15}={0,2}(?![A-Za-z0-9+/_=-])")
+_SHORT_HEX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){7,9}(?![0-9a-fA-F])")
 _WRAPPED = re.compile(r"(?:[A-Za-z0-9+/_-]{40,}[ \t]*\r?\n[ \t]*)+[A-Za-z0-9+/_-]*={0,2}")
 _HEX_RUN = re.compile(r"(?:[0-9a-fA-F]{2}){10,}")
 _ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([/\\\"]))")
@@ -131,8 +140,21 @@ _DRAWN = {
     "xpm": re.compile(r"/\*\s*XPM\s*\*/|!\s*XPM2\b|\bchar\s*\*\s*(?:const\s+)?\w+\s*\[\s*\]",
                       re.IGNORECASE),
     "postscript": re.compile(r"%!PS\b"),
+    "netpbm": re.compile(
+        r"(?m)^[ \t]*(?:P7\s+(?:#[^\n]*\n\s*)*(?:WIDTH|HEIGHT|DEPTH|MAXVAL|TUPLTYPE)\s"
+        r"|P[Ff]\s+[0-9]+\s+[0-9]+\s+-?[0-9]*\.[0-9])"),
     "terminal": re.compile(r"\x1bP|\x90|\x1b_G|\x1b\]1337;"),
 }
+# Between two fields of a picture in text: space, a comment, or the quote marks of a new line.
+_GAP = r"(?:\s|#[^\n]*\n|(?<=\n)[ \t]*>)"
+_NETPBM_HEADER = re.compile(
+    r"(?<![A-Za-z0-9_])P([1-6])" + _GAP + r"+0*([1-9][0-9]{0,5})" + _GAP + r"+0*([1-9][0-9]{0,5})"
+    r"(?![A-Za-z0-9_.])")
+_NETPBM_LIMIT = re.compile(_GAP + r"+0*([1-9][0-9]{0,4})(?![A-Za-z0-9_.])")
+_NETPBM_BIT = re.compile(_GAP + r"*([01])")
+_NETPBM_SAMPLE = re.compile(_GAP + r"+([0-9]{1,5})(?![A-Za-z0-9_.])")
+# So many samples settle that something is a picture.
+_NETPBM_ENOUGH = 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -161,9 +183,75 @@ def has_credential(text):
 def assigned_secret(text):
     """Offset of the first named credential whose value is not an accepted placeholder."""
     for found in ASSIGNMENT.finditer(text):
-        value = next(group for group in found.groups() if group is not None).strip()
-        if value.strip("[](){}<>|,;") and not PLACEHOLDER.fullmatch(value):
+        *quoted, bare = found.groups()
+        # Brackets alone only open a structure. Between quotes they are a value.
+        value = bare.strip("[](){}<>|,;") if bare else max(q or "" for q in quoted).strip("\r\n")
+        if value and not PLACEHOLDER.fullmatch((bare or value).strip()):
             return found.start()
+    return None
+
+
+def holds_secret(document):
+    """True when a parsed document has a value under the name of a credential.
+
+    The name counts for everything below it. The values are the decoded ones, so it does
+    not matter how the document writes them.
+    """
+    pending = [(document, False)]
+    while pending:
+        value, named = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(
+                (child, named or _SECRET_KEY.search(key) is not None)
+                for key, child in value.items()
+            )
+        elif isinstance(value, list):
+            pending.extend((child, named) for child in value)
+        elif named and value != "" and not PLACEHOLDER.fullmatch(str(value).strip()):
+            return True
+    return False
+
+
+def netpbm_in(text, smallest=4):
+    """Offset of a Netpbm picture inside a text, or None.
+
+    A header that ends its line, or has its first field on a line of its own, needs one valid
+    sample after it. Anywhere else three numbers may be prose, so all samples have to follow,
+    and `smallest` of them at least. One is enough for decoded bytes, which are never prose.
+    """
+    for found in _NETPBM_HEADER.finditer(text):
+        kind, width, height = (int(field) for field in found.groups())
+        begin, end, most = found.start(), found.end(), 1
+        if kind not in (1, 4):
+            limit = _NETPBM_LIMIT.match(text, end)
+            if not limit or int(limit[1]) > 65535:
+                continue
+            end, most = limit.end(), int(limit[1])
+        before = text[max(0, begin - 80):begin].rsplit("\n", 1)[-1]
+        alone = re.match(r"P[1-6][ \t]*(?:#[^\n]*)?\r?\n", text[begin:begin + 200])
+        own_line = not before.strip(" \t>") and (
+            alone or re.match(r"[ \t]*(?:#[^\n]*)?\r?\n", text[end:end + 200]))
+        samples = width * height * (3 if kind in (3, 6) else 1)
+        if kind > 3:
+            # Raw samples can be any bytes. Without a line of its own, "P4 3 5 items" is prose.
+            size = height * ((width + 7) // 8) if kind == 4 else samples * (1 + (most > 255))
+            if own_line and (alone or kind > 4) and len(text) - end > (1 if alone else size):
+                return begin
+            usual = kind > 4 and most in (255, 65535)
+            if (usual or smallest == 1) and samples >= smallest and len(text) - end > size:
+                return begin
+            continue
+        pattern = _NETPBM_BIT if kind == 1 else _NETPBM_SAMPLE
+        needed = 1 if own_line else min(samples, _NETPBM_ENOUGH)
+        if not own_line and samples < smallest:
+            continue
+        for _ in range(needed):
+            sample = pattern.match(text, end)
+            if not sample or int(sample[1]) > most:
+                break
+            end = sample.end()
+        else:
+            return begin
     return None
 
 
@@ -350,17 +438,26 @@ class Scanner:
             self._scan_json(label, [text])
         elif extension in (".jsonl", ".ndjson", ".ledger"):
             self._scan_json(label, [line for line in text.splitlines() if line.strip()])
+        elif extension == ".toml":
+            self._scan_parsed(label, [text], "toml", tomllib.loads)
         self._scan_text(label, text, "text", depth)
 
     def _scan_json(self, label, documents):
+        self._scan_parsed(label, documents, "json", _strict_json)
+
+    def _scan_parsed(self, label, documents, kind, parse):
+        """Judge the values a reader of the file gets, besides the text it is written in."""
         lines = []
         for document in documents:
             try:
-                _flatten(json.loads(document, object_pairs_hook=_pairs), "value", lines)
+                value = parse(document)
+                _flatten(value, "value", lines)
+                if holds_secret(value):
+                    self._add(label, REJECT, "secret_assignment", kind)
             except (ValueError, RecursionError):
-                self._add(label, REJECT, "malformed_json")
+                self._add(label, REJECT, "malformed_" + kind)
                 return
-        self._scan_text(label, "\n".join(lines), "json")
+        self._scan_text(label, "\n".join(lines), kind)
 
     # Text -----------------------------------------------------------------
 
@@ -383,6 +480,9 @@ class Scanner:
             found = pattern.search(text)
             if found:
                 self._add(label, QUARANTINE, "drawing_in_text", kind, found.start())
+        offset = netpbm_in(text)
+        if offset is not None:
+            self._add(label, QUARANTINE, "drawing_in_text", "netpbm", offset)
         for found in _CANDIDATE.finditer(text):
             token = found.group()
             core = token.strip("=-_")
@@ -418,7 +518,12 @@ class Scanner:
 
     def _scan_encoded(self, label, text, view, depth, seen, following):
         printable = {}
+        for step, data in _short_runs(text):
+            if _small_picture(data):
+                self._add(label, QUARANTINE, "drawing_in_text", view + ">" + step)
         for step, offset, data in _decode_runs(text):
+            if len(data) >= 8 and _small_picture(data):
+                self._add(label, QUARANTINE, "drawing_in_text", view + ">" + step)
             if offset == 0 and len(data) >= 24:
                 kind = sniff(data)
                 if kind != "text":
@@ -654,6 +759,13 @@ def _pairs(pairs):
     return dict(pairs)
 
 
+def _strict_json(document):
+    """Parse JSON without repeated keys and without the numbers that JSON does not have."""
+    def refuse(name):
+        raise ValueError(name)
+    return json.loads(document, object_pairs_hook=_pairs, parse_constant=refuse)
+
+
 def _flatten(value, key, lines):
     if isinstance(value, dict):
         for name, child in value.items():
@@ -698,17 +810,36 @@ def _decode_runs(text):
     runs = [found.group() for found in _BASE64_RUN.finditer(text)]
     runs += [re.sub(r"\s", "", found.group()) for found in _WRAPPED.finditer(text)]
     for run in runs:
-        body = run.rstrip("=").replace("-", "+").replace("_", "/")
         for offset in range(4):
-            chunk = body[offset:]
-            usable = len(chunk) - (1 if len(chunk) % 4 == 1 else 0)
-            chunk = chunk[:usable] + "=" * (-usable % 4)
-            try:
-                yield "base64", offset, base64.b64decode(chunk)
-            except binascii.Error:
-                continue
+            data = _unbase64(run, offset)
+            if data is not None:
+                yield "base64", offset, data
     for found in _HEX_RUN.finditer(text):
         yield "hex", 0, bytes.fromhex(found.group())
+
+
+def _unbase64(run, offset=0):
+    """Decode a base64 run from one alignment on, without its incomplete end."""
+    chunk = run.rstrip("=").replace("-", "+").replace("_", "/")[offset:]
+    usable = len(chunk) - (1 if len(chunk) % 4 == 1 else 0)
+    try:
+        return base64.b64decode(chunk[:usable] + "=" * (-usable % 4))
+    except binascii.Error:
+        return None
+
+
+def _short_runs(text):
+    """Runs too short to be read as text without noise. A whole picture still fits."""
+    for found in _SHORT_BASE64.finditer(text):
+        yield "base64", _unbase64(found.group())
+    for found in _SHORT_HEX.finditer(text):
+        yield "hex", bytes.fromhex(found.group())
+
+
+def _small_picture(data):
+    """Whether decoded bytes begin with a picture that is complete, however small it is."""
+    text = data.decode("latin-1").lstrip()
+    return netpbm_in(text, smallest=1) == 0 or _DRAWN["svg"].search(text) is not None
 
 
 def _unsafe_name(name):

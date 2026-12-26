@@ -1665,6 +1665,16 @@ class ScannerTests(unittest.TestCase):
             ("extension_mismatch", "a.mp4", b"plain text"),
             ("malformed_json", "a.json", b"{"),
             ("malformed_json", "a.json", b'{"a":1,"a":2}'),
+            ("malformed_json", "a.json", b'{"b":[{"a":1,"\\u0061":2}]}'),
+            ("malformed_json", "a.json", b'{"a":NaN}'),
+            ("malformed_json", "a.jsonl", b'{"a":1}\n{"a":1,"a":2}\n'),
+            ("malformed_toml", "a.toml", b"{}"),
+            ("malformed_toml", "a.toml", b"a = 1\na = 2\n"),
+            ("malformed_toml", "a.toml", b"[a]\nb = 1\n[a]\nc = 1\n"),
+            ("malformed_toml", "a.toml", b"password = abcd\n"),
+            ("malformed_toml", "a.toml", b'a = """open'),
+            ("malformed_toml", "a.toml", b"a = " + b"[" * 5000 + b"]" * 5000),
+            ("malformed_toml", "a.zip", self.zip([("b/a.toml", "a = \n")])),
             ("malformed_archive", "a.zip", b"PK\x03\x04broken"),
             ("malformed_archive", "a.gz", gzip.compress(b"text")[:-6]),
             ("malformed_archive", "a.gz", gzip.compress(b"text") + b"tail"),
@@ -2027,8 +2037,9 @@ class ScannerTests(unittest.TestCase):
 
     def test_only_listed_text_formats_can_pass(self):
         for extension in sorted(scanner.PUBLISHABLE):
+            text = "a = {}\n" if extension == ".toml" else "{}\n"
             with self.subTest(extension=extension):
-                self.assertEqual(self.scan("a" + extension, "{}\n")["verdict"], "pass")
+                self.assertEqual(self.scan("a" + extension, text)["verdict"], "pass")
                 os.unlink(os.path.join(self.root, "a" + extension))
         for name in ("a.html", "a.py", "a.sh", "a.css", "a.ipynb", "a.xml", "README", "a.txt~"):
             with self.subTest(name=name):
@@ -2056,6 +2067,104 @@ class ScannerTests(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assertEqual(self.scan("a.txt", line)["findings"], [])
+
+    def test_values_of_a_structured_file_are_judged_as_they_are_read(self):
+        documents = (
+            ("a.toml", 'password = """abcd"""'),
+            ("a.toml", 'password = """\nabcd"""'),
+            ("a.toml", "password = '''abcd'''"),
+            ("a.toml", 'password = "---"'),
+            ("a.toml", "password = '\"\"'"),
+            ("a.toml", "token = '\"\"\"'"),
+            ("a.toml", "token = '[]'"),
+            ("a.toml", 'token = "{}"'),
+            ("a.toml", 'token = " "'),
+            ("a.toml", '"pass\\u0077ord" = "ab"'),
+            ("a.toml", '"\\U00000070wd" = "ab"'),
+            ("a.toml", "db.password = 7"),
+            ("a.toml", "secret = 2026-01-02"),
+            ("a.toml", 'token = [\n  "", # none\n  "ab",\n]'),
+            ("a.toml", '[[server]]\nname = "a"\n[[server]]\nlogin = {password = "ab"}'),
+            ("a.toml", '[password]\nvalue = "ab"'),
+            ("a.json", '{"token":"[]"}'),
+            ("a.json", '{"a":[{"password":["","---"]}]}'),
+            ("a.json", '{"pass\\u0077ord":"\\u002d"}'),
+            ("a.json", '{"password":{"value":"ab"}}'),
+            ("a.jsonl", '{"a":1}\n{"token":"{}"}\n'),
+        )
+        for name, text in documents:
+            for shown, data in ((name, text), ("a.zip", self.zip([("b/" + name, text)]))):
+                with self.subTest(text=text, name=shown):
+                    report = self.assert_rejected("secret_assignment", shown, data)
+                    self.assertNotIn("abcd", json.dumps(report))
+        self.assert_rejected("sk_key", "a.toml", 'a = "sk-\\U00000061nt-%s"' % KEY[7:])
+        clean = (
+            ("a.toml", '# Settings\ntitle = "Run"\n[limits]\ninput_tokens = 5\nwhen = 2026-01-02\n'
+                       'token = ""\nsecret = """"""\npassword = "[withheld]"\nnonce = []\n'),
+            ("a.json", '{"token":"","input_tokens":5,"secret":null,"nonce":{},"rows":[1,2.5,"x"]}'),
+            ("a.jsonl", '{"password":"<removed>"}\n{"a":"the token is gone"}\n'),
+            ("a.md", "# Results\n\nThe password is asked for. `token` stays empty.\n"),
+        )
+        for name, text in clean:
+            with self.subTest(clean=name):
+                self.assertEqual(self.scan(name, text)["findings"], [])
+        self.assertEqual(self.scan("a.zip", self.zip(clean))["findings"], [])
+
+    def test_quoted_values_in_plain_text_are_taken_whole(self):
+        for line in (
+            'password = """abcd"""', "password = '''abcd'''", 'password = """\nab\n"""',
+            'password = "---"', "password = '[]'", 'password: "{}"', "token = '\"\"\"'",
+            "password = '\"\"'", 'token = "\\""', 'password = """abcd', 'password = "abcd',
+            'password = """"""""', 'password=""abcd""', 'password = ["abcd"]', 'secret = ("[]")',
+            'password = ";"',
+        ):
+            for name in ("a.txt", "a.md", "a.yaml"):
+                with self.subTest(line=line, name=name):
+                    self.assert_rejected("secret_assignment", name, "words\n%s\nwords\n" % line)
+        for line in ('password = ""', "password = ''", 'password = """"""', "token: []",
+                     'token = "", next', 'password = ["", "none"]', 'token: "null"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.scan("a.md", line + "\n")["findings"], [])
+
+    def test_pictures_inside_other_text_are_quarantined(self):
+        small = b"P1 1 1 0"
+        inside = (
+            self.PBM.decode(), "P1 2 2 1 0 0 1", "P1\n# a note\n2 2\n1001", "P1\n2 2\n10",
+            "  P1\n  2 2\n  1 0\n  0 1", "> P1\n> 2 2\n> 1 0\n> 0 1",
+            "```\nP1\r\n2 2\r\n1 0 0 1\n```",
+            "P2 2 2\n9\n1 2 3 4", "P2 2 2 9 1 2 3 4", "P3\n1 1\n255\n1 2 3", "P4\n2 2\nAB",
+            "P5\n2 2\n255\nABCD", "P5 2 2 255 ABCD", "P6 1 1 255\nABC", "P7\nWIDTH 2\nHEIGHT 2\n",
+            "see <svg></svg>",
+            base64.b64encode(self.PBM).decode(), base64.b64encode(small).decode(),
+            base64.b64encode(b"P4\n2 2\n\x80\x40").decode(),
+            base64.b64encode(b"P4 2 2 \x80\x40").decode(),
+            "ab" + base64.b64encode(self.PBM).decode(),
+            base64.b64encode(b"<svg></svg>").decode(), self.PBM.hex(), small.hex(),
+        )
+        for text in inside:
+            for name in ("a.md", "a.txt"):
+                with self.subTest(text=text, name=name):
+                    page = "A line of prose.\n\n%s\n\nThe end.\n" % text
+                    self.assert_quarantined("drawing_in_text", name, page)
+        page = "Some prose first.\n" + self.PBM.decode()
+        self.assert_quarantined("drawing_in_text", "a.zip", self.zip([("a.md", page)]))
+        self.assert_quarantined("drawing_in_text", "a.json", json.dumps({"a": page}))
+        self.assert_quarantined(
+            "drawing_in_text", "a.toml", "a = '''\nwords\n%s'''\n" % self.PBM.decode())
+
+    def test_prose_and_tables_are_not_taken_for_pictures(self):
+        text = (
+            "The P1 incidents came first. P1 2 people, P2 10 20 percent, P3 is open.\n"
+            "P1 1 1 0\nP2 3 4 5 6\nP3 1 2\nP4 3 5 items left\nP4 3 5\nP5 10 20 30 minutes\n"
+            "| P1 | 2 | 2 | 1 |\n| P2 | 0 | 1 | 0 |\nSee section P6 2.1 and P5 2 of 9.\n"
+            "P1\nwas solved in 3 days, P2\nin 4 5 days.\n"
+            "UDP_SOCKET_NAME UDPSocketConnection UDEgMTIzNDU2Nzg internationalization\n"
+            "Vector graphics (svg) and svgs are not used, 0123456789012345 is a number.\n"
+        )
+        for name in ("a.md", "a.txt", "a.yaml"):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan(name, text)["findings"], [])
+        self.assertEqual(self.scan("a.zip", self.zip([("a.md", text)]))["findings"], [])
 
     # Approval
 
