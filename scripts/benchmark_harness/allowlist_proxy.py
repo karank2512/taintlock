@@ -6,8 +6,8 @@ gets 403 and a deny record before anything is resolved or dialled. This module
 contains no resolver call and no TLS client.
 
 The live ceilings are data that can be evaluated for review. Nothing here can
-serve them: a live policy is refused even when an authorization is presented,
-because no live transport ships with the harness.
+serve them: a live policy is refused even when an authorization is presented.
+live_broker.py holds the TLS transport for them, which is locked to loopback.
 """
 
 import dataclasses
