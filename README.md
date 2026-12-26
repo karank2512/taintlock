@@ -176,7 +176,7 @@ that is unknown, and the report says so. The Python
 | Platform | Status at this revision | Not verified |
 | :--- | :--- | :--- |
 | **Linux x86_64** | Checked locally on Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, and unsigned bundle packaging and clean install. Hosted CI covers formatting, lints, unit tests and four core integration targets. | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | **Unverified at this revision.** Earlier revisions ran the offline fixture suites on it. | Current behaviour, Seatbelt write confinement of the pending store and mock sink, and any packaging. |
+| **macOS arm64** | Checked on macOS 27.2.1 (Apple silicon) with Rust 1.85.0: the test suite, `demo`, the [local workflow](docs/WORKFLOW.md), and Seatbelt blocking writes to the pending store and mock sink. Build from source. | Other macOS versions, Intel Macs, Keychain-backed secrets and any packaging. |
 | **Windows** | **Not supported.** Roadmap only; it needs its own confinement design. | Everything. |
 
 | Client or auth | Status |

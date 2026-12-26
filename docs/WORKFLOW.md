@@ -4,8 +4,8 @@ This walkthrough supervises real `git` commands in a scratch repository. It need
 model, key or network service. Nothing is pushed anywhere except to a bare repository on your
 own disk, and the last step removes everything.
 
-Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8). See [platform notes](#platform-notes) for
-macOS and other systems.
+Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8) and macOS arm64 (27.2.1). See
+[platform notes](#platform-notes) for differences.
 
 ## 1. Install
 
@@ -215,7 +215,7 @@ No live vendor coding client is verified. Read the
   `run` prints a warning when enforcement is partial and stops if Landlock is unavailable. UDP is
   not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
   Ubuntu 24.04).
-* **macOS arm64:** unverified at this revision. Building from source is the only route, since no
+* **macOS arm64:** checked on macOS 27.2.1. Building from source is the only route, since no
   macOS package exists. The home-directory and sibling-directory restrictions above are Linux
   behaviour: Seatbelt uses a deny-list for reads.
 * **Windows:** not supported.
