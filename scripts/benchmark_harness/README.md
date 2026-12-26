@@ -273,6 +273,11 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
   start and end one after the other, at least one `message_delta`, one final `message_stop`. `ping` and
   comments may stand between them. Blocks hold text, thinking or a call of a local tool. An `error`
   event, an unknown event or block, a missing end and anything after it are refused.
+* **Tool input in a stream.** The block of a call must start with an `input` object. If no
+  `input_json_delta` follows, that object is the input. If one does, the joined pieces must be exactly
+  one JSON object, without repeated keys or non-finite numbers, and the `input` at the start must be
+  empty. The two are never merged. Pieces that are all empty are refused too. Whether the input fits the
+  schema of the tool is not checked.
 * **Streamed usage.** `message_start` and each `message_delta` must report usage in plain integers, and
   output tokens never decrease. The highest count of each kind is settled, cache tokens included. From
   there on the rules for other replies apply.

@@ -2461,7 +2461,8 @@ class StreamTests(BrokerCase):
                   for kind in ("server_tool_use", "web_search_tool_result", "mcp_tool_use",
                                "code_execution_tool_result", "container_upload", "image",
                                "fallback", None, ["text"])]
-        text, tool = {"type": "text", "text": ""}, {"type": "tool_use", "id": "1", "name": "a"}
+        text = {"type": "text", "text": ""}
+        tool = {"type": "tool_use", "id": "1", "name": "a", "input": {}}
         blocks += [block_events(0, block, delta) for block, delta in (
             (text, {"type": "citations_delta", "citation": {"url": "https://x.invalid"}}),
             (text, {"type": "input_json_delta", "partial_json": "{}"}), (text, None), (text, {}),
@@ -2471,6 +2472,71 @@ class StreamTests(BrokerCase):
             with self.subTest(events=events):
                 self.assert_withheld(self.streaming(sse(start, *events, usage, stop)),
                                      "stream_content_not_allowed")
+
+    @staticmethod
+    def tool_call(*pieces, **start):
+        """A reply with one tool call: how its block starts, and the pieces of input after that."""
+        block = {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}, **start}
+        block = {name: value for name, value in block.items() if value is not DROP}
+        return sse(message_start(), *block_events(0, block, *(
+            {"type": "input_json_delta", "partial_json": piece} for piece in pieces)),
+            message_delta({"output_tokens": 2}), STOP)
+
+    def test_a_complete_tool_input_is_delivered(self):
+        whole = '{"file_path":"a\\n\\"}","n":[1,2.5,null,{"n":true}],"\u00e9":{}}'
+        for name, data in {
+            "one piece": self.tool_call(whole),
+            "two pieces": self.tool_call(whole[:9], whole[9:]),
+            "one character each": self.tool_call(*whole),
+            "empty pieces around it": self.tool_call("", whole[:20], "", whole[20:], ""),
+            "white space around it": self.tool_call(" \n", whole, "\n "),
+            "empty object": self.tool_call("{", "}"),
+            # Without pieces the object at the start is the whole input.
+            "no pieces": self.tool_call(),
+            "no pieces after a full object": self.tool_call(input={"file_path": "a", "n": [1]}),
+        }.items():
+            with self.subTest(name=name):
+                broker = self.broker(self.streaming(data))
+                self.assertEqual(self.ask(broker), (200, "text/event-stream", data))
+                self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
+                self.assertIsNone(broker.snapshot()["budget"]["latched"])
+
+    def test_a_malformed_tool_input_is_withheld(self):
+        whole = '{"file_path":"a"}'
+        for name, data in {
+            **{"cut off after %d" % size: self.tool_call(*whole[:size])
+               for size in range(1, len(whole))},
+            "no start": self.tool_call(whole[1:]),
+            "only empty pieces": self.tool_call("", ""), "only a space": self.tool_call(" "),
+            "text after it": self.tool_call(whole, "x"), "brace after it": self.tool_call(whole, "}"),
+            "two objects": self.tool_call(whole, whole),
+            "key twice": self.tool_call('{"a":1,', '"a":2}'),
+            "key twice, once escaped": self.tool_call('{"a":1,"\\u0061":1}'),
+            "key twice further down": self.tool_call('{"a":[{"b":1,', '"b":1}]}'),
+            "not JSON": self.tool_call("{'a':1}"), "final comma": self.tool_call('{"a":1,}'),
+            "line end in a string": self.tool_call('{"a":"\n"}'),
+            "deep": self.tool_call('{"a":' + "[" * 20000 + "]" * 20000 + "}"),
+            **{value: self.tool_call('{"a":', value + "}")
+               for value in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999")},
+            **{value: self.tool_call(value[:1], value[1:])
+               for value in ("[]", '[{"a":1}]', '"a"', '"{}"', "12", "1.5", "true", "null")},
+            # An object at the start is not merged with pieces, whatever they are.
+            "both": self.tool_call(whole, input={"n": 1}),
+            "both, equal": self.tool_call(whole, input={"file_path": "a"}),
+            "both, the pieces empty": self.tool_call("", input={"n": 1}),
+            **{"starts with %r" % (value,): self.tool_call(input=value)
+               for value in (DROP, None, [], "", "{}", 0, False)},
+            "starts with a list, then an object": self.tool_call(whole, input=[]),
+            # Each block has an input of its own.
+            "completed by the next block": sse(message_start(), *(
+                event for index, piece in enumerate((whole[:5], whole[5:]))
+                for event in block_events(
+                    index, {"type": "tool_use", "id": "1", "name": "Read", "input": {}},
+                    {"type": "input_json_delta", "partial_json": piece})),
+                message_delta({"output_tokens": 2}), STOP),
+        }.items():
+            with self.subTest(name=name):
+                self.assert_withheld(self.streaming(data), "stream_malformed")
 
     def test_usage_in_a_stream_must_be_complete_and_integral(self):
         bad = (True, -1, 1.0, "1")

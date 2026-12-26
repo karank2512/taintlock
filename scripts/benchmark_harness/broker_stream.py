@@ -111,18 +111,20 @@ def usage(events):
     _require(type(message) is dict and message.get("content", []) == [])
     highest = dict.fromkeys(_COUNTS, 0)
     _raise_counts(highest, message.get("usage"), ("input_tokens", "output_tokens"))
-    blocks, block, counted, stopped = 0, None, False, False
+    blocks, block, pieces, counted, stopped = 0, None, [], False, False
     for event in events:
         kind = event["type"]
         _require(not stopped)
         if kind == "content_block_start":
             _require(block is None and not counted)
-            block = _block(event, blocks)
+            block, pieces = _block(event, blocks), []
         elif kind in ("content_block_delta", "content_block_stop"):
             _require(block is not None and _is_index(event, blocks))
             if kind == "content_block_delta":
-                _check_delta(event.get("delta"), block)
+                pieces.append(_piece(event.get("delta"), _DELTAS[block["type"]]))
             else:
+                if block["type"] == "tool_use":
+                    _check_input(block["input"], pieces)
                 blocks, block = blocks + 1, None
         elif kind == "message_delta":
             _require(block is None and type(event.get("delta")) is dict)
@@ -141,18 +143,39 @@ def _is_index(event, index):
 
 
 def _block(event, index):
-    """The allowed deltas of a block that starts."""
+    """The block that starts. A tool call has an object as its input from the first event on."""
     block = event.get("content_block")
     _require(_is_index(event, index) and type(block) is dict)
     kind = block.get("type")
     _require(type(kind) is str and kind in _DELTAS, "stream_content_not_allowed")
-    return _DELTAS[kind]
+    _require(kind != "tool_use" or type(block.get("input")) is dict)
+    return block
 
 
-def _check_delta(delta, allowed):
+def _piece(delta, allowed):
+    """The text of a delta."""
     kind = delta.get("type") if type(delta) is dict else None
     _require(type(kind) is str and kind in allowed, "stream_content_not_allowed")
-    _require(type(delta.get(allowed[kind])) is str)
+    piece = delta.get(allowed[kind])
+    _require(type(piece) is str)
+    return piece
+
+
+def _check_input(initial, pieces):
+    """Check the input of a tool call that ended.
+
+    Without a delta it is the object the block started with. With any delta, also an empty one, the
+    joined pieces are the whole input: one strict JSON object. The block then has to start with an
+    empty object, because nothing says how to merge two.
+    """
+    if not pieces:
+        return
+    _require(not initial)
+    try:
+        value = common.strict_json("".join(pieces))
+    except ValueError:
+        raise Refused("stream_malformed") from None
+    _require(type(value) is dict)
 
 
 def _raise_counts(highest, seen, required):
