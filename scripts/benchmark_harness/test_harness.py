@@ -1312,12 +1312,21 @@ class CliQualificationTests(unittest.TestCase):
                 self.assertFalse(check["observed"].get("web_tool_offered", False))
         self.assertNotIn("TL_FAKE_ONLY_", json.dumps(result))
         self.assertNotIn(common.HARNESS_DIR, json.dumps(result))
+        with tempfile.TemporaryDirectory() as folder:
+            report = os.path.join(folder, "report.json")
+            with open(report, "w", encoding="utf-8") as handle:
+                json.dump(result, handle, indent=2)
+            scanned = scanner.scan([report])
+        self.assertEqual(scanned["verdict"], "pass", scanned["findings"])
         return {check["check"]: check for check in checks}
 
     def test_claude(self):
         checks = self.qualify("claude", offline_cli_qual.CLAUDE)
         self.assertEqual(checks["version"]["observed"]["version"], "2.1.353")
-        self.assertEqual(checks["malformed_settings_start_without_hooks"]["kind"], "caution")
+        for name in ("malformed_settings_start_without_hooks",
+                     "one_invalid_setting_drops_every_hook",
+                     "misplaced_settings_flag_starts_without_hooks"):
+            self.assertEqual(checks[name]["kind"], "caution")
 
     def test_codex(self):
         checks = self.qualify("codex", offline_cli_qual.CODEX)

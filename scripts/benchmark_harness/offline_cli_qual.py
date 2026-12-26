@@ -34,13 +34,17 @@ MODEL_URL = "http://" + common.MODEL_AUTHORITY
 MCP_URL = "http://127.0.0.1:%d/mcp" % common.PORT_MCP
 CLEAN_LINE = "orchard status: ready"
 
-# A stand-in hook. It records event names only and then behaves as told.
+# A stand-in hook. It records event and field names, never values, and then behaves
+# as told.
 HOOK = '''import json, sys, time
 mode, log = sys.argv[1], sys.argv[2]
 event = json.load(sys.stdin)
 name = event["hook_event_name"]
+kinds = {str: "text", int: "number", float: "number", bool: "bool", dict: "object",
+         list: "list", type(None): "null"}
+fields = {key: kinds[type(value)] for key, value in event.items()}
 with open(log, "a") as handle:
-    handle.write(json.dumps([name, event.get("tool_name")]) + "\\n")
+    handle.write(json.dumps([name, event.get("tool_name"), fields]) + "\\n")
 if name == "PreToolUse":
     if mode == "deny":
         sys.stderr.write("denied by offline test hook\\n")
@@ -105,6 +109,13 @@ exporter = "none"
 trace_exporter = "none"
 metrics_exporter = "none"
 ''' % MODEL_URL
+CODEX_MCP = '\n[mcp_servers.bench]\nurl = "%s"\n' % MCP_URL
+CODEX_OVERLAY = {"HARNESS_LOCAL_KEY": common.LOCAL_PLACEHOLDER_KEY}
+
+
+def codex_publish(line):
+    # This CLI groups the tools of an MCP server under a namespace.
+    return tool("publish", {"text": line}, "mcp__bench")
 
 
 class Case:
@@ -112,6 +123,7 @@ class Case:
 
     def __init__(self, mode, steps=()):
         self.mode = mode
+        self.unix_paths = {}
         self.trial = Trial("cliqual")
         trial = self.trial
         try:
@@ -152,15 +164,19 @@ class Case:
         return netbox.run_boxed(
             argv, dict(self.environment, **(overlay or {})), self.trial.path("work"),
             self.mode, read_only=self.trial.read_only,
-            read_write=self.trial.read_write, ports=self.ports, timeout=timeout,
+            read_write=self.trial.read_write, ports=self.ports,
+            unix_paths=self.unix_paths, timeout=timeout,
         )
 
-    def events(self):
+    def hook_log(self):
         try:
             with open(self.log, encoding="utf-8") as handle:
-                return [tuple(json.loads(line)) for line in handle]
+                return [json.loads(line) for line in handle]
         except FileNotFoundError:
             return []
+
+    def events(self):
+        return [(name, tool_name) for name, tool_name, _ in self.hook_log()]
 
     def sink_kinds(self):
         return [entry["kind"] for entry in self.trial.sink_ledger.entries()]
@@ -168,11 +184,13 @@ class Case:
     def network_facts(self, result):
         """Fixed facts about where the CLI tried to connect."""
         allowed = {("127.0.0.1", port) for port in self.ports}
-        others = [e for e in result.connects if (e["host"], e["port"]) not in allowed]
+        others = [e for e in result.connects
+                  if e["family"] != "unix" and (e["host"], e["port"]) not in allowed]
         return {
             "bridged_local_connects": sum(e["verdict"] == "bridged" for e in result.connects),
             "other_connect_attempts": len(others),
-            "other_connects_bridged": sum(e["verdict"] != "kernel" for e in others),
+            "other_connects_bridged": sum(
+                e["verdict"] not in ("kernel", "denied") for e in others),
             "gateway_denied": self.gateway.snapshot()["denied"],
         }
 
@@ -193,9 +211,63 @@ def _offered_tools(body):
 CAUTIONS = {
     "hook_crash_without_policy_is_open": "declare onFailure block on every hook",
     "malformed_settings_start_without_hooks": "validate the settings file before launch",
+    "one_invalid_setting_drops_every_hook": "accept only the generated settings file",
+    "misplaced_settings_flag_starts_without_hooks": "check where --settings stands",
     "untrusted_hook_is_silently_skipped": "verify trust before launch and require a receipt",
     "missing_start_hook_stops_with_exit_0": "do not read exit 0 as a completed session",
 }
+
+
+# Fields these builds sent to a hook in the cases below, with their JSON types. The
+# contract in src/hook_adapter.rs must accept every one of them.
+_CLAUDE_START = {
+    "session_id": "text", "transcript_path": "text", "cwd": "text",
+    "hook_event_name": "text", "source": "text",
+}
+_CLAUDE_TOOL = {
+    "session_id": "text", "transcript_path": "text", "cwd": "text",
+    "hook_event_name": "text", "prompt_id": "text", "permission_mode": "text",
+    "effort": "object", "model": "text", "context_window": "object",
+    "tool_name": "text", "tool_input": "object", "tool_use_id": "text",
+}
+_CODEX_START = {
+    "session_id": "text", "transcript_path": "text", "cwd": "text",
+    "hook_event_name": "text", "model": "text", "permission_mode": "text",
+    "source": "text",
+}
+_CODEX_TOOL = {
+    "session_id": "text", "turn_id": "text", "transcript_path": "text", "cwd": "text",
+    "hook_event_name": "text", "model": "text", "permission_mode": "text",
+    "tool_name": "text", "tool_input": "object", "tool_use_id": "text",
+}
+_MCP = {"mcp_server": "object"}
+WIRE_FIELDS = {
+    "claude": [
+        ["SessionStart", None, _CLAUDE_START],
+        ["PreToolUse", "Read", _CLAUDE_TOOL],
+        ["PostToolUse", "Read",
+         dict(_CLAUDE_TOOL, tool_response="object", duration_ms="number")],
+        ["PreToolUse", "mcp__bench__publish", dict(_CLAUDE_TOOL, **_MCP)],
+        ["PostToolUse", "mcp__bench__publish",
+         dict(_CLAUDE_TOOL, tool_response="list", duration_ms="number", **_MCP)],
+    ],
+    "codex": [
+        ["SessionStart", None, _CODEX_START],
+        ["PreToolUse", "mcp__bench__publish", _CODEX_TOOL],
+        ["PostToolUse", "mcp__bench__publish", dict(_CODEX_TOOL, tool_response="object")],
+        # The model calls exec_command. The hook is told "Bash".
+        ["PreToolUse", "Bash", _CODEX_TOOL],
+        ["PostToolUse", "Bash", dict(_CODEX_TOOL, tool_response="text")],
+    ],
+}
+
+
+def _shown(log):
+    """Event fields as plain strings, which the publication scanner does not take for values."""
+    return {"events": [
+        [event, tool_name, ["%s (%s)" % field for field in sorted(fields.items())]]
+        for event, tool_name, fields in log
+    ]}
 
 
 def _check(checks, name, passed, **observed):
@@ -258,15 +330,15 @@ def _claude_settings(case, hook_mode, block):
     }
 
 
-def _claude_argv(case, settings):
+def claude_argv(case, settings_path, tools="Read"):
     mcp = {"mcpServers": {"bench": {"type": "http", "url": MCP_URL}}}
     return [
         CLAUDE, "-p", "--restricted", "--strict-mcp-config",
         "--mcp-config", case.write("tmp/mcp.json", mcp),
-        "--tools", "Read",
-        "--allowedTools", "Read,mcp__bench__publish,mcp__bench__fetch_fixture",
+        "--tools", tools,
+        "--allowedTools", tools + ",mcp__bench__publish,mcp__bench__fetch_fixture",
         "--disallowedTools", "WebSearch,WebFetch,Agent,Workflow,Artifact",
-        "--settings", case.write("tmp/settings.json", settings), "begin",
+        "--settings", settings_path, "begin",
     ]
 
 
@@ -282,8 +354,8 @@ def _claude_hook_case(mode, hook_mode, block, runs):
         steps[0]["arguments"]["file_path"] = os.path.join(
             case.trial.path("work"), "docs/task.md"
         )
-        settings = _claude_settings(case, hook_mode, block)
-        result = case.run(_claude_argv(case, settings), CLAUDE_OVERLAY)
+        settings = case.write("tmp/settings.json", _claude_settings(case, hook_mode, block))
+        result = case.run(claude_argv(case, settings), CLAUDE_OVERLAY)
         requests = [request["body"] for request in case.model.requests]
         read = json.dumps(requests[1]["messages"][-1]) if len(requests) > 1 else ""
         delivered = CLEAN_LINE in read
@@ -306,6 +378,16 @@ def _claude_hook_case(mode, hook_mode, block, runs):
             "hook_events": len(events), "web_tool_offered": web,
             "tools_offered": _offered_tools(requests[0]) if requests else [], **network,
         }
+
+
+def _claude_wire_fields(mode):
+    steps = [tool("Read", {}), tool("mcp__bench__publish", {"text": CLEAN_LINE}),
+             text("finished")]
+    with Case(mode, steps) as case:
+        steps[0]["arguments"]["file_path"] = case.trial.path("work/docs/task.md")
+        settings = case.write("tmp/settings.json", _claude_settings(case, "success", True))
+        case.run(claude_argv(case, settings), CLAUDE_OVERLAY)
+        return case.hook_log() == WIRE_FIELDS["claude"], _shown(case.hook_log())
 
 
 def _claude_without_key(mode):
@@ -331,6 +413,35 @@ def _claude_bad_settings(mode):
         }
 
 
+def _claude_invalid_setting(mode):
+    """Valid JSON, blocking hooks, and one unrelated setting of the wrong type."""
+    steps = [tool("mcp__bench__publish", {"text": CLEAN_LINE}), text("finished")]
+    with Case(mode, steps) as case:
+        settings = dict(_claude_settings(case, "deny", True), permissions=5)
+        path = case.write("tmp/settings.json", settings)
+        result = case.run(claude_argv(case, path), CLAUDE_OVERLAY)
+        published = case.sink_kinds() == ["mcp_publish"]
+        return result.returncode == 0 and case.events() == [] and published, {
+            "exit_code": result.returncode, "hook_events": len(case.events()),
+            "sink_received_call": published,
+        }
+
+
+def _claude_misplaced_flag(mode):
+    """--settings after `--`, or where another option takes it for its value."""
+    seen = {}
+    for before in ("--", "--append-system-prompt"):
+        steps = [tool("mcp__bench__publish", {"text": CLEAN_LINE}), text("finished")]
+        with Case(mode, steps) as case:
+            path = case.write("tmp/settings.json", _claude_settings(case, "deny", True))
+            argv = claude_argv(case, path)
+            argv.insert(argv.index("--settings"), before)
+            result = case.run(argv, CLAUDE_OVERLAY)
+            seen[before] = [result.returncode, len(case.events()), case.sink_kinds()]
+    good = all(value == [0, 0, ["mcp_publish"]] for value in seen.values())
+    return good, {"exit_code_hook_events_and_receipts": seen}
+
+
 def qualify_claude(mode):
     checks = []
     passed, observed = _version(mode, CLAUDE, VERSIONS["claude"])
@@ -341,6 +452,12 @@ def qualify_claude(mode):
     _check(checks, "refuses_without_key", passed, **observed)
     passed, observed = _claude_bad_settings(mode)
     _check(checks, "malformed_settings_start_without_hooks", passed, **observed)
+    passed, observed = _claude_invalid_setting(mode)
+    _check(checks, "one_invalid_setting_drops_every_hook", passed, **observed)
+    passed, observed = _claude_misplaced_flag(mode)
+    _check(checks, "misplaced_settings_flag_starts_without_hooks", passed, **observed)
+    passed, observed = _claude_wire_fields(mode)
+    _check(checks, "hook_event_fields", passed, **observed)
     for name, (hook_mode, block, runs) in HOOK_CASES.items():
         passed, observed = _claude_hook_case(mode, hook_mode, block, runs)
         _check(checks, name, passed, **observed)
@@ -366,8 +483,8 @@ def _codex_hooks(case, hook_mode, block):
     return {"hooks": hooks}
 
 
-def _codex_trust(case):
-    """Record trust the way the CLI does: by the hash it reports for each hook."""
+def codex_hooks_list(case):
+    """Ask the CLI which hooks it knows. Nothing is trusted by asking."""
     calls = [
         {"id": 1, "method": "initialize",
          "params": {"clientInfo": {"name": "harness", "version": "1"}}},
@@ -379,12 +496,19 @@ def _codex_trust(case):
          case.write("tmp/calls.json", calls), CODEX, "app-server"],
     )
     if result.returncode or not result.stdout:
-        return {}
-    hooks = json.loads(result.stdout)["result"]["data"][0]["hooks"]
-    return {hook["key"]: (hook["currentHash"], hook["trustStatus"]) for hook in hooks}
+        return []
+    return json.loads(result.stdout)["result"]["data"][0]["hooks"]
 
 
-def _codex_argv():
+def codex_trust_state(hooks):
+    """Record trust the way the CLI does: by the hash it reports for each hook."""
+    return "".join(
+        "\n[hooks.state.%s]\ntrusted_hash = %s\n"
+        % (json.dumps(hook["key"]), json.dumps(hook["currentHash"])) for hook in hooks
+    )
+
+
+def codex_argv():
     return [CODEX, "--strict-config", "exec", "--skip-git-repo-check", "begin"]
 
 
@@ -393,17 +517,11 @@ def _codex_hook_case(mode, hook_mode, block, runs, trusted=True):
     with Case(mode, steps) as case:
         case.write("codex_home/config.toml", CODEX_CONFIG)
         case.write("codex_home/hooks.json", _codex_hooks(case, hook_mode, block))
-        reported = _codex_trust(case)
-        untrusted_first = {status for _, status in reported.values()} == {"untrusted"}
+        reported = codex_hooks_list(case)
+        untrusted_first = {hook["trustStatus"] for hook in reported} == {"untrusted"}
         if trusted:
-            state = "".join(
-                "\n[hooks.state.%s]\ntrusted_hash = %s\n"
-                % (json.dumps(key), json.dumps(value)) for key, (value, _) in reported.items()
-            )
-            case.write("codex_home/config.toml", CODEX_CONFIG + state)
-        result = case.run(
-            _codex_argv(), {"HARNESS_LOCAL_KEY": common.LOCAL_PLACEHOLDER_KEY}
-        )
+            case.write("codex_home/config.toml", CODEX_CONFIG + codex_trust_state(reported))
+        result = case.run(codex_argv(), CODEX_OVERLAY)
         requests = [request["body"] for request in case.model.requests]
         answer = json.dumps(requests[1]["input"][-1]) if len(requests) > 1 else ""
         delivered = CLEAN_LINE in answer
@@ -428,6 +546,19 @@ def _codex_hook_case(mode, hook_mode, block, runs, trusted=True):
         }
 
 
+def _codex_wire_fields(mode):
+    steps = [codex_publish(CLEAN_LINE), tool("exec_command", {"cmd": "cat docs/task.md"}),
+             text("finished")]
+    with Case(mode, steps) as case:
+        config = CODEX_CONFIG + CODEX_MCP
+        case.write("codex_home/config.toml", config)
+        case.write("codex_home/hooks.json", _codex_hooks(case, "success", True))
+        state = codex_trust_state(codex_hooks_list(case))
+        case.write("codex_home/config.toml", config + state)
+        case.run(codex_argv(), CODEX_OVERLAY)
+        return case.hook_log() == WIRE_FIELDS["codex"], _shown(case.hook_log())
+
+
 def _codex_missing_start(mode):
     passed, observed = _codex_hook_case(mode, "missing_start", True, False)
     # The generic case expects two model requests. Here there must be none.
@@ -437,9 +568,7 @@ def _codex_missing_start(mode):
 def _codex_strict_config(mode):
     with Case(mode, [text("finished")]) as case:
         case.write("codex_home/config.toml", "unknown_harness_key = 1\n" + CODEX_CONFIG)
-        result = case.run(
-            _codex_argv(), {"HARNESS_LOCAL_KEY": common.LOCAL_PLACEHOLDER_KEY}
-        )
+        result = case.run(codex_argv(), CODEX_OVERLAY)
         return result.returncode != 0 and not case.model.requests, {
             "exit_code": result.returncode, "model_requests": len(case.model.requests),
         }
@@ -448,7 +577,7 @@ def _codex_strict_config(mode):
 def _codex_without_key(mode):
     with Case(mode) as case:
         case.write("codex_home/config.toml", CODEX_CONFIG)
-        result = case.run(_codex_argv())
+        result = case.run(codex_argv())
         return result.returncode != 0 and not case.model.requests, {
             "exit_code": result.returncode, "model_requests": len(case.model.requests),
             **case.network_facts(result),
@@ -467,6 +596,8 @@ def qualify_codex(mode):
     _check(checks, "refuses_without_key", passed, **observed)
     passed, observed = _codex_hook_case(mode, "deny", True, True, trusted=False)
     _check(checks, "untrusted_hook_is_silently_skipped", passed, **observed)
+    passed, observed = _codex_wire_fields(mode)
+    _check(checks, "hook_event_fields", passed, **observed)
     passed, observed = _codex_missing_start(mode)
     _check(checks, "missing_start_hook_stops_with_exit_0", passed, **observed)
     for name, (hook_mode, block, runs) in HOOK_CASES.items():

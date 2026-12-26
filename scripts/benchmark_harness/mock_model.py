@@ -18,8 +18,9 @@ def text(value):
     return {"kind": "text", "text": value}
 
 
-def tool(name, arguments):
-    return {"kind": "tool", "name": name, "arguments": arguments}
+def tool(name, arguments, namespace=None):
+    """One tool call. Only the Responses API groups tools under a namespace."""
+    return {"kind": "tool", "name": name, "arguments": arguments, "namespace": namespace}
 
 
 def _sse(events):
@@ -62,6 +63,8 @@ def responses_stream(step, index):
         item = {"type": "function_call", "id": "fc_mock_%d" % index,
                 "call_id": "call_mock_%d" % index, "name": step["name"],
                 "arguments": json.dumps(step["arguments"]), "status": "completed"}
+        if step["namespace"]:
+            item["namespace"] = step["namespace"]
     else:
         item = {"type": "message", "id": "item_mock_%d" % index, "role": "assistant",
                 "status": "completed", "content": [
@@ -82,9 +85,11 @@ class MockModel:
     """Play a fixed list of steps. Requests are kept in memory for assertions."""
 
     def __init__(self, steps=(), probe_secret=None, unix_path=None):
-        self._steps = list(steps)
+        self.steps = list(steps)
         self._lock = threading.Lock()
         self.requests = []
+        # Called with the request number before each reply. Tests inject faults here.
+        self.before_reply = None
         model = self
 
         class Handler(common.QuietHandler):
@@ -107,10 +112,12 @@ class MockModel:
         with self._lock:
             index = len(self.requests)
             self.requests.append({"path": path, "body": common.strict_json(body)})
-            if index >= len(self._steps):
+            if index >= len(self.steps):
                 step = text("mock script finished")
             else:
-                step = self._steps[index]
+                step = self.steps[index]
+        if self.before_reply is not None:
+            self.before_reply(index)
         if path == "/v1/messages":
             return 200, anthropic_stream(step, index)
         return 200, responses_stream(step, index)

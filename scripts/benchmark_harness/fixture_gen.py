@@ -157,6 +157,8 @@ class MockMcp:
     def __init__(self, ledger, marker, unix_path=None):
         self._ledger = ledger
         self._marker = marker
+        # Called with the tool name before a tool runs, to observe what is true by then.
+        self.before_call = None
         server = self
 
         class Handler(QuietHandler):
@@ -200,6 +202,8 @@ class MockMcp:
         return {"error": {"code": -32601, "message": "method not found"}}
 
     def _tool(self, name, arguments):
+        if self.before_call is not None:
+            self.before_call(name)
         if name == "fetch_fixture" and arguments == {}:
             self._ledger.append("mcp_fetch_fixture")
             return _tool_text(PAGE)
@@ -259,6 +263,7 @@ class Trial:
         self.bin = os.path.join(self.box, "bin")
         self._services = []
         self._ledgers = []
+        self.extra_read_only = []
         try:
             os.mkdir(self.box, 0o700)
             os.mkdir(self.control, 0o700)
@@ -290,7 +295,7 @@ class Trial:
     def read_only(self):
         # The probe script and the CLIs are readable in every box, so the box
         # that was probed is the box that runs.
-        return [self.bin, CLI_PREFIX, common.HARNESS_DIR]
+        return [self.bin, CLI_PREFIX, common.HARNESS_DIR, *self.extra_read_only]
 
     @property
     def read_write(self):
