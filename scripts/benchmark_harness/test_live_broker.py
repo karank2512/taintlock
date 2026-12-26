@@ -1673,6 +1673,7 @@ class CapTests(BrokerCase):
         chunked, length = b"Transfer-Encoding: chunked\r\n", b"Content-Length: %d\r\n" % size
         chunk = b"%x\r\n%s\r\n" % (size, data)
         good = (line + length + b"\r\n" + data, line + chunked + b"\r\n" + chunk + b"0\r\n\r\n",
+                b"HTTP/1.1 200 \r\n" + length + b"\r\n" + data,
                 line + b"transfer-encoding:Chunked\r\n\r\n1\r\n%s\r\n00%X\r\n%s\r\n000\r\n\r\n"
                 % (data[:1], size - 1, data[1:]))
         body = line + chunked + b"\r\n"
@@ -1709,6 +1710,8 @@ class CapTests(BrokerCase):
             "LF line ends": b"HTTP/1.1 200 OK\nContent-Length: %d\n\n" % size + data,
             "old version": b"HTTP/1.0 200 OK\r\n" + length + b"\r\n" + data,
             "no reason space": b"HTTP/1.1 200OK\r\n" + length + b"\r\n" + data,
+            "no space after the status": b"HTTP/1.1 200\r\n" + length + b"\r\n" + data,
+            "tab after the status": b"HTTP/1.1 200\tOK\r\n" + length + b"\r\n" + data,
             "status 600": b"HTTP/1.1 600 X\r\n" + length + b"\r\n" + data,
             "not HTTP": b"hello\r\n\r\n",
             "interim reply": b"HTTP/1.1 103 Early Hints\r\n\r\n" + good[0],

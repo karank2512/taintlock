@@ -238,7 +238,8 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
   streaming, cache markers, non-finite numbers. `codex` requests must say `"store": false`. The model
   must be one of `allowed_models`. The default ids were not checked against a provider.
 * **Framing.** `broker_http.py` reads both directions. A request needs exactly one plain
-  `Content-Length`. A reply needs either that or `chunked`, without extensions or trailers.
+  `Content-Length`. A reply needs either that or `chunked`, without extensions or trailers. The
+  space after the status code is required, also when no reason follows.
 * **Proxies.** Any variable named `*_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`
   that is not empty stops the start and each call. The environment of the process is always checked.
   A caller can only add to it. Other ways to redirect traffic on the host are not looked for.
