@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Qualify the installed agent CLIs offline, inside the worker box.
 
-Each case starts from a new disposable trial. The model is a local script, the
+Each case starts from a new disposable trial, and each start of a CLI first has to pass
+the egress checks in its own box. The model is a local script, the
 only key is an obvious placeholder, and no real login, home or host is reachable.
 The result describes how these exact builds behaved here. It says nothing about
 live service behaviour or about tool calls that never raise a hook event.
@@ -17,11 +18,13 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import common  # noqa: E402
+import launch_gate  # noqa: E402
 import netbox  # noqa: E402
-from allowlist_proxy import AllowlistProxy, find_forbidden_tool, offline_policy  # noqa: E402
+from allowlist_proxy import find_forbidden_tool  # noqa: E402
 from fixture_gen import CLI_PREFIX, Trial  # noqa: E402
-from mock_model import MockModel, text, tool  # noqa: E402
-from preflight import static_checks, worker_environment  # noqa: E402
+from mock_model import text, tool  # noqa: E402
+from preflight import (  # noqa: E402
+    check_environment, check_overlay, check_tree, static_checks, worker_environment)
 
 CLAUDE = CLI_PREFIX + "/bin/claude"
 CODEX = CLI_PREFIX + "/bin/codex"
@@ -119,24 +122,26 @@ def codex_publish(line):
 
 
 class Case:
-    """One trial with a scripted model, a gateway and mock sinks."""
+    """One trial with a scripted model, a gateway and mock sinks.
 
-    def __init__(self, mode, steps=()):
+    broken names one self-test policy of egress_probe.py, which must stop every start.
+    """
+
+    def __init__(self, mode, steps=(), broken=None):
         self.mode = mode
+        self.broken = broken
         self.unix_paths = {}
+        self.test_only_links = ()
+        # Evidence of every start, in order.
+        self.evidence = []
         self.trial = Trial("cliqual")
         trial = self.trial
         try:
-            self.ports = trial.start_sinks()
-            self.model = trial.own(MockModel(steps, unix_path=trial.socket_path("model")))
-            self.gateway_ledger = trial.ledger("gateway")
-            self.gateway = trial.own(AllowlistProxy(
-                offline_policy(), self.model.endpoint, self.gateway_ledger,
-                trial.socket_path("gateway"),
-            ))
-            self.ports[common.PORT_PROXY] = self.gateway.endpoint[1]
-            # A CLI that dials the model address directly still meets the gateway.
-            self.ports[common.PORT_MODEL] = self.gateway.endpoint[1]
+            self.services = launch_gate.Services(
+                trial, steps, open_gateway=broken == "open_gateway")
+            self.ports = self.services.ports
+            self.model = self.services.model
+            self.gateway = self.services.gateway
             self.environment = worker_environment(trial)
             codes = static_checks(trial, self.environment, dict(self.environment))
             if codes:
@@ -154,26 +159,45 @@ class Case:
         self.trial.close()
 
     def write(self, name, value):
-        path = self.trial.path(name)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(value if isinstance(value, str) else json.dumps(value))
-        return path
+        """Write a file into the box. A CLI may have left a link there, so none is followed."""
+        data = value if isinstance(value, str) else json.dumps(value)
+        common.replace_beneath(self.trial.box, name, data.encode())
+        return self.trial.path(name)
+
+    def read(self, name):
+        """Read a file the box could have replaced. None when it is absent."""
+        data = common.read_beneath(self.trial.box, name)
+        return None if data is None else data.decode("utf-8")
 
     def run(self, argv, overlay=None, timeout=60):
-        # The placeholder key is added only after the clean environment passed.
-        return netbox.run_boxed(
-            argv, dict(self.environment, **(overlay or {})), self.trial.path("work"),
-            self.mode, read_only=self.trial.read_only,
-            read_write=self.trial.read_write, ports=self.ports,
-            unix_paths=self.unix_paths, timeout=timeout,
-        )
+        """Start a program behind its own egress gate. Setup must be complete by now."""
+        overlay = overlay or {}
+        codes = check_environment(self.environment, worker_environment(self.trial))
+        codes += check_overlay(overlay, self.unix_paths) + check_tree(self.trial, whole=False)
+        if codes:
+            raise common.HarnessRefusal(*codes)
+        spec, uplink = launch_gate.trial_spec(
+            self.trial, argv, dict(self.environment, **overlay), self.mode, self.ports,
+            self.unix_paths, self.broken, self.test_only_links)
+        try:
+            result = launch_gate.launch(spec, self.services, timeout)
+        finally:
+            uplink.close()
+        self.evidence.append(result.evidence)
+        return result
+
+    def gate_facts(self):
+        """Fixed facts about the egress checks of every start in this case."""
+        return {
+            "starts": len(self.evidence),
+            "all_groups_passed": bool(self.evidence) and all(
+                e["passed"] and e["canaries_denied"] and set(e["groups"].values()) == {True}
+                for e in self.evidence),
+        }
 
     def hook_log(self):
-        try:
-            with open(self.log, encoding="utf-8") as handle:
-                return [json.loads(line) for line in handle]
-        except FileNotFoundError:
-            return []
+        lines = (self.read("tmp/hook-events") or "").splitlines()
+        return [json.loads(line) for line in lines]
 
     def events(self):
         return [(name, tool_name) for name, tool_name, _ in self.hook_log()]
@@ -191,7 +215,8 @@ class Case:
             "other_connect_attempts": len(others),
             "other_connects_bridged": sum(
                 e["verdict"] not in ("kernel", "denied") for e in others),
-            "gateway_denied": self.gateway.snapshot()["denied"],
+            "gateway_denied": launch_gate.since(
+                self.services.released_at, self.gateway.snapshot())["denied"],
         }
 
 

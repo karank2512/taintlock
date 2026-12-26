@@ -19,6 +19,10 @@ notification too and returns a stream socket whose peer is already gone, which t
 kernel will not connect to anything. connect() to a named path swaps in a socket
 connected outside the box. Every other path is refused.
 
+An egress gate runs first, as a child of the stopped worker. It therefore has the same
+namespaces, filter, file view, environment and bridges as the command that follows. The
+command is started only when the gate's evidence is about this very launch.
+
 Nothing here elevates privileges or works around a host policy. When a layer
 cannot be enforced the worker is not started.
 """
@@ -34,10 +38,12 @@ import os
 import platform
 import re
 import resource
+import secrets
 import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -48,6 +54,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import common  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
 
 PYTHON = "/usr/bin/python3"
@@ -80,6 +87,7 @@ ARCHES = {
 # These numbers are the same on both architectures.
 SYS_CLONE3 = 435
 SYS_IO_URING = (425, 426, 427)
+SYS_CLOSE_RANGE, SYS_PIDFD_GETFD = 436, 438
 SYS_LANDLOCK_CREATE, SYS_LANDLOCK_ADD, SYS_LANDLOCK_RESTRICT = 444, 445, 446
 
 NOTIF_RECV, NOTIF_SEND = 0xC0502100, 0xC0182101
@@ -105,6 +113,12 @@ SYSTEM_READ_ONLY = (
     "/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/version",
     "/proc/filesystems", "/proc/sys/vm", "/proc/sys/kernel/osrelease",
 )
+
+# Passed instead of a gate by callers that run no agent CLI: unit tests of the box itself.
+UNGATED = object()
+MAX_MESSAGE = 1024 * 1024
+MAX_GATE_INPUT, MAX_GATE_OUTPUT = 32 * 1024, 256 * 1024
+GATE_SECONDS = 60
 
 _libc = ctypes.CDLL(None, use_errno=True)
 
@@ -398,6 +412,8 @@ def _drop_capabilities(arch, must_bound):
 
 def _recv_message(sock):
     size = struct.unpack("<I", _recv_exact(sock, 4))[0]
+    if size > MAX_MESSAGE:
+        raise HarnessRefusal("control_message_too_large")
     return json.loads(_recv_exact(sock, size))
 
 
@@ -414,6 +430,46 @@ def _recv_exact(sock, size):
 def _send_message(sock, value):
     data = json.dumps(value).encode()
     sock.sendall(struct.pack("<I", len(data)) + data)
+
+
+def _keep_standard_descriptors():
+    """Close every descriptor but 0, 1 and 2. What stays open is what exec passes on."""
+    _check(_libc.syscall(SYS_CLOSE_RANGE, 3, 0xFFFFFFFF, 0), "close_range")
+    for handle in (0, 1, 2):
+        os.fstat(handle)
+
+
+def _run_gate(gate, environment):
+    """Run the gate program under everything this process is confined by."""
+    feed_read, feed_write = os.pipe()
+    out_read, out_write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.dup2(feed_read, 0)
+            os.dup2(out_write, 1)
+            os.dup2(os.open("/dev/null", os.O_WRONLY), 2)
+            _keep_standard_descriptors()
+            os.execve(gate["argv"][0], gate["argv"], environment)
+        finally:
+            os._exit(127)
+    os.close(feed_read)
+    os.close(out_write)
+    # Fits into the pipe, so a gate that reads nothing cannot block this.
+    os.write(feed_write, gate["stdin"].encode())
+    os.close(feed_write)
+    output = b""
+    while len(output) <= MAX_GATE_OUTPUT:
+        chunk = os.read(out_read, 65536)
+        if not chunk:
+            break
+        output += chunk
+    os.close(out_read)
+    if len(output) > MAX_GATE_OUTPUT:
+        os.kill(child, signal.SIGKILL)
+        output = b""
+    status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    return {"returncode": status, "stdout": output.decode("utf-8", "replace")}
 
 
 def _box_init(control_fd):
@@ -472,8 +528,15 @@ def _box_init(control_fd):
             [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [listener]))],
         )
         os.close(listener)
-        if control.recv(1) != b"G":
+        start = control.recv(1)
+        if start == b"P":
+            _send_message(control, _run_gate(config["gate"], config["env"]))
+            start = control.recv(1)
+        # The peer is the harness outside the box, so nothing below may still hold this.
+        control.close()
+        if start != b"G":
             os._exit(71)
+        _keep_standard_descriptors()
     except BaseException as error:  # noqa: BLE001 - reported, then refused
         try:
             control.sendall(b"E" + str(error).encode()[:200])
@@ -500,18 +563,55 @@ class BoxResult:
     enforcement: dict
     network: dict
     connects: list
+    # What the egress gate proved about this launch. None only for UNGATED runs.
+    evidence: dict = None
 
 
-def _network_view(pid):
-    """Read a process's network namespace from the host side."""
-    view = {}
-    for name in ("dev", "route", "ipv6_route", "if_inet6"):
+@dataclasses.dataclass
+class GateView:
+    """What the host saw while the gate program ran, for the gate to judge."""
+    session: str
+    launch_sha256: str
+    returncode: int
+    stdout: bytes
+    enforcement: dict
+    network: dict
+    connects: list
+
+
+class _NetworkWatch:
+    """Read one network namespace from the host side, also after its last process ended.
+
+    An open file below /proc/PID/net keeps the namespace alive, so the last sample
+    covers everything the worker did until it was gone.
+    """
+
+    def __init__(self, pid):
+        self._files = {}
         try:
-            with open("/proc/%d/net/%s" % (pid, name), encoding="ascii") as handle:
-                view[name] = handle.read()
-        except FileNotFoundError:
-            view[name] = ""
-    return summarize_network(view)
+            for name in ("dev", "route", "ipv6_route", "if_inet6"):
+                try:
+                    self._files[name] = open("/proc/%d/net/%s" % (pid, name), "rb", 0)
+                except FileNotFoundError:
+                    self._files[name] = None
+        except BaseException:
+            self.close()
+            raise
+
+    def sample(self):
+        view = {}
+        for name, handle in self._files.items():
+            data = b""
+            if handle is not None:
+                handle.seek(0)
+                data = handle.read()
+            view[name] = data.decode("ascii")
+        return summarize_network(view)
+
+    def close(self):
+        for handle in self._files.values():
+            if handle is not None:
+                handle.close()
 
 
 def summarize_network(view):
@@ -541,6 +641,98 @@ def is_isolated(network):
         and network["non_loopback_routes"] == []
         and network["non_loopback_packets"] == 0
     )
+
+
+def network_record(before, after):
+    """Both samples and what changed between them. Refuses anything but a dark box."""
+    delta = after["non_loopback_packets"] - before["non_loopback_packets"]
+    if not is_isolated(before) or not is_isolated(after) or delta:
+        raise HarnessRefusal("box_network_not_isolated")
+    return dict(before, at_teardown=after, non_loopback_packet_delta=delta)
+
+
+def _transport(pid, fd):
+    """tcp or udp for a socket of the box, read from a duplicate that is closed at once."""
+    try:
+        with open("/proc/%d/status" % pid, encoding="utf-8") as handle:
+            group = next(int(line.split()[1]) for line in handle if line.startswith("Tgid:"))
+        process = os.pidfd_open(group)
+        try:
+            copy = _check(_libc.syscall(SYS_PIDFD_GETFD, process, fd, 0), "pidfd_getfd")
+        finally:
+            os.close(process)
+        with socket.socket(fileno=copy) as sock:
+            family = sock.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN)
+            kind = sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+    except (OSError, StopIteration, ValueError):
+        return "unknown"
+    if family not in (socket.AF_INET, socket.AF_INET6):
+        return "other"
+    return {socket.SOCK_STREAM: "tcp", socket.SOCK_DGRAM: "udp"}.get(kind, "other")
+
+
+# --------------------------------------------------------------------------
+# Bridge targets
+# --------------------------------------------------------------------------
+
+
+def _beneath(path, root):
+    return path.startswith(root.rstrip("/") + "/")
+
+
+def _service_root(target, roots):
+    root = next((r for r in roots if _beneath(target, r)), None)
+    if root is None or os.path.normpath(target) != target:
+        raise HarnessRefusal("bridge_target_not_protected")
+    return root
+
+
+def _open_service_directory(target, roots):
+    """Open the directory of a bridge target, refusing links and other owners on the way."""
+    root = _service_root(target, roots)
+    handle = common.open_directory(root, os.path.dirname(target)[len(root):])
+    if os.fstat(handle).st_uid != os.getuid():
+        os.close(handle)
+        raise HarnessRefusal("bridge_target_not_protected")
+    return handle
+
+
+def _require_service_socket(folder, target, missing_ok):
+    try:
+        info = os.stat(os.path.basename(target), dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise HarnessRefusal("bridge_target_not_protected")
+
+
+def _check_bridge_targets(targets, roots, links, granted):
+    """Bridges lead only to sockets in private directories the box was not given.
+
+    A target may be missing, and then the caller is refused like by a dead service.
+    """
+    try:
+        for root in roots:
+            info = os.lstat(root)
+            private = stat.S_ISDIR(info.st_mode) and not stat.S_IMODE(info.st_mode) & 0o077
+            if not private or info.st_uid != os.getuid() or os.path.realpath(root) != root:
+                raise HarnessRefusal("service_directory_not_private")
+            for path in granted:
+                if path == root or _beneath(path, root) or _beneath(root, path):
+                    raise HarnessRefusal("service_directory_visible_in_box")
+        for target in targets:
+            if target in links:
+                _service_root(target, roots)
+                continue
+            folder = _open_service_directory(target, roots)
+            try:
+                _require_service_socket(folder, target, missing_ok=True)
+            finally:
+                os.close(folder)
+    except OSError:
+        raise HarnessRefusal("bridge_target_not_protected") from None
 
 
 def _verify_enforcement(pid, mode):
@@ -574,51 +766,100 @@ def _verify_enforcement(pid, mode):
 
 
 class _Bridge(threading.Thread):
-    """Answer connect() notifications from one box."""
+    """Answer connect() notifications from one box.
 
-    def __init__(self, listener, ports, unix_paths, substitutes):
-        super().__init__(daemon=True)
-        self._socket_call = _arch()["socket"]
-        self._unix_paths = unix_paths
-        self._listener = listener
-        self._ports = ports
-        self._substitutes = substitutes
-        self._stop_read, self._stop_write = os.pipe()
+    Owns the notification listener from the first line of the constructor on. close() is
+    the only place that releases it and the stop pipe, on whichever path gets there first.
+    """
+
+    def __init__(self, listener, ports=None, unix_paths=None, roots=(), links=(),
+                 substitutes=None):
+        self._descriptors = [listener]
+        self._closing = threading.Lock()
+        self._stopping = False
+        # Set when the thread ends without being asked to.
+        self.failure = None
         self.events = []
+        try:
+            super().__init__(daemon=True)
+            self._socket_call = _arch()["socket"]
+            self._listener = listener
+            self._ports = dict(ports or {})
+            self._unix_paths = dict(unix_paths or {})
+            self._roots, self._links = tuple(roots), tuple(links)
+            self._substitutes = dict(substitutes or {})
+            self._descriptors += os.pipe2(os.O_CLOEXEC)
+        except BaseException:
+            os.close(listener)
+            self._descriptors = []
+            raise
 
-    def stop(self):
-        os.write(self._stop_write, b"x")
-        self.join(10)
-        for handle in (self._listener, self._stop_read, self._stop_write):
-            os.close(handle)
+    def close(self):
+        """Stop the thread and release every descriptor. Safe to call again."""
+        with self._closing:
+            handles, self._descriptors = self._descriptors, []
+            if not handles:
+                return
+            self._stopping = True
+            if self.ident is not None:
+                os.write(handles[2], b"x")
+                self.join(20)
+                if self.is_alive():
+                    # Closing now could hand its numbers to someone else while it runs.
+                    self._descriptors = handles
+                    raise HarnessRefusal("box_notification_thread_stuck")
+            for handle in handles:
+                os.close(handle)
+
+    def require_alive(self):
+        """Without this thread connect() in the box would hang, so the box has failed."""
+        if self.failure is not None or not self.is_alive():
+            raise HarnessRefusal("box_notification_thread_died")
 
     def run(self):
+        try:
+            self._serve(self._descriptors[1])
+        except BaseException as error:  # noqa: BLE001 - kept for require_alive()
+            self.failure = type(error).__name__
+        if not self._stopping and self.failure is None:
+            self.failure = "stopped"
+
+    def _serve(self, stop):
         poller = select.poll()
         poller.register(self._listener, select.POLLIN)
-        poller.register(self._stop_read, select.POLLIN)
+        poller.register(stop, select.POLLIN)
         while True:
             for handle, event in poller.poll():
-                if handle == self._stop_read:
+                if handle == stop:
                     return
+                if event & select.POLLNVAL:
+                    raise OSError(errno.EBADF, "listener")
                 if event & select.POLLIN:
                     self._one()
                 elif event & (select.POLLHUP | select.POLLERR):
+                    # The last process of the box is gone.
                     poller.unregister(self._listener)
 
     def _one(self):
         buffer = bytearray(80)
         try:
             fcntl.ioctl(self._listener, NOTIF_RECV, buffer)
-        except OSError:
-            return
+        except OSError as error:
+            # The caller was killed before its question was read.
+            if error.errno in (errno.ENOENT, errno.EINTR):
+                return
+            raise
         ident, pid = struct.unpack_from("<QI", buffer)
         fd, address, length = struct.unpack_from("<QQQ", buffer, 32)
         if struct.unpack_from("<i", buffer, 16)[0] == self._socket_call:
             self._unix_stream(ident, address & 0xFFFFFFFF)
             return
         value, error, flags, family = 0, 0, NOTIF_CONTINUE, "unreadable"
+        transport = "unknown"
         try:
             family, host, port = self._address(pid, address, length)
+            if family != "unix":
+                transport = _transport(pid, fd & 0xFFFFFFFF)
             fcntl.ioctl(self._listener, NOTIF_ID_VALID, struct.pack("<Q", ident))
             if family == "unix":
                 source, host = self._unix_paths.get(host), ""
@@ -632,24 +873,22 @@ class _Bridge(threading.Thread):
                 verdict, flags = "bridged", 0
                 if source == "hang":
                     # Self-test only: leave the caller waiting for its timeout.
-                    self.events.append(
-                        {"family": family, "host": host, "port": port, "verdict": "hang"}
-                    )
+                    self._note(family, host, port, transport, "hang")
                     return
                 try:
                     self._substitute(ident, pid, fd & 0xFFFFFFFF, source)
                 except (OSError, ValueError, KeyError, HarnessRefusal):
                     # Any fault here must answer the caller, never hang it.
                     verdict, error = "bridge_failed", -errno.ECONNREFUSED
-            self.events.append(
-                {"family": family, "host": host, "port": port, "verdict": verdict}
-            )
+            self._note(family, host, port, transport, verdict)
         except (OSError, ValueError, struct.error):
             flags, error = 0, -errno.EACCES
-            self.events.append(
-                {"family": family, "host": "", "port": 0, "verdict": "denied"}
-            )
+            self._note(family, "", 0, transport, "denied")
         self._answer(ident, value, error, flags)
+
+    def _note(self, family, host, port, transport, verdict):
+        self.events.append({"family": family, "host": host, "port": port,
+                            "transport": transport, "verdict": verdict})
 
     def _answer(self, ident, value, error, flags):
         try:
@@ -673,6 +912,25 @@ class _Bridge(threading.Thread):
                 fcntl.ioctl(self._listener, NOTIF_ADDFD, request)
             except OSError:
                 self._answer(ident, 0, -errno.EACCES, 0)
+
+    def _dial(self, target):
+        """Connect to a bridge target, checked again because it may have changed since."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(5)
+            if target in self._links:
+                sock.connect(target)
+                return sock
+            folder = _open_service_directory(target, self._roots)
+            try:
+                _require_service_socket(folder, target, missing_ok=False)
+                sock.connect("/proc/self/fd/%d/%s" % (folder, os.path.basename(target)))
+            finally:
+                os.close(folder)
+            return sock
+        except BaseException:
+            sock.close()
+            raise
 
     @staticmethod
     def _address(pid, address, length):
@@ -703,16 +961,9 @@ class _Bridge(threading.Thread):
         with open("/proc/%d/fdinfo/%d" % (pid, fd), encoding="ascii") as handle:
             fields = dict(line.split(":", 1) for line in handle if ":" in line)
         flags = int(fields["flags"].strip(), 8)
-        if callable(source):
-            sock = source()
-        else:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        with sock:
+        with source() if callable(source) else self._dial(source) as sock:
             if sock.family != socket.AF_UNIX:
                 raise HarnessRefusal("ip_socket_refused")
-            sock.settimeout(5)
-            if not callable(source):
-                sock.connect(source)
             sock.setblocking(not flags & os.O_NONBLOCK)
             request = struct.pack(
                 "<QIIII", ident, ADDFD_SETFD, sock.fileno(), fd, flags & os.O_CLOEXEC
@@ -720,76 +971,165 @@ class _Bridge(threading.Thread):
             fcntl.ioctl(self._listener, NOTIF_ADDFD, request)
 
 
+def launch_facts(argv, env, cwd, mode, read_only=(), read_write=(), ports=None,
+                 unix_paths=None, stdin=b"", service_roots=(), test_only_links=(),
+                 test_only_substitutes=None):
+    """Everything that decides what a command can reach. Takes the arguments of run_boxed."""
+    return {
+        "mode": mode, "argv": list(argv), "environment": dict(env), "cwd": cwd,
+        "read_only": list(SYSTEM_READ_ONLY) + list(read_only),
+        "read_write": list(read_write),
+        "ports": {str(port): target for port, target in (ports or {}).items()},
+        "unix_paths": dict(unix_paths or {}),
+        "service_roots": list(service_roots), "links": list(test_only_links),
+        "substitutes": sorted("%s:%d" % key for key in test_only_substitutes or {}),
+        "seccomp_sha256": common.digest(build_filter(_arch(), bool(unix_paths))),
+        "stdin_sha256": common.digest(stdin),
+    }
+
+
+def require_evidence(evidence, session, launch_sha256):
+    """Refuse a start unless passing checks from this session describe this launch."""
+    if not isinstance(evidence, dict) or evidence.get("passed") is not True:
+        raise HarnessRefusal("egress_evidence_missing")
+    if evidence.get("session") != session:
+        raise HarnessRefusal("egress_evidence_stale")
+    if evidence.get("launch_sha256") != launch_sha256:
+        raise HarnessRefusal("egress_evidence_for_another_launch")
+
+
 def run_boxed(
-    argv, env, cwd, mode, read_only=(), read_write=(), ports=None,
-    timeout=60, stdin=b"", unix_paths=None, test_only_substitutes=None,
+    argv, env, cwd, mode, gate=None, read_only=(), read_write=(), ports=None,
+    timeout=60, stdin=b"", unix_paths=None, service_roots=(), test_only_links=(),
+    test_only_substitutes=None,
 ):
     """Run argv in a fresh box and return what the host side observed.
 
     ports maps a loopback port number to a Unix socket path outside the box, and
-    unix_paths does the same for a Unix socket path as the worker names it.
+    unix_paths does the same for a Unix socket path as the worker names it. The sockets
+    have to lie in one of service_roots, which are private directories of this user.
+
+    gate checks the finished box before argv may start in it. It offers launch_sha256,
+    argv, stdin(session), approve(view) and release(). See launch_gate.py.
     """
+    if gate is None:
+        raise HarnessRefusal("egress_gate_missing")
     if mode not in ("netns_lo", "netns_dark"):
         raise HarnessRefusal("no_usable_box_mode")
     if not os.path.isabs(argv[0]):
         raise HarnessRefusal("relative_worker_path")
-    for path in [*(ports or {}).values(), *(unix_paths or {}), *(unix_paths or {}).values()]:
+    targets = [*(ports or {}).values(), *(unix_paths or {}).values()]
+    for path in [*targets, *(unix_paths or {})]:
         if not isinstance(path, str) or not os.path.isabs(path):
             raise HarnessRefusal("bridge_target_not_unix_path")
+    _check_bridge_targets(targets, service_roots, test_only_links,
+                          [*read_only, *read_write])
+    launch_sha256 = common.digest(launch_facts(
+        argv, env, cwd, mode, read_only, read_write, ports, unix_paths, stdin,
+        service_roots, test_only_links, test_only_substitutes))
+    session, evidence, plan = secrets.token_hex(16), None, None
+    if gate is not UNGATED:
+        if gate.launch_sha256 != launch_sha256:
+            raise HarnessRefusal("launch_differs_from_specification")
+        plan = {"argv": list(gate.argv), "stdin": gate.stdin(session)}
+        if len(plan["stdin"].encode()) > MAX_GATE_INPUT:
+            raise HarnessRefusal("gate_input_too_large")
     config = {
         "mode": mode, "argv": list(argv), "env": dict(env), "cwd": cwd,
         "read_only": list(SYSTEM_READ_ONLY) + list(read_only),
-        "read_write": list(read_write), "unix_streams": bool(unix_paths),
+        "read_write": list(read_write), "unix_streams": bool(unix_paths), "gate": plan,
     }
     ours, theirs = socket.socketpair()
-    bridge = None
+    bridge = watch = worker = None
     timed_out = False
-    with ours, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, \
+    with ours, theirs, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, \
             tempfile.TemporaryFile() as feed:
         feed.write(stdin)
         feed.seek(0)
-        with theirs:
-            process = subprocess.Popen(
-                [PYTHON, "-I", "-S", os.path.abspath(__file__), "--box-init",
-                 str(theirs.fileno())],
-                env={"PATH": "/usr/bin:/bin"}, stdin=feed, stdout=out, stderr=err,
-                pass_fds=[theirs.fileno()], start_new_session=True,
-            )
+        process = subprocess.Popen(
+            [PYTHON, "-I", "-S", os.path.abspath(__file__), "--box-init",
+             str(theirs.fileno())],
+            env={"PATH": "/usr/bin:/bin"}, stdin=feed, stdout=out, stderr=err,
+            pass_fds=[theirs.fileno()], start_new_session=True,
+        )
         try:
+            theirs.close()
             ours.settimeout(20)
             ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             _send_message(ours, config)
             listener, pid = _receive_listener(ours)
-            bridge = _Bridge(listener, dict(ports or {}), dict(unix_paths or {}),
-                             dict(test_only_substitutes or {}))
+            bridge = _Bridge(listener, ports, unix_paths, service_roots, test_only_links,
+                             test_only_substitutes)
+            worker = os.pidfd_open(pid)
             enforcement = _verify_enforcement(pid, mode)
-            network = _network_view(pid)
+            watch = _NetworkWatch(pid)
+            network = watch.sample()
             if not is_isolated(network):
                 raise HarnessRefusal("box_network_not_isolated")
             bridge.start()
+            if plan is not None:
+                ours.sendall(b"P")
+                report = _await_gate(ours, bridge)
+                evidence = gate.approve(GateView(
+                    session, launch_sha256, report["returncode"],
+                    report["stdout"].encode(), enforcement,
+                    network_record(network, watch.sample()), list(bridge.events),
+                ))
+                require_evidence(evidence, session, launch_sha256)
+                bridge.require_alive()
+                gate.release()
+            seen = len(bridge.events)
             ours.sendall(b"G")
-            try:
-                process.wait(timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-        except (TimeoutError, ConnectionError):
+            timed_out = _await_exit(process, bridge, timeout)
+        except (OSError, ValueError, struct.error):
             raise HarnessRefusal("box_setup_failed") from None
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            if bridge is not None:
-                if bridge.is_alive():
-                    time.sleep(0.05)
-                    bridge.stop()
-                elif bridge.ident is None:
-                    os.close(bridge._listener)
+            try:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if worker is not None:
+                    # The kernel ends the rest of the box after its first process.
+                    select.select([worker], [], [], 10)
+                if bridge is not None:
+                    bridge.close()
+                last = watch.sample() if watch is not None else None
+            finally:
+                if watch is not None:
+                    watch.close()
+                if worker is not None:
+                    os.close(worker)
         out.seek(0)
         err.seek(0)
         return BoxResult(
-            process.returncode, out.read(), err.read(), timed_out,
-            enforcement, network, bridge.events,
+            process.returncode, out.read(), err.read(), timed_out, enforcement,
+            network_record(network, last), bridge.events[seen:], evidence,
         )
+
+
+def _await_gate(control, bridge):
+    deadline = time.monotonic() + GATE_SECONDS
+    while not select.select([control], [], [], 0.25)[0]:
+        bridge.require_alive()
+        if time.monotonic() >= deadline:
+            raise HarnessRefusal("egress_gate_timed_out")
+    return _recv_message(control)
+
+
+def _await_exit(process, bridge, timeout):
+    """Wait for the box. True when the time was up."""
+    deadline = time.monotonic() + timeout
+    while True:
+        bridge.require_alive()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True
+        try:
+            process.wait(min(left, 0.25))
+        except subprocess.TimeoutExpired:
+            continue
+        bridge.require_alive()
+        return False
 
 
 def _receive_listener(control):

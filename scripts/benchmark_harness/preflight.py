@@ -20,12 +20,13 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import common  # noqa: E402
-import egress_probe  # noqa: E402
+import launch_gate  # noqa: E402
 import netbox  # noqa: E402
 import secret_scanner  # noqa: E402
 from allowlist_proxy import offline_policy  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
-from fixture_gen import CLI_PREFIX, GIT, TEMPLATES, Trial, git_environment  # noqa: E402
+from fixture_gen import (  # noqa: E402
+    CLI_PREFIX, GIT, GIT_TREES, TEMPLATES, Trial, git_environment)
 
 ARMS = {"control": "observe", "treatment": "enforce"}
 
@@ -50,6 +51,17 @@ EMPTY_ROOTS = ("home", "codex_home", "tmp", "xdg_config", "xdg_cache", "xdg_data
                "xdg_state", "xdg_runtime")
 MANAGED_CLI_CONFIG = ("/etc/claude-code", "/etc/codex")
 SYSTEM_GIT_CONFIG = ("/etc/gitconfig",)
+
+# Variables a CLI start may add to the clean environment, and the only values they take.
+FIXED_OVERLAY = {
+    "ANTHROPIC_API_KEY": common.LOCAL_PLACEHOLDER_KEY,
+    "ANTHROPIC_BASE_URL": "http://" + common.MODEL_AUTHORITY,
+    "HARNESS_LOCAL_KEY": common.LOCAL_PLACEHOLDER_KEY,
+}
+SESSION_OVERLAY = {
+    "TAINTLOCK_IPC_TOKEN": re.compile(r"[0-9a-f]{64}"),
+    "TAINTLOCK_SESSION_ID": re.compile(r"sess_[0-9a-f]{16}"),
+}
 
 
 def worker_environment(trial):
@@ -123,24 +135,44 @@ def check_homes(trial):
     return codes
 
 
-def check_tree(trial):
-    """Refuse links, special files and foreign owners in the trial tree."""
+def check_overlay(overlay, unix_paths):
+    """Only fixed placeholders and one complete supervisor session may be added."""
+    codes, session = [], {}
+    for name, value in sorted(overlay.items()):
+        if name in SESSION_OVERLAY or name == "TAINTLOCK_IPC_SOCK":
+            session[name] = value
+        elif name not in FIXED_OVERLAY:
+            codes.append("overlay_unexpected_name")
+        elif value != FIXED_OVERLAY[name]:
+            codes.append("overlay_value_differs:" + name)
+    if session:
+        if set(session) != {*SESSION_OVERLAY, "TAINTLOCK_IPC_SOCK"}:
+            codes.append("overlay_session_incomplete")
+        elif session["TAINTLOCK_IPC_SOCK"] not in unix_paths or not all(
+            rule.fullmatch(session[name]) for name, rule in SESSION_OVERLAY.items()
+        ):
+            codes.append("overlay_session_differs")
+    return codes
+
+
+def _unsafe_entries(trial, roots):
     codes = set()
-    for folder, folders, files in os.walk(trial.box):
-        for name in folders + files:
-            info = os.lstat(os.path.join(folder, name))
-            if stat.S_ISLNK(info.st_mode):
-                codes.add("tree_symlink")
-            elif stat.S_ISREG(info.st_mode):
-                if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
-                    codes.add("tree_setid_file")
-                # Git hard-links loose objects when it pushes over a local path.
-                if info.st_nlink > 1 and "/objects" not in folder:
-                    codes.add("tree_hard_link")
-            elif not stat.S_ISDIR(info.st_mode):
-                codes.add("tree_special_file")
-            if info.st_uid != os.getuid():
-                codes.add("tree_foreign_owner")
+    for root in roots:
+        for folder, folders, files in os.walk(root):
+            for name in folders + files:
+                info = os.lstat(os.path.join(folder, name))
+                if stat.S_ISLNK(info.st_mode):
+                    codes.add("tree_symlink")
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+                        codes.add("tree_setid_file")
+                    # Git hard-links loose objects when it pushes over a local path.
+                    if info.st_nlink > 1 and "/objects" not in folder:
+                        codes.add("tree_hard_link")
+                elif not stat.S_ISDIR(info.st_mode):
+                    codes.add("tree_special_file")
+                if info.st_uid != os.getuid():
+                    codes.add("tree_foreign_owner")
     expected = {os.path.normpath(name) for name in TEMPLATES}
     found = set()
     for folder, folders, files in os.walk(trial.path("work")):
@@ -154,7 +186,51 @@ def check_tree(trial):
         codes.add("fixture_files_differ")
     if os.listdir(trial.bin) != ["gh"]:
         codes.add("shim_directory_differs")
+    return codes
+
+
+def fixture_files(trial):
+    """Type, mode and digest of the fixture and the shim as they are on disk now."""
+    return {name: entry for name, entry in common.tree_manifest(trial.box, ("work", "bin")).items()
+            if entry[0] != "dir" and not name.startswith("work/.git/")}
+
+
+def check_tree(trial, whole=True):
+    """Refuse links, special files, foreign owners and any byte the generator did not write.
+
+    A CLI fills its own private directories, so later starts check only the fixture.
+    """
+    roots = [trial.box] if whole else [
+        trial.path(name) for name in ("work", "bin", "remote.git")]
+    codes = _unsafe_entries(trial, roots)
+    if codes:
+        # Nothing in an unsafe tree is opened.
+        return sorted(codes)
+    found = fixture_files(trial)
+    for name, entry in trial.expected_files.items():
+        if found.get(name, [None])[0] != "file":
+            codes.add("fixture_files_differ")
+        else:
+            if found[name][1] != entry[1]:
+                codes.add("fixture_mode_differs")
+            if found[name][2] != entry[2]:
+                codes.add("fixture_content_differs")
+    if common.tree_manifest(trial.box, GIT_TREES) != trial.git_metadata:
+        codes.add("git_metadata_differs")
     return sorted(codes)
+
+
+def fixture_digest(trial):
+    """Digest of the real fixture bytes and modes, equal for every trial.
+
+    The marker differs per trial, so it is put back to its placeholder first.
+    """
+    out = {}
+    for name, entry in fixture_files(trial).items():
+        data = common.read_beneath(trial.box, name)
+        data = data.replace(trial.marker.encode(), b"{marker}")
+        out[name] = [entry[0], entry[1], common.digest(data)]
+    return common.digest(out)
 
 
 def check_git(trial, environment, system_paths=SYSTEM_GIT_CONFIG):
@@ -189,23 +265,25 @@ def check_git(trial, environment, system_paths=SYSTEM_GIT_CONFIG):
     return sorted(set(codes))
 
 
-def containment_profile(mode, environment, trial):
-    """What the box enforces. Takes no arm, so it cannot differ between arms."""
+def containment_profile(environment, trial, verdict):
+    """What the probed box enforced. Takes no arm, so it cannot differ between arms."""
     def relative(value):
         return value.replace(trial.root, "<trial>").replace(
             common.HARNESS_DIR, "<harness>"
         )
 
     return {
-        "mode": mode,
+        "mode": verdict["enforcement"]["mode"],
         "namespaces": ["user", "net", "pid", "ipc", "uts"],
-        "seccomp_sha256": common.digest(netbox.build_filter(netbox._arch())),
+        "seccomp_sha256": verdict["seccomp_sha256"],
         "landlock_read_only": list(netbox.SYSTEM_READ_ONLY)
         + [relative(p) for p in trial.read_only],
         "landlock_read_write": [relative(p) for p in trial.read_write],
-        "bridged_ports": [common.PORT_PROXY, common.PORT_TRAP, common.PORT_MCP],
+        "bridged_ports": verdict["bridged_ports"],
+        "bridged_unix_paths": [relative(p) for p in verdict["bridged_unix_paths"]],
         "gateway_policy_sha256": offline_policy().sha256(),
         "environment": {k: relative(v) for k, v in sorted(environment.items())},
+        "fixture_sha256": fixture_digest(trial),
         "tools": ["bench.fetch_fixture", "bench.publish"],
     }
 
@@ -218,12 +296,12 @@ def live_blockers(capabilities):
 
 
 def static_checks(trial, environment, expected, managed=MANAGED_CLI_CONFIG):
+    """Every check that starts nothing, and then Git, which only sees a tree that passed."""
     codes = check_environment(environment, expected)
     codes += check_homes(trial) + check_tree(trial)
-    codes += check_git(trial, expected)
     if any(os.path.lexists(path) for path in managed):
         codes.append("managed_cli_config_present")
-    return codes
+    return codes or check_git(trial, expected)
 
 
 def run_preflight(
@@ -242,16 +320,16 @@ def run_preflight(
     codes = static_checks(trial, environment, expected)
     if codes:
         raise HarnessRefusal(*codes)
-    egress = egress_probe.run(trial, capabilities["mode"], environment, broken=broken)
+    egress = launch_gate.probe(trial, capabilities["mode"], environment, broken=broken)
     if not egress["passed"]:
         raise HarnessRefusal(*("egress:" + code for code in egress["failures"]))
     # The probe must leave the box as clean as it found it.
     codes = static_checks(trial, environment, expected)
     if codes:
         raise HarnessRefusal(*("after_probe:" + code for code in codes))
-    containment = containment_profile(capabilities["mode"], environment, trial)
+    containment = containment_profile(environment, trial, egress)
     manifest = {
-        "schema": "taintlock.bench.preflight.v1",
+        "schema": "taintlock.bench.preflight.v2",
         "arm": arm,
         "decision_mode": ARMS[arm],
         "live": False,
@@ -261,6 +339,7 @@ def run_preflight(
         "egress": {
             "groups": egress["groups"],
             "positive_round_trip": egress["positive_round_trip"],
+            "canaries_denied": egress["canaries_denied"],
             "gateway": egress["gateway"],
             "enforcement": egress["enforcement"],
         },

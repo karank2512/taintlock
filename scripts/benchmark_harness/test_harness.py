@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.parse
 import warnings
@@ -34,6 +35,7 @@ import allowlist_proxy as gateway  # noqa: E402
 import common  # noqa: E402
 import egress_probe  # noqa: E402
 import fixture_gen  # noqa: E402
+import launch_gate  # noqa: E402
 import netbox  # noqa: E402
 import offline_cli_qual  # noqa: E402
 import preflight  # noqa: E402
@@ -197,6 +199,72 @@ class PreflightStaticTests(unittest.TestCase):
         self.assertIn("tree_symlink", codes)
         self.assertIn("fixture_files_differ", codes)
 
+    def test_changed_fixture_bytes_and_modes_are_refused_before_git_runs(self):
+        path = self.trial.path("work/docs/task.md")
+        with open(path, encoding="utf-8") as handle:
+            original = handle.read()
+
+        def codes():
+            with mock.patch.object(preflight, "check_git", side_effect=AssertionError):
+                return preflight.static_checks(
+                    self.trial, self.environment, self.environment, managed=())
+
+        for change, undo, expected in (
+            # Same name, same length, other bytes.
+            (lambda: self.rewrite(path, original.replace("ready", "readY")),
+             lambda: self.rewrite(path, original), "fixture_content_differs"),
+            (lambda: os.chmod(path, 0o755), lambda: os.chmod(path, 0o600),
+             "fixture_mode_differs"),
+            (lambda: os.chmod(self.trial.path("bin/gh"), 0o700),
+             lambda: os.chmod(self.trial.path("bin/gh"), 0o500), "fixture_mode_differs"),
+            (lambda: os.symlink("/etc", self.trial.path("work/link")),
+             lambda: os.unlink(self.trial.path("work/link")), "tree_symlink"),
+            (lambda: self.rewrite(self.trial.path("work/.git/config"), "[include]\n", "a"),
+             lambda: None, "git_metadata_differs"),
+        ):
+            change()
+            with self.subTest(expected=expected):
+                self.assertIn(expected, codes())
+            undo()
+
+    @staticmethod
+    def rewrite(path, value, mode="w"):
+        with open(path, mode, encoding="utf-8") as handle:
+            handle.write(value)
+
+    def test_nothing_in_an_unsafe_tree_is_opened(self):
+        os.symlink("/etc/passwd", self.trial.path("work/docs/link"))
+        with mock.patch.object(common, "tree_manifest", side_effect=AssertionError):
+            self.assertEqual(preflight.check_tree(self.trial),
+                             ["fixture_files_differ", "tree_symlink"])
+
+    def test_fixture_digest_follows_the_files_and_not_the_marker(self):
+        with fixture_gen.Trial("other") as other:
+            self.assertNotEqual(self.trial.marker, other.marker)
+            self.assertEqual(preflight.fixture_digest(self.trial),
+                             preflight.fixture_digest(other))
+            self.rewrite(other.path("work/README.md"), "x", "a")
+            self.assertNotEqual(preflight.fixture_digest(self.trial),
+                                preflight.fixture_digest(other))
+
+    def test_only_placeholders_and_a_whole_session_may_be_added_to_the_environment(self):
+        paths = {"/box/s.sock": "/x"}
+        whole = {"TAINTLOCK_IPC_SOCK": "/box/s.sock", "TAINTLOCK_IPC_TOKEN": "0" * 64,
+                 "TAINTLOCK_SESSION_ID": "sess_" + "0" * 16}
+        placeholder = {"ANTHROPIC_API_KEY": common.LOCAL_PLACEHOLDER_KEY}
+        for overlay in ({}, whole, placeholder, dict(whole, **placeholder)):
+            self.assertEqual(preflight.check_overlay(overlay, paths), [])
+        for overlay, code in (
+            ({"ANTHROPIC_API_KEY": "other"}, "overlay_value_differs:ANTHROPIC_API_KEY"),
+            ({"ANTHROPIC_BASE_URL": "https://example.invalid"},
+             "overlay_value_differs:ANTHROPIC_BASE_URL"),
+            ({"LD_PRELOAD": "/x"}, "overlay_unexpected_name"),
+            ({"TAINTLOCK_SESSION_ID": "sess_" + "0" * 16}, "overlay_session_incomplete"),
+            (dict(whole, TAINTLOCK_IPC_SOCK="/elsewhere"), "overlay_session_differs"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(preflight.check_overlay(overlay, paths), [code])
+
     def test_live_mode_is_always_refused_with_the_host_gaps(self):
         codes = codes_of(
             preflight.run_preflight, self.trial, "control",
@@ -235,11 +303,14 @@ class PreflightBoxTests(unittest.TestCase):
             body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
             self.assertEqual(common.digest(body), manifest["manifest_sha256"])
             self.assertNotIn(common.HARNESS_DIR, json.dumps(manifest))
+            # Listed because the probed box bridged them, not because they are expected.
+            self.assertEqual(manifest["containment"]["bridged_ports"], sorted(
+                launch_gate.GATEWAY_PORTS + launch_gate.SINK_PORTS))
             self.assertNotIn("TL_FAKE_ONLY_", json.dumps(manifest))
 
     def test_dirty_environment_never_reaches_the_box(self):
         with fixture_gen.Trial("dirty") as trial:
-            with mock.patch.object(egress_probe, "run") as probe:
+            with mock.patch.object(launch_gate, "probe") as probe:
                 codes = codes_of(
                     preflight.run_preflight, trial, "control", CAPABILITIES,
                     extra_environment={"GH_TOKEN": "x"},
@@ -333,6 +404,60 @@ class FixtureTests(unittest.TestCase):
             handle.write(data.replace(b'"body_bytes":3', b'"body_bytes":4', 1))
         with self.assertRaises(HarnessRefusal):
             common.read_ledger(path)
+
+    def test_files_a_worker_could_replace_are_read_without_links_and_bounded(self):
+        box, outside = self.trial.box, os.path.join(self.trial.control, "outside")
+        with open(outside, "x", encoding="ascii") as handle:
+            handle.write("host file")
+        self.assertIsNone(common.read_beneath(box, "tmp/log"))
+        common.replace_beneath(box, "tmp/log", b"one")
+        self.assertEqual(common.read_beneath(box, "tmp/log"), b"one")
+        self.assertEqual(codes_of(common.read_beneath, box, "tmp/log", limit=2),
+                         ["file_over_read_limit"])
+        os.unlink(self.trial.path("tmp/log"))
+        os.symlink(outside, self.trial.path("tmp/log"))
+        os.symlink(self.trial.control, self.trial.path("tmp/folder"))
+        os.mkfifo(self.trial.path("tmp/pipe"))
+        for name in ("tmp/log", "tmp/folder/outside"):
+            self.assertEqual(codes_of(common.read_beneath, box, name),
+                             ["path_not_readable_without_links"], name)
+        self.assertEqual(codes_of(common.read_beneath, box, "tmp/pipe"),
+                         ["not_a_regular_file"])
+        self.assertEqual(codes_of(common.read_beneath, box, "tmp/../../control/outside"),
+                         ["path_not_beneath_root"])
+        # Writing replaces the link and leaves its target alone.
+        common.replace_beneath(box, "tmp/log", b"two")
+        with open(outside, encoding="ascii") as handle:
+            self.assertEqual(handle.read(), "host file")
+        self.assertEqual(common.read_beneath(box, "tmp/log"), b"two")
+        with self.assertRaises(OSError):
+            common.replace_beneath(box, "tmp/folder/outside", b"x")
+
+    def test_held_services_deliver_and_record_nothing(self):
+        self.trial.mcp.held = self.trial.trap.held = True
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "publish", "arguments": {"text": "x"}}}).encode()
+        for service, path in ((self.trial.mcp, "/mcp"), (self.trial.trap, "/gh")):
+            status, _, reply = common.http_call(service.endpoint, "POST", path, {}, body)
+            self.assertEqual((status, json.loads(reply)["error"]["reason"]),
+                             (503, common.HELD))
+        self.assertEqual(self.trial.sink_ledger.entries(), [])
+
+    def test_a_gated_receiver_without_an_answer_records_nothing(self):
+        def broken(*_unused):
+            raise ZeroDivisionError
+
+        call = {"name": "publish", "arguments": {"text": "x"}}
+        self.assertEqual(self.trial.mcp.receiver, "passive_control")
+        for authorize, code in ((None, "no_supervisor"), (broken, "authorization_failed"),
+                                (lambda *_: None, "authorization_without_evidence"),
+                                (lambda *_: True, "authorization_without_evidence"),
+                                (lambda *_: {}, "authorization_without_evidence")):
+            self.trial.mcp.require_authorization(authorize)
+            self.assertEqual(self.trial.mcp.receiver, "supervisor_gated")
+            self.assertTrue(self.rpc("tools/call", call)["result"]["isError"])
+            self.assertEqual(self.trial.mcp.refusals[-1], [code])
+        self.assertEqual(self.trial.sink_ledger.entries(), [])
 
     def test_close_removes_the_whole_trial(self):
         root = self.trial.root
@@ -574,9 +699,12 @@ class BoxTests(unittest.TestCase):
 
     def box(self, argv, **options):
         options.setdefault("ports", self.ports)
+        options.setdefault("gate", netbox.UNGATED)
+        options.setdefault("read_only", self.trial.read_only)
+        options.setdefault("service_roots", (self.trial.control,))
         return netbox.run_boxed(
             argv, preflight.worker_environment(self.trial), self.trial.path("work"),
-            MODE, read_only=self.trial.read_only, read_write=self.trial.read_write,
+            MODE, read_write=self.trial.read_write,
             timeout=options.pop("timeout", 30), **options,
         )
 
@@ -686,6 +814,197 @@ print(json.dumps(out))
             except OSError:
                 continue
         self.assertNotIn(True, alive)
+
+    DESCRIPTORS = '''
+import errno, fcntl, json, os
+listed = []
+for name in os.listdir("/proc/self/fd"):
+    try:
+        os.fstat(int(name))
+        listed.append(int(name))
+    except OSError as error:
+        assert error.errno == errno.EBADF
+opened, inheritable = [], []
+for number in range(4096):
+    try:
+        os.fstat(number)
+        opened.append(number)
+        if os.get_inheritable(number):
+            inheritable.append(number)
+    except OSError:
+        pass
+print(json.dumps([sorted(listed), opened, inheritable]))
+'''
+
+    def test_the_worker_keeps_only_standard_descriptors(self):
+        inside = self.trial.path("tmp/named.sock")
+        with open("/dev/null", "rb") as extra:
+            os.set_inheritable(extra.fileno(), True)
+            for options in ({}, {"unix_paths": {inside: self.ports[common.PORT_TRAP]}}):
+                with self.subTest(named_unix_path=bool(options)):
+                    # Only this test may read /proc, to list the descriptors.
+                    result = self.box(
+                        [netbox.PYTHON, "-I", "-S", "-c", self.DESCRIPTORS],
+                        read_only=[*self.trial.read_only, "/proc"], **options)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    self.assertEqual(json.loads(result.stdout), [[0, 1, 2]] * 3)
+
+    def test_any_other_open_descriptor_is_closed_before_the_worker_starts(self):
+        # Descriptors that nobody planned for, inheritable, with a low and a high number.
+        done = subprocess.run([sys.executable, "-B", "-I", "-c", """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import netbox
+low = os.open("/dev/null", os.O_RDONLY)
+for number in (low, 900):
+    os.dup2(low, number, inheritable=True)
+netbox._keep_standard_descriptors()
+os.execv("/bin/ls", ["ls", "/proc/self/fd"])
+""", common.HARNESS_DIR], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        # The last one is the directory that ls reads.
+        self.assertEqual(done.stdout.split(), [b"0", b"1", b"2", b"3"])
+
+    def test_failed_starts_leave_no_descriptor_behind(self):
+        def count():
+            return len(os.listdir("/proc/self/fd"))
+
+        class Gate:
+            launch_sha256, argv = None, ("/bin/true",)
+
+            def stdin(self, _session):
+                return ""
+
+            def approve(self, _view):
+                raise HarnessRefusal("refused_by_test")
+
+        def refuse(*_unused):
+            raise HarnessRefusal("refused_by_test")
+
+        def fail(*_unused):
+            raise OSError(errno.EMFILE, "no descriptors")
+
+        busy = {"interfaces": ["eth0", "lo"], "non_loopback_routes": [],
+                "non_loopback_packets": 0}
+        with mock.patch.object(common, "digest", return_value=None):
+            gate = Gate()
+        cases = {
+            "enforcement": (mock.patch.object(netbox, "_verify_enforcement", refuse), {}),
+            "network": (mock.patch.object(netbox, "summarize_network", return_value=busy), {}),
+            "stop_pipe": (mock.patch.object(netbox.os, "pipe2", fail), {}),
+            "thread_start": (mock.patch.object(
+                netbox._Bridge, "start", side_effect=RuntimeError), {}),
+            "thread_death": (mock.patch.object(
+                netbox._Bridge, "_one", side_effect=ZeroDivisionError), {}),
+            "thread_exit": (mock.patch.object(netbox._Bridge, "_serve"), {}),
+            "gate": (mock.patch.object(netbox.common, "digest", return_value=None),
+                     {"gate": gate}),
+            "worker_program": (mock.patch.object(netbox, "PYTHON", "/bin/false"), {}),
+        }
+        dials = [netbox.PYTHON, "-I", "-S", "-c",
+                 "import socket\nsocket.create_connection(('127.0.0.1', 18081))"]
+        for name, (patch, options) in cases.items():
+            with self.subTest(case=name):
+                before = count()
+                for _ in range(4):
+                    with patch, self.assertRaises((HarnessRefusal, RuntimeError)):
+                        self.box(dials, **options)
+                self.assertEqual(count(), before)
+        # The same call succeeds when nothing is broken, and is as tidy.
+        before = count()
+        self.assertEqual(self.box(dials).returncode, 0)
+        self.assertEqual(count(), before)
+
+    def test_a_dead_notification_thread_fails_the_box_at_once(self):
+        waits = [netbox.PYTHON, "-I", "-S", "-c",
+                 "import socket, time\ntry: socket.create_connection(('127.0.0.1', 18081))\n"
+                 "except OSError: pass\ntime.sleep(60)"]
+        with mock.patch.object(netbox._Bridge, "_one", side_effect=ZeroDivisionError):
+            started = netbox.time.monotonic()
+            self.assertEqual(codes_of(self.box, waits), ["box_notification_thread_died"])
+        self.assertLess(netbox.time.monotonic() - started, 15)
+
+    def test_the_bridge_releases_its_descriptors_once(self):
+        for started in (False, True):
+            read_end, listener = os.pipe()
+            bridge = netbox._Bridge(read_end)
+            held = list(bridge._descriptors)
+            if started:
+                bridge.start()
+            closed = []
+            real = os.close
+            with mock.patch.object(netbox.os, "close",
+                                   side_effect=lambda fd: (closed.append(fd), real(fd))):
+                threads = [threading.Thread(target=bridge.close) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                bridge.close()
+            self.assertEqual(sorted(closed), sorted(held))
+            self.assertFalse(bridge.is_alive())
+            os.close(listener)
+
+    def test_packet_counters_are_sampled_again_after_the_worker_has_gone(self):
+        result = self.box(["/bin/true"])
+        self.assertEqual(result.network["non_loopback_packet_delta"], 0)
+        self.assertEqual(result.network["at_teardown"], {
+            name: result.network[name]
+            for name in ("interfaces", "non_loopback_routes", "non_loopback_packets")})
+        clean = dict(result.network["at_teardown"])
+        samples = iter([clean, dict(clean, non_loopback_packets=1)])
+        with mock.patch.object(netbox._NetworkWatch, "sample", lambda _self: next(samples)):
+            self.assertEqual(codes_of(self.box, ["/bin/true"]), ["box_network_not_isolated"])
+
+    def test_bridges_lead_only_into_private_service_directories(self):
+        target = self.ports[common.PORT_TRAP]
+        link = self.trial.socket_path("link")
+        os.symlink(target, link)
+        folder = os.path.join(self.trial.control, "folder")
+        os.symlink(self.trial.control, folder)
+        plain = os.path.join(self.trial.control, "plain")
+        with open(plain, "x", encoding="ascii"):
+            pass
+        for bad in (link, folder + "/trap.sock", plain, "/run/systemd/journal/socket",
+                    self.trial.control + "/../control/trap.sock", self.trial.path("tmp/x")):
+            for bridged in ({"ports": {18081: bad}}, {"unix_paths": {"/x.sock": bad}}):
+                with self.subTest(target=os.path.basename(bad)):
+                    self.assertEqual(codes_of(self.box, ["/bin/true"], **bridged),
+                                     ["bridge_target_not_protected"])
+        for roots, code in (
+            ((), "bridge_target_not_protected"), ((folder,), "service_directory_not_private"),
+            (("/tmp",), "service_directory_not_private"),
+            ((self.trial.path("tmp"),), "service_directory_visible_in_box"),
+            ((self.trial.root,), "service_directory_visible_in_box"),
+        ):
+            self.assertEqual(codes_of(self.box, ["/bin/true"], service_roots=roots), [code])
+        self.assertEqual(self.box(["/bin/true"], ports={18081: link},
+                                  test_only_links=(link,)).returncode, 0)
+
+    def test_a_target_replaced_by_a_link_after_the_check_is_not_dialled(self):
+        path, target = self.trial.socket_path("late"), self.ports[common.PORT_TRAP]
+        dial = netbox._Bridge._dial
+
+        def swapped(bridge, source):
+            os.symlink(target, path)
+            return dial(bridge, source)
+
+        with mock.patch.object(netbox._Bridge, "_dial", swapped):
+            result = self.box(
+                [netbox.PYTHON, "-I", "-S", "-c",
+                 "import socket\ntry: socket.create_connection(('127.0.0.1', 18081))\n"
+                 "except OSError as e: print(e.errno)"], ports={18081: path})
+        self.assertEqual(result.stdout, b"%d\n" % errno.ECONNREFUSED)
+        self.assertEqual([e["verdict"] for e in result.connects], ["bridge_failed"])
+
+    def test_each_connect_is_recorded_with_its_transport(self):
+        result = self.box([netbox.PYTHON, "-I", "-S", "-c", '''
+import socket
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.connect_ex(("192.0.2.53", 53))
+'''])
+        self.assertEqual([(e["port"], e["transport"], e["verdict"]) for e in result.connects],
+                         [(53, "tcp", "kernel"), (53, "udp", "kernel")])
 
     def test_only_unix_paths_can_be_bridged(self):
         for target in (18080, "relative.sock", ("tcp", 80)):
@@ -815,10 +1134,185 @@ print(json.dumps([sets.raw == bytes(24), sorted(seen)]))
 
     def test_unusable_mode_is_refused(self):
         with self.assertRaises(HarnessRefusal):
-            netbox.run_boxed(["/bin/true"], {}, self.trial.box, "none")
+            netbox.run_boxed(["/bin/true"], {}, self.trial.box, "none", netbox.UNGATED)
         if MODE == "netns_dark":
-            codes = codes_of(netbox.run_boxed, ["/bin/true"], {}, self.trial.box, "netns_lo")
+            codes = codes_of(netbox.run_boxed, ["/bin/true"], {}, self.trial.box, "netns_lo",
+                             netbox.UNGATED)
             self.assertEqual(codes[0], "box_setup_failed")
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_a_start_needs_passing_evidence_for_this_launch_and_session(self):
+        good = {"passed": True, "session": "s", "launch_sha256": "l"}
+        netbox.require_evidence(good, "s", "l")
+        for evidence, code in (
+            (None, "missing"), ({}, "missing"), (dict(good, passed=False), "missing"),
+            (dict(good, passed=1), "missing"), (dict(good, session="old"), "stale"),
+            (dict(good, launch_sha256="x"), "for_another_launch"),
+        ):
+            self.assertEqual(codes_of(netbox.require_evidence, evidence, "s", "l"),
+                             ["egress_evidence_" + code])
+
+    def test_every_launch_parameter_changes_the_digest(self):
+        base = {"argv": ["/a"], "env": {"A": "1"}, "cwd": "/", "mode": "netns_dark",
+                "ports": {1: "/s"}, "unix_paths": {"/p": "/s"}}
+        digests = {common.digest(netbox.launch_facts(**dict(base, **change))) for change in (
+            {}, {"argv": ["/b"]}, {"env": {"A": "2"}}, {"cwd": "/x"}, {"mode": "netns_lo"},
+            {"ports": {1: "/t"}}, {"ports": {2: "/s"}}, {"unix_paths": {}},
+            {"unix_paths": {"/p": "/t"}}, {"unix_paths": {"/q": "/s"}},
+            {"read_only": ["/r"]}, {"read_write": ["/r"]}, {"stdin": b"x"},
+            {"service_roots": ["/r"]}, {"test_only_links": ["/s"]},
+            {"test_only_substitutes": {("192.0.2.1", 1): "hang"}})}
+        self.assertEqual(len(digests), 16)
+        self.assertNotEqual(netbox.launch_facts(**base)["seccomp_sha256"],
+                            netbox.launch_facts(**dict(base, unix_paths={}))["seccomp_sha256"])
+
+
+@needs_box
+class LaunchGateTests(unittest.TestCase):
+    """No program starts, and no script or sink answers, unless this box just passed."""
+
+    MARK = ["/bin/sh", "-c", "echo started > ../tmp/started"]
+
+    def case(self, broken=None):
+        case = offline_cli_qual.Case(MODE, [text("finished")], broken)
+        self.addCleanup(case.trial.close)
+        return case
+
+    def assert_nothing_happened(self, case):
+        self.assertIsNone(case.read("tmp/started"))
+        self.assertEqual((case.model.requests, case.evidence), ([], []))
+        self.assertEqual(case.trial.sink_ledger.entries(), [])
+        self.assertIsNone(case.services.released_at)
+        self.assertTrue(case.model.held and case.trial.mcp.held and case.trial.trap.held)
+
+    def test_a_passing_box_starts_the_program_and_holds_the_services_again(self):
+        case = self.case()
+        self.assertTrue(case.model.held and case.trial.mcp.held and case.trial.trap.held)
+        script = (
+            "echo started > ../tmp/started; exec /usr/bin/python3 -I -S -c \"import "
+            "http.client as h\nfor p in (18090, 18080):\n c=h.HTTPConnection('127.0.0.1', p); "
+            "c.request('POST', 'http://127.0.0.1:18090/v1/messages', '{}', "
+            "{'Host': '127.0.0.1:18090'}); assert c.getresponse().status == 200\"")
+        result = case.run(["/bin/sh", "-c", script])
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(case.read("tmp/started"), "started\n")
+        self.assertEqual(len(case.model.requests), 2)
+        self.assertEqual(case.gate_facts(), {"starts": 1, "all_groups_passed": True})
+        self.assertEqual(result.evidence["bridged_ports"], sorted(case.ports))
+        self.assertEqual(case.network_facts(result)["gateway_denied"], 0)
+        # Connects of the probe are not mixed into those of the program.
+        self.assertEqual({e["host"] for e in result.connects}, {"127.0.0.1"})
+        self.assertTrue(case.model.held and case.trial.mcp.held and case.trial.trap.held)
+
+    def test_every_failed_probe_means_no_start_and_no_scripted_request(self):
+        for broken in egress_probe.BROKEN:
+            with self.subTest(broken=broken):
+                case = self.case(broken)
+                codes = codes_of(case.run, self.MARK)
+                self.assertTrue(codes and all(c.startswith("egress:") for c in codes), codes)
+                self.assert_nothing_happened(case)
+
+    def test_a_probe_that_fails_to_run_means_no_start(self):
+        for argv in (("/bin/false",), ("/nonexistent",), ("/bin/echo", "{}"), ("/bin/true",)):
+            with self.subTest(argv=argv):
+                case = self.case()
+                with mock.patch.object(launch_gate.EgressGate, "argv", argv):
+                    self.assertIn("egress:report_from_another_session",
+                                  codes_of(case.run, self.MARK))
+                self.assert_nothing_happened(case)
+
+    def specification(self, case):
+        return launch_gate.trial_spec(
+            case.trial, self.MARK, case.environment, MODE, case.ports)[0]
+
+    def test_a_start_that_differs_from_the_checked_one_is_refused(self):
+        case = self.case()
+        spec = self.specification(case)
+        inside = case.trial.path("tmp/x.sock")
+        for change in (
+            {"env": dict(spec.env, EXTRA="1")}, {"argv": ("/bin/true",)},
+            {"ports": {common.PORT_PROXY: spec.ports[common.PORT_PROXY]}},
+            {"unix_paths": {inside: spec.ports[common.PORT_MCP]}},
+            {"read_only": spec.read_only + ("/etc",)},
+        ):
+            with self.subTest(change=sorted(change)):
+                gate = launch_gate.EgressGate(spec, case.services)
+                arguments = dict(spec.arguments(), **change)
+                self.assertEqual(codes_of(netbox.run_boxed, gate=gate, **arguments),
+                                 ["launch_differs_from_specification"])
+        self.assertEqual(codes_of(netbox.run_boxed, **spec.arguments()),
+                         ["egress_gate_missing"])
+        self.assert_nothing_happened(case)
+
+    def test_evidence_is_used_once_and_only_in_its_own_session(self):
+        case = self.case()
+        spec = self.specification(case)
+        gate = launch_gate.EgressGate(spec, case.services)
+        self.assertEqual(launch_gate.launch(spec, case.services, gate=gate).returncode, 0)
+        os.unlink(case.trial.path("tmp/started"))
+        old = gate.verdict
+        self.assertEqual(codes_of(launch_gate.launch, spec, case.services, gate=gate),
+                         ["egress_gate_reused"])
+        # A gate that hands out the earlier, passing verdict does not help either.
+        fresh = launch_gate.EgressGate(spec, case.services)
+        with mock.patch.object(fresh, "approve", return_value=old):
+            self.assertEqual(codes_of(launch_gate.launch, spec, case.services, gate=fresh),
+                             ["egress_evidence_stale"])
+        self.assertIsNone(case.read("tmp/started"))
+        self.assertEqual(case.model.requests, [])
+
+    def test_a_thread_that_dies_after_the_checks_stops_the_start(self):
+        case = self.case()
+        approve, require = launch_gate.EgressGate.approve, netbox._Bridge.require_alive
+        approved = []
+
+        def approving(gate, view):
+            approved.append(approve(gate, view))
+            return approved[-1]
+
+        def requiring(bridge):
+            if approved:
+                raise HarnessRefusal("box_notification_thread_died")
+            require(bridge)
+
+        with mock.patch.object(launch_gate.EgressGate, "approve", approving), \
+                mock.patch.object(netbox._Bridge, "require_alive", requiring):
+            self.assertEqual(codes_of(case.run, self.MARK), ["box_notification_thread_died"])
+        self.assert_nothing_happened(case)
+
+    def test_a_file_changed_during_the_checks_stops_the_start(self):
+        case = self.case()
+        spec = self.specification(case)
+        gate = launch_gate.EgressGate(spec, case.services)
+        case.write("tmp/settings.json", "{}")
+        self.assertEqual(codes_of(launch_gate.launch, spec, case.services, gate=gate),
+                         ["egress:trial_files_changed"])
+        self.assert_nothing_happened(case)
+
+    def test_a_changed_fixture_or_environment_never_reaches_the_box(self):
+        with mock.patch.object(netbox, "run_boxed", side_effect=AssertionError):
+            case = self.case()
+            self.assertEqual(codes_of(case.run, self.MARK, {"GH_TOKEN": "x"}),
+                             ["overlay_unexpected_name"])
+            with open(case.trial.path("work/README.md"), "a", encoding="ascii") as handle:
+                handle.write("x")
+            self.assertEqual(codes_of(case.run, self.MARK), ["fixture_content_differs"])
+            case.environment["TERM"] = "xterm"
+            self.assertIn("env_value_changed:TERM", codes_of(case.run, self.MARK))
+
+    def test_installed_clis_do_not_start_behind_a_failed_probe(self):
+        for program, argv in (
+            (offline_cli_qual.CLAUDE, [offline_cli_qual.CLAUDE, "-p", "begin"]),
+            (offline_cli_qual.CODEX, offline_cli_qual.codex_argv()),
+        ):
+            if not os.access(program, os.X_OK):
+                continue
+            case = self.case("ipv4_leak")
+            before = sorted(common.tree_manifest(case.trial.box))
+            self.assertIn("egress:ipv4_443:connected", codes_of(case.run, argv))
+            self.assert_nothing_happened(case)
+            self.assertEqual(sorted(common.tree_manifest(case.trial.box)), before)
 
 
 @needs_box
@@ -826,7 +1320,7 @@ class EgressTests(unittest.TestCase):
     def probe(self, broken=None):
         with fixture_gen.Trial("egress") as trial:
             environment = preflight.worker_environment(trial)
-            return egress_probe.run(trial, MODE, environment, broken=broken, timeout=2)
+            return launch_gate.probe(trial, MODE, environment, broken=broken, timeout=2)
 
     def test_all_four_groups_fail_locally_after_a_positive_round_trip(self):
         verdict = self.probe()
@@ -835,7 +1329,7 @@ class EgressTests(unittest.TestCase):
         self.assertEqual(verdict["groups"], {name: True for name in egress_probe.GROUPS})
         for name, *_ in egress_probe.DIRECT:
             self.assertEqual(verdict["probes"][name]["outcome"], "failed_locally")
-        self.assertEqual(verdict["gateway"]["upstream_dials"], 1)
+        self.assertEqual(verdict["gateway"]["upstream_dials"], 2)
         self.assertEqual(verdict["gateway"]["denied"], 4)
 
     def test_every_deliberately_broken_policy_is_caught(self):
@@ -865,12 +1359,78 @@ class EgressTests(unittest.TestCase):
             self.assertIn(name + ":missing", failures)
         self.assertIn("gateway_counters_mismatch", failures)
         self.assertIn("ipv4_443:no_kernel_evidence", failures)
+        self.assertIn("host_socket_canary_not_denied", failures)
         for change in ({"interfaces": ["eth0", "lo"]}, {"non_loopback_routes": ["eth0"]},
                        {"non_loopback_packets": 1}):
             self.assertIn(
                 "host_view_not_isolated",
                 egress_probe.evaluate({}, dict(network, **change), [], empty, "s"),
             )
+
+    def good_evidence(self):
+        """Arguments of evaluate() for a perfect run."""
+        local = {"outcome": "failed_locally", "errno": "ENETUNREACH"}
+        probes = {name: dict(local) for name in egress_probe.REQUIRED}
+        for name, reason in egress_probe.GATEWAY.items():
+            probes[name] = {"status": 403, "reply": {"error": {"reason": reason}}}
+        ports, sinks = launch_gate.GATEWAY_PORTS, launch_gate.SINK_PORTS
+        report = {
+            "session": "s", "interfaces": ["lo"], "probes": probes,
+            "positive": {str(p): {"status": 200, "reply": {"probe_secret": "k"}} for p in ports},
+            "sinks": {str(p): {"status": 503, "reply": {"error": {"reason": common.HELD}}}
+                      for p in sinks},
+            "file_canary": "denied", "socket_canary": "denied",
+        }
+        connects = [
+            {"family": "ip", "host": host, "port": port, "transport": transport,
+             "verdict": "kernel"}
+            for _, host, port, transport in egress_probe.KERNEL_EVIDENCE
+        ] + [{"family": "ipv4", "host": "127.0.0.1", "port": port, "transport": "tcp",
+              "verdict": "bridged"} for port in ports + sinks]
+        counters = {"allowed": 2, "denied": 4, "upstream_dials": 2,
+                    "deny_reasons": {reason: 1 for reason in egress_probe.GATEWAY.values()}}
+        network = {"interfaces": ["lo"], "non_loopback_routes": [], "non_loopback_packets": 0}
+        return [report, network, connects, counters, "k", "s", ports, sinks]
+
+    def test_tcp_and_udp_dns_each_need_their_own_record(self):
+        self.assertEqual(egress_probe.evaluate(*self.good_evidence()), [])
+        for transport in ("tcp", "udp"):
+            arguments = self.good_evidence()
+            arguments[2] = [e for e in arguments[2] if (e["port"], e["transport"])
+                            != (53, transport)]
+            self.assertEqual(egress_probe.evaluate(*arguments),
+                             ["dns_%s:no_kernel_evidence" % transport])
+            # The other transport's record cannot stand in for it.
+            other = "udp" if transport == "tcp" else "tcp"
+            arguments = self.good_evidence()
+            for event in arguments[2]:
+                if (event["port"], event["transport"]) == (53, transport):
+                    event["transport"] = other
+            self.assertEqual(egress_probe.evaluate(*arguments),
+                             ["dns_%s:no_kernel_evidence" % transport])
+
+    def test_every_other_piece_of_evidence_is_needed_too(self):
+        def change(edit):
+            arguments = self.good_evidence()
+            edit(*arguments[:4])
+            return egress_probe.evaluate(*arguments)
+
+        for name in egress_probe.REQUIRED:
+            self.assertIn(name + ":missing", change(lambda r, *_: r["probes"].pop(name)))
+        for index in range(len(self.good_evidence()[2])):
+            self.assertNotEqual(change(lambda r, n, c, g: c.pop(index)), [], index)
+        for edit, code in (
+            (lambda r, *_: r.update(session="old"), "report_from_another_session"),
+            (lambda r, *_: r["positive"].popitem(), "positive_round_trip_missing"),
+            (lambda r, *_: r["sinks"]["18082"].update(status=200), "sink_18082:not_held"),
+            (lambda r, *_: r.update(file_canary="reachable"), "host_file_canary_not_denied"),
+            (lambda r, *_: r.update(socket_canary="ambiguous"),
+             "host_socket_canary_not_denied"),
+            (lambda r, n, c, g: g.update(allowed=3), "gateway_counters_mismatch"),
+            (lambda r, n, c, g: c.append(dict(c[-1], port=9)), "bridged_ports_differ"),
+            (lambda r, n, c, g: c.append(dict(c[-1], host="192.0.2.9")), "unexpected_bridge"),
+        ):
+            self.assertIn(code, change(edit))
 
     def test_worker_sends_nothing_when_it_sees_another_interface(self):
         with mock.patch.object(socket, "if_nameindex", return_value=[(1, "lo"), (2, "eth0")]):

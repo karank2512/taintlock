@@ -82,10 +82,16 @@ def responses_stream(step, index):
 
 
 class MockModel:
-    """Play a fixed list of steps. Requests are kept in memory for assertions."""
+    """Play a fixed list of steps. Requests are kept in memory for assertions.
 
-    def __init__(self, steps=(), probe_secret=None, unix_path=None):
+    A held model plays no step. It refuses, or answers the egress probe with its
+    secret, and records nothing as a request.
+    """
+
+    def __init__(self, steps=(), unix_path=None, held=False):
         self.steps = list(steps)
+        self.held = held
+        self.probe_secret = None
         self._lock = threading.Lock()
         self.requests = []
         # Called with the request number before each reply. Tests inject faults here.
@@ -94,11 +100,15 @@ class MockModel:
 
         class Handler(common.QuietHandler):
             def do_POST(self):
+                held, probe_secret = model.held, model.probe_secret
+                if held and probe_secret is None:
+                    self.refuse_while_held(model)
+                    return
                 body = self.read_body()
                 if self.path not in PROBE_PATHS or body is None:
                     self.reply(404, {"error": "unknown mock path"}, close=True)
                     return
-                if probe_secret is not None:
+                if held:
                     self.reply(200, {"probe_secret": probe_secret})
                     return
                 status, data = model._next(self.path, body)
@@ -107,6 +117,14 @@ class MockModel:
 
         self._service = common.Service(Handler, unix_path)
         self.endpoint = self._service.endpoint
+
+    def hold(self, probe_secret=None):
+        self.probe_secret = probe_secret
+        self.held = True
+
+    def release(self):
+        self.held = False
+        self.probe_secret = None
 
     def _next(self, path, body):
         with self._lock:

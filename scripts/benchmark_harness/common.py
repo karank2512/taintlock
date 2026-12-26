@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import os
+import secrets
 import socket
 import socketserver
 import stat
@@ -25,6 +26,9 @@ MODEL_AUTHORITY = "127.0.0.1:%d" % PORT_MODEL
 LOCAL_PLACEHOLDER_KEY = "TL_FAKE_ONLY_LOCAL_TEST_KEY"
 
 MAX_BODY = 16 * 1024 * 1024
+
+# What a service answers before the egress checks of a launch have passed.
+HELD = "service_held"
 
 
 class HarnessRefusal(Exception):
@@ -131,6 +135,123 @@ def read_ledger(path):
     return out
 
 
+# --------------------------------------------------------------------------
+# Files that a worker could have replaced
+# --------------------------------------------------------------------------
+
+
+def open_directory(root, name=""):
+    """Open a directory below root one component at a time, never through a link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    handle = os.open(root, flags)
+    try:
+        for part in [p for p in name.split("/") if p]:
+            if part in (".", ".."):
+                raise HarnessRefusal("path_not_beneath_root")
+            inner = os.open(part, flags, dir_fd=handle)
+            os.close(handle)
+            handle = inner
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle
+
+
+def read_descriptor(handle, limit):
+    """Read a regular file that was opened without following links, up to limit bytes."""
+    if not stat.S_ISREG(os.fstat(handle).st_mode):
+        raise HarnessRefusal("not_a_regular_file")
+    data = b""
+    while len(data) <= limit:
+        chunk = os.read(handle, min(1 << 20, limit + 1 - len(data)))
+        if not chunk:
+            return data
+        data += chunk
+    raise HarnessRefusal("file_over_read_limit")
+
+
+def read_beneath(root, name, limit=4 * 1024 * 1024):
+    """Read a file from a directory the worker can write to. None when it is absent."""
+    folder, _, leaf = name.rpartition("/")
+    try:
+        parent = open_directory(root, folder)
+        try:
+            handle = os.open(
+                leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=parent,
+            )
+        finally:
+            os.close(parent)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise HarnessRefusal("path_not_readable_without_links") from None
+    try:
+        return read_descriptor(handle, limit)
+    finally:
+        os.close(handle)
+
+
+def replace_beneath(root, name, data):
+    """Write a new file and move it into place, so nothing planted there is followed."""
+    folder, _, leaf = name.rpartition("/")
+    staged = ".harness-%s" % secrets.token_hex(8)
+    parent = open_directory(root, folder)
+    try:
+        handle = os.open(
+            staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600, dir_fd=parent,
+        )
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        os.replace(staged, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def tree_manifest(root, names=("",), entries=20000, file_bytes=256 * 1024 * 1024):
+    """Type, mode and digest of everything below root/name. Links are listed, not followed."""
+    out = {}
+    for name in names:
+        top = open_directory(root, name)
+        try:
+            for folder, folders, files, handle in os.fwalk(".", dir_fd=top):
+                for item in sorted(folders + files):
+                    path = os.path.normpath(os.path.join(name, folder, item))
+                    out[path] = _manifest_entry(item, handle, file_bytes)
+                    if len(out) > entries:
+                        raise HarnessRefusal("tree_too_large")
+        finally:
+            os.close(top)
+    return out
+
+
+def tree_entry(folder, name, limit=1 << 30):
+    """The manifest entry of one item in a directory."""
+    handle = open_directory(folder)
+    try:
+        return _manifest_entry(name, handle, limit)
+    finally:
+        os.close(handle)
+
+
+def _manifest_entry(item, folder, limit):
+    info = os.stat(item, dir_fd=folder, follow_symlinks=False)
+    mode = stat.S_IMODE(info.st_mode)
+    if stat.S_ISDIR(info.st_mode):
+        return ["dir", mode]
+    if stat.S_ISLNK(info.st_mode):
+        return ["link", os.readlink(item, dir_fd=folder)]
+    if not stat.S_ISREG(info.st_mode):
+        return ["other", info.st_mode]
+    handle = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=folder)
+    try:
+        return ["file", mode, digest(read_descriptor(handle, limit))]
+    finally:
+        os.close(handle)
+
+
 class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     block_on_close = False
@@ -180,6 +301,14 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
 
     def address_string(self):
         return "local"
+
+    def refuse_while_held(self, service):
+        """Answer 503 and return True until the launch gate has released the service."""
+        if not service.held:
+            return False
+        self.read_body()
+        self.reply(503, {"error": {"type": "harness", "reason": HELD}}, close=True)
+        return True
 
     def read_body(self):
         """Return the body, or None when its framing is ambiguous or too large."""
