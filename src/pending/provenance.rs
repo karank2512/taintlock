@@ -24,11 +24,11 @@ pub(super) fn is_untrusted(source: &Value) -> bool {
     source["label"] == UNTRUSTED_READ || source["label"] == UNTRUSTED_OBSERVED
 }
 
-/// The untrusted entries of an `observed_sources` list, in recorded order.
+/// The named untrusted entries of an `observed_sources` list, in recorded order.
 pub(super) fn untrusted_only(sources: &[Value]) -> Vec<Value> {
     sources
         .iter()
-        .filter(|s| is_untrusted(s))
+        .filter(|s| is_untrusted(s) && s["source"].as_str().is_some_and(|n| !n.is_empty()))
         .cloned()
         .collect()
 }

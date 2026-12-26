@@ -2209,7 +2209,7 @@ fn imported_v1_repeats_and_near_limit_reexport_are_safe() {
     let screen = text(&fx, &["--dir", p(&near_dir)]);
     assert!(screen.contains("SNAPSHOT Read-only redacted snapshot."));
 
-    // Re-exporting stays <= 1 MiB without injecting snapshot_note, and reopens cleanly.
+    // Re-exporting stays <= 1 MiB without losing sources, and reopens cleanly.
     let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
         .args(["review", "--dir", p(&near_dir), "--handoff", "--json"])
         .env("TMPDIR", &fx.tmp)
@@ -2228,6 +2228,14 @@ fn imported_v1_repeats_and_near_limit_reexport_are_safe() {
     let reexported: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(reexported.get("snapshot_note").is_none());
     assert_eq!(reexported["pending_id"], id.as_str());
+    assert_eq!(
+        reexported["still_needs_review"]["observed_sources"],
+        near["still_needs_review"]["observed_sources"]
+    );
+    assert_eq!(
+        reexported["still_needs_review"]["untrusted_sources"],
+        near["still_needs_review"]["untrusted_sources"]
+    );
 
     let reopen_dir = fx.tmp.join("near-limit-reopened");
     fs::create_dir_all(&reopen_dir).unwrap();
@@ -2239,4 +2247,223 @@ fn imported_v1_repeats_and_near_limit_reexport_are_safe() {
     .unwrap();
     let reopened = json_of(&fx, &["--dir", p(&reopen_dir)]);
     assert_eq!(reopened["pending_id"], id.as_str());
+    assert_eq!(
+        reopened["snapshot"]["still_needs_review"]["observed_sources"],
+        near["still_needs_review"]["observed_sources"]
+    );
+}
+
+#[test]
+fn reexport_preserves_2000_sources_and_legacy_v1_snapshots_and_trusted_counts() {
+    let fx = fixture();
+    // 2,000 distinct untrusted marks produce a fresh handoff just under 1 MiB pretty (~688 KiB compact).
+    let mut prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut lines_buf = String::with_capacity(2000 * 320);
+    for seq in 0..2000u64 {
+        let name = if seq < 10 {
+            format!("GET https://docs.example.test/page-{seq}")
+        } else {
+            format!("workspace:file-{seq:04}.md")
+        };
+        let mut record = AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:00.000000000Z".to_string(),
+            session_id: SESSION.to_string(),
+            surface: AuditSurface::Shell,
+            event_type: "taint_marked_untrusted".to_string(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Info,
+            details: json!({ "source": name }),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        record.entry_hash = compute_record_hash(&record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        lines_buf.push_str(&serde_json::to_string(&record).unwrap());
+        lines_buf.push('\n');
+    }
+    fs::write(&fx.audit, lines_buf).unwrap();
+
+    let fresh_out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--audit", p(&fx.audit), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(fresh_out.status.success());
+    assert!(fresh_out.stdout.len() <= 1024 * 1024);
+    let fresh_json: Value = serde_json::from_slice(&fresh_out.stdout).unwrap();
+    assert_eq!(
+        fresh_json["sessions"][0]["observed_sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2000
+    );
+
+    let snap_dir = fx.tmp.join("snap-2000");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("handoff.json"), &fresh_out.stdout).unwrap();
+    fs::write(
+        snap_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    // Both `--handoff` text and `--handoff --json` preserve all 2,000 sources without truncation.
+    let reexport_text = text(&fx, &["--dir", p(&snap_dir), "--handoff"]);
+    assert_eq!(source_lines(&reexport_text).len(), 2000);
+    assert!(!reexport_text.contains("omitted"));
+
+    let reexport_out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--dir", p(&snap_dir), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(reexport_out.status.success());
+    assert!(reexport_out.stdout.len() <= 1024 * 1024);
+    let reexport_json: Value = serde_json::from_slice(&reexport_out.stdout).unwrap();
+    assert_eq!(
+        reexport_json["sessions"][0]["observed_sources"],
+        fresh_json["sessions"][0]["observed_sources"]
+    );
+    assert_eq!(
+        reexport_json["sessions"][0]["untrusted_sources"],
+        fresh_json["sessions"][0]["untrusted_sources"]
+    );
+    assert_eq!(
+        reexport_json["missing_evidence"],
+        fresh_json["missing_evidence"]
+    );
+
+    // Full legacy v1 snapshot (no untrusted_sources or trusted_read_count anywhere) with 55
+    // trusted reads + 1 untrusted mark at exact 1,048,576 bytes re-exports cleanly and keeps
+    // exact legacy shape and 55 trusted reads.
+    let (id, _) = hold(&gate(&fx, now()), "sess-one", "one");
+    let mut legacy = json_of(&fx, &["--pending-store", p(&fx.pending), "--handoff"]);
+    let needs = legacy["still_needs_review"].as_object_mut().unwrap();
+    needs.remove("untrusted_sources");
+    needs.remove("trusted_read_count");
+    let mut legacy_sources = Vec::with_capacity(56);
+    for seq in 0..55u64 {
+        legacy_sources.push(json!({
+            "surface": "http",
+            "source": "http:source-aaaaaaaa",
+            "event_type": "source_read_observed",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "audit_seq": seq,
+            "label": "TRUSTED_OBSERVED"
+        }));
+    }
+    legacy_sources.push(json!({
+        "surface": "shell",
+        "source": "source-bbbbbbbb",
+        "event_type": "taint_marked_untrusted",
+        "timestamp": "2026-01-01T00:00:01Z",
+        "audit_seq": 55,
+        "label": "UNTRUSTED_READ"
+    }));
+    legacy["sessions"] = json!([
+        {
+            "session_id": "session-11111111",
+            "ended": "command exited with code 75",
+            "started_at": "2026-01-01T00:00:00Z",
+            "last_event_at": "2026-01-01T00:00:01Z",
+            "observed_sources": legacy_sources,
+            "decisions": []
+        }
+    ]);
+    legacy["pending_id"] = Value::Null;
+    let base_len = serde_json::to_string(&legacy).unwrap().len();
+    let exact_pad = (1024usize * 1024).saturating_sub(base_len);
+    legacy["omitted"] = json!(format!(
+        "{}{}",
+        legacy["omitted"].as_str().unwrap(),
+        "x".repeat(exact_pad)
+    ));
+    let exact_bytes = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(exact_bytes.len(), 1024 * 1024);
+
+    let leg_dir = fx.tmp.join("legacy-exact-1mib");
+    fs::create_dir_all(&leg_dir).unwrap();
+    fs::write(leg_dir.join("handoff.json"), &exact_bytes).unwrap();
+    fs::write(
+        leg_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    let leg_reexport = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--dir", p(&leg_dir), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(
+        leg_reexport.status.success(),
+        "{}",
+        String::from_utf8_lossy(&leg_reexport.stderr)
+    );
+    assert_eq!(leg_reexport.stdout.len(), 1024 * 1024);
+    let leg_json: Value = serde_json::from_slice(&leg_reexport.stdout).unwrap();
+    assert!(leg_json["sessions"][0].get("untrusted_sources").is_none());
+    assert_eq!(
+        leg_json["sessions"][0]["observed_sources"],
+        legacy["sessions"][0]["observed_sources"]
+    );
+
+    let leg_reopen = fx.tmp.join("legacy-reopened");
+    fs::create_dir_all(&leg_reopen).unwrap();
+    fs::write(leg_reopen.join("handoff.json"), &leg_reexport.stdout).unwrap();
+    fs::write(
+        leg_reopen.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+    let leg_text = text(&fx, &["--dir", p(&leg_reopen)]);
+    assert!(
+        leg_text.contains("55 trusted read(s) observed (listed in the JSON output)"),
+        "{leg_text}"
+    );
+    assert!(leg_text.contains("source-bbbbbbbb -> UNTRUSTED_READ"));
+
+    // Folded trusted rows without `trusted_read_count` also sum represented observations accurately.
+    let mut folded = json_of(&fx, &["--pending-store", p(&fx.pending), "--handoff"]);
+    folded["pending_id"] = json!(id.as_str());
+    let fneeds = folded["still_needs_review"].as_object_mut().unwrap();
+    fneeds.remove("trusted_read_count");
+    fneeds.insert(
+        "observed_sources".to_string(),
+        json!([
+            {
+                "surface": "http",
+                "source": "http:source-aaaaaaaa",
+                "event_type": "source_read_observed",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "audit_seq": 0,
+                "label": "TRUSTED_OBSERVED",
+                "repeat_count": 54,
+                "last_audit_seq": 54
+            },
+            {
+                "surface": "shell",
+                "source": "source-bbbbbbbb",
+                "event_type": "taint_marked_untrusted",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "audit_seq": 55,
+                "label": "UNTRUSTED_READ"
+            }
+        ]),
+    );
+    let fold_dir = fx.tmp.join("legacy-folded-trusted");
+    fs::create_dir_all(&fold_dir).unwrap();
+    fs::write(fold_dir.join("handoff.json"), folded.to_string()).unwrap();
+    fs::write(
+        fold_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+    let fold_text = text(&fx, &["--dir", p(&fold_dir)]);
+    assert!(
+        fold_text.contains("55 trusted read(s) observed (listed in the JSON output)"),
+        "{fold_text}"
+    );
 }

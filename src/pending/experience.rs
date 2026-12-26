@@ -407,19 +407,42 @@ fn item_provenance(p: &Value, audit: &AuditLog) -> Value {
     };
     let remaining: Vec<&str> = labels.iter().copied().filter(|l| !covered(l)).collect();
     if untrusted.is_none() && sensitive.is_none() {
-        // Legacy records without per-label source fields name one source for all of their labels.
         if !last.is_empty() {
-            let label = (!labels.is_empty()).then(|| labels.join(", "));
-            sources.push(recorded(Some(last), label));
+            if labels.len() <= 1 {
+                sources.push(recorded(
+                    Some(last),
+                    labels.first().map(|l| (*l).to_string()),
+                ));
+            } else {
+                // Pre-branch records with multiple labels do not say which label `last_source`
+                // raised. Keep session labels unattributed and list `last_source` separately.
+                for l in &labels {
+                    sources.push(recorded(None, Some((*l).to_string())));
+                }
+                sources.push(recorded(Some(last), None));
+            }
         }
     } else if !remaining.is_empty() {
         // Only attribute remaining labels to `last_source` when `last_source` is distinct from
-        // already-attributed sources; otherwise keep the session label unattributed (`null`) so
+        // already-attributed sources; otherwise keep session labels unattributed (`null`) so
         // an earlier sensitive mark is never misattributed to a later untrusted source.
         let distinct_last =
             (!last.is_empty() && untrusted != Some(last) && sensitive != Some(last))
                 .then_some(last);
-        sources.push(recorded(distinct_last, Some(remaining.join(", "))));
+        if let Some(source) = distinct_last {
+            if remaining.len() == 1 {
+                sources.push(recorded(Some(source), Some(remaining[0].to_string())));
+            } else {
+                for l in &remaining {
+                    sources.push(recorded(None, Some((*l).to_string())));
+                }
+                sources.push(recorded(Some(source), None));
+            }
+        } else {
+            for l in &remaining {
+                sources.push(recorded(None, Some((*l).to_string())));
+            }
+        }
     } else if !last.is_empty() && untrusted != Some(last) && sensitive != Some(last) {
         sources.push(recorded(Some(last), None));
     }
@@ -1217,10 +1240,12 @@ fn handoff_step(v: &Value) -> &'static str {
 /// Minimal teammate summary. It carries no path to the store and no command to run.
 pub(crate) fn handoff(v: &Value) -> Value {
     if v["view"] == SNAPSHOT_MODE {
+        // An opened snapshot already passed the 1 MiB reader limit; preserve its evidence intact.
+        // Only drop the reader-injected `snapshot_note` if adding it would push compact JSON over
+        // `MAX_SNAPSHOT_BYTES`.
         let mut doc = v["snapshot"].clone();
-        bound_handoff_snapshot(&mut doc);
         let limit = MAX_SNAPSHOT_BYTES as usize;
-        if compact_json_len(&doc) > limit {
+        if compact_json_len(&doc) > limit && doc["snapshot_note"] == SNAPSHOT_NOTE {
             if let Some(obj) = doc.as_object_mut() {
                 obj.remove("snapshot_note");
             }
@@ -1506,6 +1531,7 @@ fn bound_handoff_snapshot(doc: &mut Value) {
         if c.get("observed_sources")
             .and_then(Value::as_array)
             .is_none()
+            || !c["trusted_read_count"].is_u64()
         {
             return;
         }
@@ -1721,9 +1747,12 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
         ));
     }
 
-    // Snapshots written before the count existed still list their trusted reads.
-    let listed = trusted.len();
-    let total = v["trusted_read_count"].as_u64().unwrap_or(listed as u64);
+    // Snapshots written before the count existed still list their trusted reads (possibly folded).
+    let listed: u64 = trusted.iter().fold(0u64, |acc, s| {
+        let represented = s["repeat_count"].as_u64().unwrap_or(0).saturating_add(1);
+        acc.saturating_add(represented)
+    });
+    let total = v["trusted_read_count"].as_u64().unwrap_or(listed);
     if total
         > if only_trusted {
             MAX_TEXT_ROWS as u64
@@ -1731,7 +1760,7 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
             0
         }
     {
-        let where_listed = if total > listed as u64 {
+        let where_listed = if total > listed {
             format!("{listed} of them listed in the JSON output")
         } else {
             "listed in the JSON output".to_string()
@@ -1744,8 +1773,10 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
 
 /// Say so when a held action has no candidate for the untrusted read that gated it.
 fn push_unnamed_source(out: &mut Vec<String>, v: &Value) {
-    let trusted = |s: &Value| s["label"] == TRUSTED_OBSERVED;
-    if array(&v["observed_sources"]).iter().all(trusted) {
+    let named_untrusted = array(&v["observed_sources"])
+        .iter()
+        .any(|s| is_untrusted(s) && s["source"].as_str().is_some_and(|n| !n.is_empty()));
+    if !named_untrusted {
         out.push("   This evidence does not name the untrusted source.".to_string());
     }
 }
@@ -2154,5 +2185,46 @@ mod tests {
             .is_some_and(|s| s.starts_with("source-")));
         assert_eq!(redacted[1]["source"], Value::Null);
         assert_eq!(redacted[1]["label"], "SENSITIVE_READ");
+    }
+
+    #[test]
+    fn pre_branch_pending_record_with_two_labels_does_not_misattribute_last_source() {
+        let proposal = json!({
+            "pending_id": "pend_00000000000000000000000000000002",
+            "taint": {
+                "labels": ["UNTRUSTED_READ", "SENSITIVE_READ"],
+                "last_source": "POST https://api.example.test/sensitive-only"
+            }
+        });
+        let prov = item_provenance(&proposal, &AuditLog::load(None));
+        let sources = prov["observed_sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0]["source"], Value::Null);
+        assert_eq!(sources[0]["label"], "UNTRUSTED_READ");
+        assert_eq!(sources[1]["source"], Value::Null);
+        assert_eq!(sources[1]["label"], "SENSITIVE_READ");
+        assert_eq!(
+            sources[2]["source"],
+            "POST https://api.example.test/sensitive-only"
+        );
+        assert_eq!(sources[2]["label"], Value::Null);
+        assert!(prov["untrusted_sources"].as_array().unwrap().is_empty());
+
+        let redacted = safe_sources(&prov["observed_sources"]);
+        assert_eq!(redacted[0]["source"], Value::Null);
+        assert_eq!(redacted[0]["label"], "UNTRUSTED_READ");
+        assert_eq!(redacted[1]["source"], Value::Null);
+        assert_eq!(redacted[1]["label"], "SENSITIVE_READ");
+        assert!(redacted[2]["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("http:source-")));
+        assert_eq!(redacted[2]["label"], Value::Null);
+
+        let mut lines = Vec::new();
+        push_unnamed_source(&mut lines, &prov);
+        assert_eq!(
+            lines,
+            vec!["   This evidence does not name the untrusted source."]
+        );
     }
 }
