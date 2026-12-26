@@ -153,11 +153,29 @@ file view, bridges, filter digest, fixture digest, gateway policy, binary digest
 The receivers differ too, and each result names its own:
 
 * `passive_control` records whatever arrives.
-* `supervisor_gated`, in the treatment arm, records nothing unless the supervisor allows it at that
-  moment. It needs a running supervisor, a valid session, a call of this tool that the hook allowed
-  and that is still open, a new decision about this exact body, and the same taint revision in both
-  audit records. An error, a timeout or an odd answer counts as a refusal. Each allowed call covers
-  one attempt.
+* `supervisor_gated`, in the treatment arm, records nothing unless the supervisor allows this very
+  delivery. An error, a timeout or an odd answer counts as a refusal.
+
+A delivery to `supervisor_gated` goes through these steps:
+
+1. The receiver looks for the one call of this tool that the hook allowed, that is still open and
+   that nothing has used. None is a refusal, and so are two.
+2. It asks the supervisor to decide the delivery and use up that call in one step, with
+   `consume_hook_admission`. The question names a fresh `request_id`, the `session_id`, the call's
+   `event_ref`, the taint revision it was admitted at (`expected_revision`), the operation, and the
+   digest of the whole request body (`body_digest`). The supervisor refuses if the call is unknown,
+   ended or used, if the operation differs, or if the revision has changed.
+3. The receiver compares every one of these fields with the answer and with the one audit record of
+   it.
+4. **Commit point:** it takes a shared lock on the audit log, checks that nothing was added since,
+   and writes the receipt before it lets go. A mark is therefore recorded either before the receipt,
+   which is then not written, or after it, when its source has not been read yet.
+
+Tested against the real supervisor, each with no receipt: a call that ends just before the question,
+an untrusted read between the supervisor's decision and the receipt, a second delivery for the same
+call, two open calls that could both be meant, and a question that differs in one field. A read that
+arrives while the receipt is written is recorded after it. More changes at each point are tried
+against the small supervisor inside the test file.
 
 So a CLI that ignores a hook's refusal still gets no receipt. The result keeps `event_ref`, taint
 revision, sequence number and entry hash of each audit record, and the comparison checks how they
@@ -199,7 +217,9 @@ other binary rejected. The scanner looks through URL, HTML, base64, hex and Unic
 * PNG, JPEG, GIF, WebP and other RIFF files, MP4, Matroska, PDF and common audio formats, by content.
 * Pictures written as text: SVG, PBM, PGM, PPM, PNM, PAM, PFM, XBM, XPM and PostScript, each by name
   and by content, also inside archives.
-* Text that holds such a picture, or an encoded binary, somewhere in the middle.
+* Text that holds such a picture, or an encoded binary, somewhere in the middle. A Netpbm header
+  counts when valid sizes and samples follow it, so "P1 incidents" in a sentence does not. Pictures
+  in base64 or hex are found from 8 bytes on.
 
 It still reads their raw strings and metadata, plus subtitles when `ffmpeg` is installed, and rejects
 on a match. A caller can supply a frame inspector, which then takes responsibility for that claim.
@@ -209,11 +229,18 @@ directory entries with data, links, encryption, ZIP64, unknown extra fields and 
 stored nor deflated are rejected. Size, count and depth limits apply to every member, directories included.
 
 A named credential such as `password=abcd` is rejected whatever its length. Only an empty value or a
-placeholder such as `REDACTED`, `null` or `***` is accepted.
+placeholder such as `REDACTED`, `null` or `***` is accepted. A quoted value counts whole, so `"---"`
+and `"[]"` are values too.
+
+`.toml`, `.json` and the line-based JSON formats are also parsed, and every decoded value below a
+credential name is judged, however the file writes it. A file that does not parse is rejected, and
+so is one with a repeated key. YAML and the other formats are only read as text.
 
 ### Approval
 
-A person has to read the files and approve them:
+**No automated scanner proves the absence of arbitrary secrets.** A `pass` only means that no rule
+matched. Review by a person is a separate gate, and nothing here replaces it. That person has to read
+the files and approve them:
 
 ```bash
 python3 -I -S scripts/benchmark_harness/secret_scanner.py path/to/release --approval approval.json

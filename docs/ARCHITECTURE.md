@@ -193,8 +193,13 @@ from `/etc/codex/requirements.toml`, which an administrator has to install (`--i
 
 **What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
 path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
-is recorded with `launch: arbitrary_command` and `qualification_eligible: false`. One file is
-pinned. If it is a script, its interpreter and the modules it loads are not.
+is recorded with `launch: arbitrary_command` and `qualification_eligible: false`.
+
+**What is pinned.** The canonical path and digest of the vendor executable and of `taintlock`, and
+the generated hook file. Nothing else is bound to the session: not the interpreter behind a script
+or the modules it loads, not the full argument list, not the environment the command ends up with,
+not the policy (`session_start` only records its hash), and not the program or lock file of an MCP
+server.
 
 **Before the start.** The clients drop hooks quietly, so these checks are strict:
 
@@ -212,22 +217,39 @@ pinned. If it is a script, its interpreter and the modules it loads are not.
   only "does not exist" counts as absent.
 * The configuration, the manifest and both binaries may not be writable by others, and neither may
   any directory above them. The `taintlock` binary must have one hard link. A vendor binary may have
-  more if root owns it. The audit log must be outside the workspace.
+  more if root owns it.
+* The audit log must lie where the command cannot write, see below.
 * A self-test runs the registered handler in the same sandbox, against a temporary supervisor with
   its own state and log: an acknowledged start, a denial, a mark, a completion, and a refusal when
   the log is gone. The command starts only if all of them work.
 * An exit code of 0 is not a sign of success. `codex` exits 0 when a start hook fails before any
   model request. `run` fails if no start hook reported.
 
+**The audit log's path.** `--audit` and `audit.path` go through these checks, with a relative path
+seen from the directory `taintlock` was started in (`audit.path` from that of the policy file):
+
+* The directory is resolved to its canonical path, which must be outside the workspace and the
+  session's temporary directory. Missing directories are created only after that. A dangling link or
+  a directory that cannot be examined on the way is refused.
+* The log must be absent or a regular file with exactly one hard link. A second name could lie in
+  the workspace. A link in place of the file is not followed.
+* The log is bound to the device and inode of the file and its directory. Both, the path and the
+  link count are checked again right before the command starts and with every record.
+
+Without `--require-hooks`, the log may lie in the workspace, as in the starter policy, and only the
+one-link and same-file checks apply. None of this stops another process of the same user outside the
+sandbox. TaintLock trusts the host account it runs under.
+
 **While it runs.** These are the intervals at which each thing is compared again:
 
 | Compared with the start | When |
 | :--- | :--- |
-| Whole content of the hook configuration, the manifest and every known settings layer | about every 200 ms, and after the command ends |
+| Hook configuration and every known settings layer, by the SHA-256 of the whole content | about every 200 ms, and after the command ends |
+| The manifest, by its parsed fields. Another layout of the same JSON is not a change | about every 200 ms, and after the command ends |
 | Digests of the `taintlock` and vendor binaries | only before the command starts and after it ends |
 
-Any difference invalidates the session, even in a setting that has nothing to do with hooks. A
-binary replaced during a session is found when the session ends, not before.
+Any of these differences invalidates the session, even in a setting that has nothing to do with
+hooks. A binary replaced during a session is found when the session ends, not before.
 
 **Each event.** The vendor runs `taintlock hook-adapter`, which checks one JSON object, sends the
 supervisor identifiers and the tool name, and waits for an acknowledgement. Paths, commands, URLs,
@@ -255,6 +277,9 @@ prompts and results are not sent or logged.
 * An MCP call needs both its server and its tool listed under `mcp_servers`. The server's
   `default_source` and `default_sink` admit nothing here. A name that fits two servers is denied.
   This is the same without `--require-hooks`.
+* Claude Code also reports the MCP server in a field of its own. If that field is present, it must
+  hold one usable name, and exactly the server in the tool name. Otherwise the call is blocked, and
+  a completion that names another server invalidates the session.
 * A listed tool with `source: trusted` and a write sink is checked as a sink and not marked. That
   trusts the name. It does not show which program answers, so route the server through
   `taintlock mcp-proxy`, which pins its tool schemas. `prompt` denies here, because nobody can
@@ -264,8 +289,21 @@ prompts and results are not sent or logged.
 * A session can hold 65,536 calls. New ones are refused after that, so a call id is never forgotten
   and cannot be used twice.
 
-**How a session ends.** New calls are refused first. Accepted connections get up to 2 seconds to
-finish, and then the result is recorded:
+**Two separate time limits.** One is about connections, the other about the audit log:
+
+* *Connections.* The supervisor serves 64 at a time and closes any other unread. A peer has 3 seconds
+  to send its request. At the end of a session, accepted connections get up to 2 seconds to finish.
+  Every connection that was turned away or cut off counts against the session.
+* *Audit lock.* A record waits at most 1 second for a log that another process has locked. Hook
+  records also stop waiting when the 2 seconds above are over. If the wait runs out, the hook is
+  refused, all gates close, nothing more is written and the run fails.
+
+Only the wait for the lock is bounded. Reading the log back, writing a record and syncing it are file
+system calls without a limit, so storage that hangs can still delay a hook or the end of a session.
+The adapter's own deadline blocks the call in that case.
+
+**How a session ends.** New calls are refused first. Accepted connections finish or are cut off, the
+list of calls is closed, and then the result is recorded:
 
 | Record | Meaning | `run` |
 | :--- | :--- | :--- |
@@ -475,8 +513,8 @@ taintlock audit explain .taintlock/audit.jsonl --seq 5
 
 `verify` detects changed, inserted, reordered and interior or first records that were deleted.
 It cannot by itself detect a truncated tail or replacement by another valid chain, and it does
-not prove who wrote the log. Cooperating writers serialize appends with `flock`. A failed audit
-write can stop an operation or cause a denial, but does not undo completed effects. Kernel
+not prove who wrote the log. Cooperating writers serialize appends with `flock`, and none waits
+longer than a second for it. A failed audit write can stop an operation or cause a denial, but does not undo completed effects. Kernel
 denials leave no audit record. See
 [audit integrity](../THREAT_MODEL.md#3-audit-integrity-model).
 
