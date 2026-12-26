@@ -467,6 +467,8 @@ struct TaintState {
     closure: Option<GateClosure>,
     /// When waiting for the first session start receipt ends.
     start_deadline: Option<Instant>,
+    /// Finalized at shutdown: no later mark, clear or approval may mutate state.
+    sealed: bool,
 }
 
 impl TaintState {
@@ -577,6 +579,11 @@ impl TaintEngine {
         self.hook_ledger().seal()
     }
 
+    /// Seal the in-memory taint state so no post-shutdown worker or approval can mutate it.
+    pub fn seal_state(&self) {
+        self.lock_state().sealed = true;
+    }
+
     pub(crate) fn hook_ledger(&self) -> MutexGuard<'_, HookLedger> {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -629,6 +636,9 @@ impl TaintEngine {
     /// Raise `UNTRUSTED_READ` and return the resulting taint state revision.
     pub fn mark_untrusted_read(&self, surface: AuditSurface, source: impl Into<String>) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sealed {
+            return guard.seq;
+        }
         guard.seq += 1;
         guard.untrusted_read = true;
         guard.sources.push(TaintEventRecord {
@@ -643,6 +653,9 @@ impl TaintEngine {
     /// Raise `SENSITIVE_READ` and return the resulting taint state revision.
     pub fn mark_sensitive_read(&self, surface: AuditSurface, source: impl Into<String>) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sealed {
+            return guard.seq;
+        }
         guard.seq += 1;
         guard.sensitive_read = true;
         guard.sources.push(TaintEventRecord {
@@ -663,13 +676,24 @@ impl TaintEngine {
         {
             return Err("unauthorized taint clear: invalid or missing admin nonce".to_string());
         }
-        Ok(self.clear_taint_supervisor_internal())
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sealed {
+            return Err("the session has ended".to_string());
+        }
+        guard.seq += 1;
+        guard.untrusted_read = false;
+        guard.sensitive_read = false;
+        guard.sources.clear();
+        Ok(guard.seq)
     }
 
     /// Supervisor-internal clear used by the out-of-band `/dev/tty` human approval gate.
     /// Returns the resulting taint state revision.
     pub fn clear_taint_supervisor_internal(&self) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.sealed {
+            return guard.seq;
+        }
         guard.seq += 1;
         guard.untrusted_read = false;
         guard.sensitive_read = false;
@@ -790,33 +814,46 @@ impl TaintEngine {
             } => {
                 let snap = self.snapshot();
                 let answer = gate.request_approval(action, &action_sha256, &snap);
-                // The gates may have closed while a person was being asked.
-                let answer = match self.gate_closure() {
-                    Some(_) => ApprovalDecision::Deny,
-                    None => answer,
-                };
-                match answer {
-                    ApprovalDecision::AllowOnce => SinkEnforcementOutcome::Allowed {
-                        via_approval: true,
-                        cleared_taint: false,
+                // Revalidate under the state lock so shutdown sealing or gate closure
+                // that occurred while waiting cannot be overwritten by a late approval.
+                let mut guard = self.lock_state();
+                if guard.sealed || guard.current_closure().is_some() {
+                    SinkEnforcementOutcome::Denied {
                         action_sha256,
-                    },
-                    ApprovalDecision::ClearTaintAndAllow => {
-                        record.cleared_state_seq = Some(self.clear_taint_supervisor_internal());
-                        SinkEnforcementOutcome::Allowed {
-                            via_approval: true,
-                            cleared_taint: true,
-                            action_sha256,
-                        }
+                        reason: if guard.sealed {
+                            "the session has ended".to_string()
+                        } else {
+                            reason
+                        },
                     }
-                    ApprovalDecision::Deny => SinkEnforcementOutcome::Denied {
-                        action_sha256,
-                        reason,
-                    },
-                    ApprovalDecision::Hold => SinkEnforcementOutcome::Held {
-                        action_sha256,
-                        reason,
-                    },
+                } else {
+                    match answer {
+                        ApprovalDecision::AllowOnce => SinkEnforcementOutcome::Allowed {
+                            via_approval: true,
+                            cleared_taint: false,
+                            action_sha256,
+                        },
+                        ApprovalDecision::ClearTaintAndAllow => {
+                            guard.seq += 1;
+                            guard.untrusted_read = false;
+                            guard.sensitive_read = false;
+                            guard.sources.clear();
+                            record.cleared_state_seq = Some(guard.seq);
+                            SinkEnforcementOutcome::Allowed {
+                                via_approval: true,
+                                cleared_taint: true,
+                                action_sha256,
+                            }
+                        }
+                        ApprovalDecision::Deny => SinkEnforcementOutcome::Denied {
+                            action_sha256,
+                            reason,
+                        },
+                        ApprovalDecision::Hold => SinkEnforcementOutcome::Held {
+                            action_sha256,
+                            reason,
+                        },
+                    }
                 }
             }
         };

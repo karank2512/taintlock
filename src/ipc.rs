@@ -219,6 +219,7 @@ impl IpcState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _held = self.audit.as_ref().map(|audit| audit.lock());
+        self.taint.seal_state();
         *sealed = true;
         self.sealed.store(true, Ordering::SeqCst);
     }
@@ -1036,5 +1037,99 @@ mod audit_tests {
         assert_eq!(state.taint.revision(), before_rev);
         assert_eq!(state.taint.snapshot().sources, before.sources);
         assert_eq!(state.taint.gate_closure(), None, "nothing failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_approval_that_finishes_after_shutdown_cannot_mutate_sealed_state() {
+        use crate::taint::{ApprovalDecision, ApprovalGate, TaintSnapshot};
+        use std::sync::mpsc;
+
+        struct BlockingClearGate {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            finished: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl ApprovalGate for BlockingClearGate {
+            fn request_approval(
+                &self,
+                _action: &SinkAction,
+                _action_sha256: &str,
+                _snapshot: &TaintSnapshot,
+            ) -> ApprovalDecision {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8));
+                if let Some(tx) = self.finished.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                ApprovalDecision::ClearTaintAndAllow
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let sock_path = dir.path().join("ipc.sock");
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
+        let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let gate: Arc<dyn ApprovalGate> = Arc::new(BlockingClearGate {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            finished: Mutex::new(Some(finished_tx)),
+        });
+
+        let handle = IpcServer::start(
+            &sock_path,
+            Arc::clone(&taint),
+            gate,
+            Some(Arc::clone(&audit)),
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let client = IpcClient::new(sock_path.clone(), handle.client_token());
+        let marked = client
+            .send(IpcOp::MarkUntrusted {
+                surface: AuditSurface::Mcp,
+                source: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(marked.status, 200);
+
+        let pending_client = IpcClient::new(sock_path, handle.client_token());
+        let client_task = tokio::spawn(async move { pending_client.send(push()).await });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("approval callback should start");
+
+        let cut_off = handle.shutdown().await;
+        assert_eq!(cut_off, 1);
+        let rev_after_seal = taint.revision();
+        let snap_after_seal = taint.snapshot();
+        let closure_after_seal = taint.gate_closure();
+        let log_after_seal = fs::read(&audit_path).unwrap();
+
+        let _ = release_tx.send(());
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking callback should finish");
+        // Let the detached blocking closure complete enforce_sink_recorded after returning.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = client_task.await;
+
+        assert_eq!(taint.revision(), rev_after_seal);
+        assert_eq!(taint.snapshot(), snap_after_seal);
+        assert_eq!(taint.gate_closure(), closure_after_seal);
+        assert_eq!(fs::read(&audit_path).unwrap(), log_after_seal);
     }
 }
