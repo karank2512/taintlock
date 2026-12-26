@@ -26,6 +26,7 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `live_broker.py` | TLS transport for the two provider endpoints, locked to loopback test servers |
 | `broker_http.py` | Strict HTTP/1.1 framing for that transport |
 | `broker_requests.py` | The fields, models and content a request body may have there |
+| `broker_stream.py` | Checks a complete streamed `claude` reply there, and reads its usage |
 | `mock_model.py` | Scripted replies for both model APIs |
 | `egress_probe.py` | The four negative egress checks and their broken-policy self-tests |
 | `launch_gate.py` | Describes each start once, and allows it only after those checks passed in its box |
@@ -225,18 +226,36 @@ constant and to the loopback guard.
 
 What is tested is `local_tls_upstream=("127.0.0.1", port)`. The broker accepts only that literal
 address and asks for the real provider name in SNI, certificate check and `Host`. The tests run
-their own HTTPS servers there, with a CA made by `openssl` for each run.
+their own HTTPS servers there, with a CA made by `openssl` for each run. **No live provider was ever
+contacted.** The replies are scripted, so how a provider streams in reality was not observed.
+
+The installed `claude` CLI, version 2.1.353, works through the broker in these tests. `codex` does
+not: it needs a streamed reply, and the broker still refuses that for `codex`.
 
 * **TLS.** Version 1.3, or 1.2 with six forward-secret AEAD suites. Certificate and name are always
   checked, against one CA file.
 * **Requests.** Only the exact path in origin form, the exact `Host` with or without `:443`, and
-  `Accept: application/json` if there is one. `Expect`, proxy and credential headers are refused.
-  `allowlist_proxy.py` applies in full, and only listed headers go on.
+  `Accept: application/json` if there is one. The `claude` route also takes the query `?beta=true`,
+  literally. `Expect`, proxy and credential headers are refused. `allowlist_proxy.py` applies in full,
+  and only listed headers go on. `anthropic-version` and `anthropic-beta` may hold only the version and
+  the seven betas that the pinned CLI names.
+* **Host in the box.** The boxed CLI calls `http://127.0.0.1:<port>` and says so in `Host`. A `claude`
+  broker started with `box_port=<port>` accepts exactly `127.0.0.1:<port>`, and then not even the name
+  of the provider. Another port, no port, `localhost`, leading zeros and a final dot are refused.
+  Without `box_port` nothing local is accepted, and `codex` brokers refuse the option. `Host`, SNI and
+  the certificate check upstream always use the provider's name.
 * **Bodies.** `broker_requests.py` lists every field, content type and tool type that may pass, for
   each provider. That leaves inline text, calls and results of local tools, and plain settings. Not
-  listed means refused, also when the value is empty: links, files, pictures, stored provider state,
-  streaming, cache markers, non-finite numbers. `codex` requests must say `"store": false`. The model
+  listed means refused, also when the value is empty: links, files, pictures, tools of the provider,
+  stored provider state, non-finite numbers. `codex` requests must say `"store": false`. The model
   must be one of `allowed_models`. The default ids were not checked against a provider.
+* **What the CLI adds.** `claude -p` was recorded in the box, with its first request and the ones that
+  carry tool results. Only for `claude`, and only in the form seen there, these pass: `stream`, adaptive
+  `thinking` with omitted text, the `context_management` edit that keeps all thinking, `output_config`
+  with an effort, `metadata.user_id` of a session without an account, `system` messages between the
+  turns, `thinking` and `redacted_thinking` blocks in the history, plain `ephemeral` cache markers on
+  text and tool results, and `defer_loading` on the placeholder tool that the CLI never calls. Another
+  version or other options of the CLI may send more, and are then refused.
 * **Tools.** A schema may refer only to itself, with `#` or `#/...`. `$schema` must be one of the
   listed standard dialects, which are compared as text. `$id`, `$anchor`, `$dynamicAnchor`,
   `$recursiveAnchor` and `$vocabulary` are refused. All these names are fine as names of properties or
@@ -245,7 +264,18 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
   text that the worker wrote. Nobody checks that such a call took place or that a result belongs to it.
 * **Framing.** `broker_http.py` reads both directions. A request needs exactly one plain
   `Content-Length`. A reply needs either that or `chunked`, without extensions or trailers. The
-  space after the status code is required, also when no reason follows.
+  space after the status code is required, also when no reason follows. A `claude` reply must have the
+  type that was asked for: `application/json`, or `text/event-stream` with `"stream": true`.
+* **Streams.** A streamed `claude` reply is read to its end, with the same deadline and size limit, and
+  checked as a whole. Until then the worker gets nothing, so the CLI shows no progress, and a long reply
+  has to fit the request timeout. A good stream is delivered byte for byte. It must be plain
+  server-sent events with one JSON object each, in this order: one `message_start`, blocks that
+  start and end one after the other, at least one `message_delta`, one final `message_stop`. `ping` and
+  comments may stand between them. Blocks hold text, thinking or a call of a local tool. An `error`
+  event, an unknown event or block, a missing end and anything after it are refused.
+* **Streamed usage.** `message_start` and each `message_delta` must report usage in plain integers, and
+  output tokens never decrease. The highest count of each kind is settled, cache tokens included. From
+  there on the rules for other replies apply.
 * **Proxies.** Any variable named `*_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`
   that is not empty stops the start and each call. The environment of the process is always checked.
   A caller can only add to it. Other ways to redirect traffic on the host are not looked for.
@@ -269,8 +299,8 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
   objects, never text from the provider.
 
 Everything that leaves the cost of a sent call in doubt blocks all later calls: any status other than
-200, missing or odd `usage`, more tokens than were reserved, a reply that is broken, too large or not
-complete in time, and one that holds the key. So does a ledger entry that could not be written.
+200, missing or odd `usage`, more tokens than were reserved, a reply that is broken, cut off, too large
+or not complete in time, a stream that is refused, and a reply that holds the key. So does a ledger entry that could not be written.
 
 A latch or `close()` takes effect at three points, each decided under the lock of the budget:
 
@@ -323,11 +353,16 @@ Limits:
   file or the directories above it until the box is gone. The checks are made once, at the load.
 * While the lock is on, a CA certificate older than seven days is refused when the broker starts. That
   keeps out public roots. It does not prove who made the CA or what listens on the loopback port.
-* A reply that holds the key as it is, or with JSON escapes, is withheld. Base64, other case, split or
-  any other changed form is not looked for, so this is no general protection against leaks.
+* A reply that holds the key as it is, or with JSON escapes, is withheld. In a stream the key is also
+  found when it is split over several deltas or blocks, or escaped inside the input of a tool. Base64,
+  other case or any other changed form is not looked for, so this is no general protection against leaks.
 * A write to the ledger is not interrupted at the deadline. It counts, and a late reply is withheld.
-* Nothing in the harness starts the broker yet. The CLIs stream their replies and name the local
-  port in `Host`, and the broker refuses both, so they cannot use it as it is.
+* Nothing in the harness starts the broker for a live run. Only the tests start it, and there the boxed
+  CLI runs without the egress gate of `launch_gate.py`, which expects the scripted model.
+* The CLI asks for up to 128000 output tokens, and all of them have to fit the caps. The tests set
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a smaller limit.
+* The checks of a stream are strict on purpose. An event, block or beta that the provider adds later
+  ends the session until somebody has looked at it.
 * The broker runs as the same user as the worker. See "Not enforced".
 
 ## The scanner

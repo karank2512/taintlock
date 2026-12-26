@@ -59,7 +59,7 @@ def parse(data):
         elif not line.startswith(":"):
             field, colon, value = line.partition(":")
             value = value.removeprefix(" ")
-            # One name and then one line of data. Nothing else was ever documented.
+            # One name and then one line of data, also where the format would allow more.
             if field == "event":
                 _require(name is None and value)
                 name = value
