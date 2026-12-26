@@ -21,8 +21,11 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
 * **Decision replay.** The export format may change. It compares decision policy only.
 * **Pending workflow.** Simulated: approving never performs the action. Shell commands only.
 * **`resource_rules`.** They need an MCP server that reports origins.
-* **Vendor hooks.** `run --require-hooks` is tested with synthetic events and offline with one build
-  of each client, not with a live model.
+* **Vendor hooks.** Tested with synthetic events, and offline with one build of each client and a
+  scripted model, not with a live model. Claude Code was given its hooks with `--settings`. For Codex
+  only the adapter was tested, with hooks in a user file trusted by hash. `--require-hooks codex`
+  needs a root-managed `/etc/codex/requirements.toml` and has not been tried with the real client.
+  Hooks mark reads. Gating `git`, `gh` and `ssh` needs `--enable-shims` or an MCP sink.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 

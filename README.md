@@ -101,7 +101,7 @@ TaintLock classifies only the reads that pass through it:
 | `mcp_resource` | `resources/read` goes through `taintlock mcp-proxy` | the server's `default_source` |
 | `http` | a response arrives from a host in `intercept_hosts` | untrusted unless listed in `trusted_read_hosts` or `llm_hosts`; only `GET` marks the session |
 | `local_file` | a file is read with the opt-in `taintlock read-file` | untrusted |
-| `vendor_hook` | with `run --require-hooks`, the vendor announces a tool call before it runs | untrusted for every built-in tool that can read, including every shell command |
+| `vendor_hook` | with `run --require-hooks`, the vendor announces a tool call before it runs | untrusted for every built-in tool that can read, including every shell command, and for every MCP tool the policy does not list, which is also denied |
 
 [`resource_rules`](examples/policies/mcp-resource-rules.yaml) can classify by the origin a
 pinned MCP server reports, so one tool can return both trusted and untrusted documents.
@@ -186,7 +186,7 @@ that is unknown, and the report says so. The Python
 | Claude Code, Codex CLI and other vendor clients | No live subscription or authenticated model completion is verified. `wrap --dry-run` checks the policy and launch prerequisites only. |
 | `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement. |
 | `auth_mode: api-key` | Exercised with fake keys in local fixtures only. |
-| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. The vendor decides whether a hook runs. |
+| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. For Codex that covers the adapter with hash-trusted hooks, not the root-managed file `--require-hooks` needs. The vendor decides whether a hook runs. |
 | Vendor approval callbacks | No adapter ships here. They can fail open. |
 
 ## Limits to know before you rely on it
@@ -197,7 +197,7 @@ that is unknown, and the report says so. The Python
   filesystem confinement applies.
 * **Required hooks are not proof.** They fail closed inside TaintLock, but a tool call the
   vendor never reports is not seen, and without root the hook files belong to the same user as
-  the agent.
+  the agent. They mark a session. They do not gate `git`, `gh` or `ssh` without shims.
 * **Only outbound writes are gated.** A `GET` can carry data in its URL to an allowlisted host,
   and `tunnel_hosts` traffic is opaque. Keep both lists short.
 * **Linux grants the whole workspace.** Landlock does not carve out `.env`, `.git/hooks`,

@@ -163,23 +163,38 @@ A complete policy is in
 ## Vendor hooks (experimental)
 
 `run --require-hooks <claude|codex>` marks a session before a built-in tool runs, using the
-vendor's own hooks. It has been tested with synthetic events, and offline with the installed
-`claude` 2.1.353 and `codex` 0.179.0 and a scripted model. No live model has been used. In the
-offline tests a separate box confined the client, not `taintlock run`, and Codex hooks were
-registered in a user file, not in the managed one. See the
+vendor's own hooks. **A hook only marks reads and decides listed MCP calls.** It does not look inside
+a shell command, so it does not gate `git push`, `gh` or `ssh`. For that, add
+[`--enable-shims`](#shell-shims) or put the action behind an MCP tool with a sink.
+
+What has been tested, always without a live model:
+
+| Setup | `claude` 2.1.353 | `codex` 0.179.0 |
+| :--- | :--- | :--- |
+| Synthetic events against `run --require-hooks` | yes | yes, with the managed file under a test root |
+| Installed client with a scripted model, in a separate box | yes, handler passed with `--settings` | yes, handler in a **user file, trusted by hash** |
+| Installed client reading a root-managed hook file | not tested | **not tested:** `/etc/codex/requirements.toml` needs root |
+
+The `codex` client test therefore shows that its hooks reach the adapter. It does not test
+`--require-hooks codex`, which accepts only the managed file. See the
 [harness guide](../scripts/benchmark_harness/README.md).
 
 ```bash
 # As files the agent cannot write, outside the workspace.
-taintlock hook-config emit --vendor claude --output-dir ~/.local/share/taintlock-hooks
-taintlock run --require-hooks claude \
+taintlock hook-config emit --vendor claude --vendor-bin "$(command -v claude)" \
+  --output-dir ~/.local/share/taintlock-hooks
+taintlock run --require-hooks claude --audit ~/.local/share/taintlock-audit.jsonl \
   --hook-manifest ~/.local/share/taintlock-hooks/hook-manifest.json \
   -- claude --settings ~/.local/share/taintlock-hooks/claude-settings.json
 ```
 
 `wrap claude --require-hooks <manifest>` adds `--settings` itself. Codex reads managed hooks only
 from `/etc/codex/requirements.toml`, which an administrator has to install (`--install-path`).
-The installed `taintlock` binary must have one hard link and not be writable by others.
+
+**What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
+path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
+is recorded with `launch: arbitrary_command` and `qualification_eligible: false`. One file is
+pinned. If it is a script, its interpreter and the modules it loads are not.
 
 **Before the start.** The clients drop hooks quietly, so these checks are strict:
 
@@ -187,12 +202,32 @@ The installed `taintlock` binary must have one hard link and not be writable by 
   hooks included, when it is malformed or one setting has the wrong type, and still starts. Put
   other settings in another file. Every handler declares `"onFailure": "block"`, without which a
   crashed hook lets the call run.
-* `--settings` must directly follow the program, `-p` or an option's value. After `--`, or after an
-  option that takes it for its value, `claude` starts without the hooks.
+* `--settings` must be given once and directly follow the program, `-p` or an option's value. After
+  `--`, or after an option that takes it for its value, `claude` starts without the hooks.
 * Codex skips a hook that is neither managed nor trusted by hash, and the call runs. A trusted
   hash is a user setting that TaintLock does not check, so only the managed file is accepted.
+* The known settings files of the user, of the parent directories and of the administrator may not
+  add or disable hooks, or set `allowManagedHooksOnly` next to hooks that are not managed. The
+  workspace may contain none. A file or directory that cannot be examined stops the start, because
+  only "does not exist" counts as absent.
+* The configuration, the manifest and both binaries may not be writable by others, and neither may
+  any directory above them. The `taintlock` binary must have one hard link. A vendor binary may have
+  more if root owns it. The audit log must be outside the workspace.
+* A self-test runs the registered handler in the same sandbox, against a temporary supervisor with
+  its own state and log: an acknowledged start, a denial, a mark, a completion, and a refusal when
+  the log is gone. The command starts only if all of them work.
 * An exit code of 0 is not a sign of success. `codex` exits 0 when a start hook fails before any
   model request. `run` fails if no start hook reported.
+
+**While it runs.** These are the intervals at which each thing is compared again:
+
+| Compared with the start | When |
+| :--- | :--- |
+| Whole content of the hook configuration, the manifest and every known settings layer | about every 200 ms, and after the command ends |
+| Digests of the `taintlock` and vendor binaries | only before the command starts and after it ends |
+
+Any difference invalidates the session, even in a setting that has nothing to do with hooks. A
+binary replaced during a session is found when the session ends, not before.
 
 **Each event.** The vendor runs `taintlock hook-adapter`, which checks one JSON object, sends the
 supervisor identifiers and the tool name, and waits for an acknowledgement. Paths, commands, URLs,
@@ -202,30 +237,61 @@ prompts and results are not sent or logged.
 | :--- | :--- | :--- |
 | Recorded, call may continue | `0` | none, so the vendor's own permission rules still apply |
 | Denied by policy | `0` | one fixed JSON denial on standard output |
-| Anything else: bad input, no supervisor, wrong answer, 2 second deadline | `2` | a fixed reason on standard error |
+| Anything else: bad input, no supervisor, wrong answer, 2 second deadline | `2` | a fixed reason on standard error, if it can still be written |
+
+* The deadline covers the whole process, including the output. If nobody reads the output, the
+  process still ends with `2`.
+* Each request carries a fresh random id. The answer must repeat the id, the operation, the event
+  and the session, fit what is known about the tool, and have no other field. This catches answers to
+  other requests. It does not authenticate the supervisor to the adapter, because every process in
+  the session holds the same token.
 
 **Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
 `taint_marked_untrusted`, and only then answers.
 
-* Every shell command counts as a read, because parsing commands for reads would miss some. So a
-  `git push` that the agent runs through its shell tool is always gated, even as the first call.
-* MCP tools use the policy. A tool listed as `source: trusted` with a write sink is checked as a
-  sink instead. `prompt` denies here, because nobody can answer within the deadline.
-* Unknown tools, MCP servers missing from the policy, and Codex calls with a remote target are
-  denied. This includes tools a newer vendor version adds.
+* Every shell command counts as a read, because parsing commands for reads would miss some. With
+  `--enable-shims`, a `git push` that the agent runs through its shell tool is therefore checked in
+  a session that is already marked, even as the first call. Without shims nothing checks it.
+* An MCP call needs both its server and its tool listed under `mcp_servers`. The server's
+  `default_source` and `default_sink` admit nothing here. A name that fits two servers is denied.
+  This is the same without `--require-hooks`.
+* A listed tool with `source: trusted` and a write sink is checked as a sink and not marked. That
+  trusts the name. It does not show which program answers, so route the server through
+  `taintlock mcp-proxy`, which pins its tool schemas. `prompt` denies here, because nobody can
+  answer within the deadline.
+* Unknown tools and Codex calls with a remote target are denied. This includes tools a newer vendor
+  version adds.
+* A session can hold 65,536 calls. New ones are refused after that, so a call id is never forgotten
+  and cannot be used twice.
+
+**How a session ends.** New calls are refused first. Accepted connections get up to 2 seconds to
+finish, and then the result is recorded:
+
+| Record | Meaning | `run` |
+| :--- | :--- | :--- |
+| `hook_session_verified` | the checks held, and the vendor reported an end for every admitted call | returns the command's exit code |
+| `hook_session_incomplete` | an admitted call has no valid completion, or a connection was cut off | fails |
+| `hook_session_invalidated` | see below | fails |
+
+* `hook_tool_completed` and `hook_tool_failed` (failed or interrupted) repeat what the vendor
+  reported. Neither says which bytes a tool returned or who received them.
+* Claude Code reports some failed tools through another hook event, `PostToolUseFailure`, which the
+  generated configuration does not register. The same goes for a call that the vendor's own
+  permission rules refuse after the hook. Such a session is incomplete.
 
 **When a session is invalidated.** All sinks and proxied requests are refused until the vendor's
 session start hook reports. The command is stopped, and the run fails, if that hook does not
-report in time (`--hook-start-timeout-ms`), a completion arrives for a call nobody announced, an
-audit record cannot be written, or the pinned files or known settings layers change. The files are
-compared before the start, several times a second, and at the end.
+report in time (`--hook-start-timeout-ms`; a later report is refused), a completion arrives that
+fits no admitted call, an audit record cannot be written, or the pinned files or known settings
+layers change.
 
 **What this does not show.**
 
 * The vendor decides whether to run a hook. A call it does not report is not seen.
 * Without root, the hook files belong to the user the agent runs as. The sandbox blocks writes to
   them but not `chmod`, and a process outside the sandbox can replace them. A change undone
-  between two checks is missed. Files owned by root close that gap.
+  between two checks is missed. Only files **and parent directories** owned by root, or a read-only
+  mount, close that gap.
 * Any process in the session can send an event, because all of them inherit the session's token.
   Events can add taint but never remove it.
 * Plugins, remotely managed settings and other hook sources are not inspected.

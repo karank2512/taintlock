@@ -22,7 +22,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   optional `git`, `gh` and `ssh` shims, output scrubbing, and Seatbelt or Landlock confinement.
 * `run --require-hooks`, `hook-config` and `hook-adapter` (experimental): vendor hooks for Claude
   Code and Codex that mark a session before a built-in tool runs and fail closed. Tested with
-  synthetic events, and offline with one build of each client and a scripted model.
+  synthetic events, and offline with one build of each client and a scripted model. Only the vendor
+  binary pinned with `hook-config emit --vendor-bin` starts, unless `--hook-arbitrary-command` is
+  given. A session with a tool call that never completed is recorded as `hook_session_incomplete`
+  and fails.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
@@ -38,6 +41,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 * The README is shorter and puts platform support and limits before the reference material.
   Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+* A failed audit write through the supervisor socket or the HTTP proxy now closes every gate of the
+  session at once. Before, only the affected request was refused.
+* When a session ends, the supervisor socket lets accepted requests finish for up to 2 seconds and
+  writes nothing afterwards.
 
 ### Fixed
 
