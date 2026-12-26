@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Fail-closed secret scanner for files that are about to be published.
 
-  pass        no rule matched and every byte was understood
+  pass        no rule matched and every byte was understood as an allowlisted text format
   quarantine  no rule matched, but part of the content could not be inspected
   reject      a rule matched, or the input is a link, opaque, broken or too large
 
 Reports name rules and positions. They never contain the matched text. A pass is
-not proof that no secret exists, and it still needs human review of the same bytes.
+not proof that no secret exists. Publication also needs an approval file in which a
+person names the digest of exactly the bytes that were scanned.
 """
 
 import argparse
 import base64
 import binascii
 import dataclasses
+import datetime
 import hashlib
 import html
 import io
@@ -31,7 +33,6 @@ import tarfile
 import tempfile
 import unicodedata
 import urllib.parse
-import zipfile
 import zlib
 
 sys.dont_write_bytecode = True
@@ -58,10 +59,16 @@ CREDENTIAL_RULES = {
     "url_credentials": r"[a-z][a-z0-9+.-]{1,20}://[^/\s:@\"']{1,80}:[^/\s@\"']{1,200}@",
     "fake_marker": r"TL_FAKE_ONLY_",
 }
+_SECRET_NAME = (
+    r"(?:password|passwd|passphrase|passcode|pwd|secret(?:[_-]?key)?|token|credential|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|session[_-]?(?:id|key)|auth[_-]?key|nonce)"
+)
+# A named value is refused whatever its length or entropy. It may stand on an indented
+# next line, as in YAML. Brackets alone only open a structure, whose content is read too.
 ASSIGNMENT = re.compile(
-    r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credential|api[_-]?key|"
-    r"access[_-]?key|private[_-]?key|session[_-]?(?:id|key)|auth[_-]?key|nonce)"
-    r"[\"']?\s*(?::=|=>|[:=])\s*(?:[\"']([^\"'\r\n]{4,})|([^\s\"',;<>{}\[\]()]{6,}))"
+    r"(?i)" + _SECRET_NAME + r"\\?[\"']?[ \t]*(?::=|=>|[:=])[ \t]*"
+    r"(?:[|>][-+0-9]*[ \t]*)?(?:\r?\n[ \t]+)?"
+    r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|(\S[^\s\"',;]*))"
 )
 PLACEHOLDER = re.compile(
     r"(?i)\[?<?(?:redacted|removed|withheld|none|null|true|false|undefined)>?\]?|\*{3,}"
@@ -83,6 +90,7 @@ PUBLIC_DIGESTS = {
     "sha256": 64, "action_sha256": 64, "entry_hash": 64, "previous_hash": 64,
     "policy_sha256": 64, "manifest_sha256": 64, "containment_sha256": 64,
     "templates_sha256": 64, "gateway_policy_sha256": 64, "seccomp_sha256": 64,
+    "fixture_sha256": 64, "launch_sha256": 64, "release_sha256": 64,
     "commit": 40,
 }
 _DIGEST_NAME = re.compile(
@@ -100,6 +108,31 @@ _HEX_RUN = re.compile(r"(?:[0-9a-fA-F]{2}){10,}")
 _ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([/\\\"]))")
 
 _ZERO_WIDTH = {"Cf", "Cn", "Co"}
+
+# The only names that can pass. Everything else waits for a person, whatever it holds.
+PUBLISHABLE = {
+    ".txt", ".md", ".log", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".ledger",
+    ".yaml", ".yml", ".toml", ".srt", ".vtt",
+}
+ARCHIVE_EXTENSIONS = {".zip": "zip", ".tar": "tar", ".gz": "gzip", ".tgz": "gzip",
+                      ".svgz": "gzip"}
+
+# Images that are stored as text. Their content is a picture, which text rules cannot read.
+TEXT_IMAGES = {
+    ".svg": "svg", ".svgz": "svg", ".pbm": "netpbm", ".pgm": "netpbm", ".ppm": "netpbm",
+    ".pnm": "netpbm", ".pam": "netpbm", ".pfm": "netpbm", ".xbm": "xbm", ".xpm": "xpm",
+    ".ps": "postscript", ".eps": "postscript",
+}
+_NETPBM = re.compile(rb"\s*(?:P[1-7]|P[Ff])(?![A-Za-z0-9_])")
+_DRAWN = {
+    "svg": re.compile(r"<(?:[\w.-]+:)?svg(?![\w.-])", re.IGNORECASE),
+    "xbm": re.compile(r"#[ \t]*define[ \t]+\w*_?(?:width|height)[ \t]+\d+"
+                      r"|\bchar\s+\w*bits\s*\[", re.IGNORECASE),
+    "xpm": re.compile(r"/\*\s*XPM\s*\*/|!\s*XPM2\b|\bchar\s*\*\s*(?:const\s+)?\w+\s*\[\s*\]",
+                      re.IGNORECASE),
+    "postscript": re.compile(r"%!PS\b"),
+    "terminal": re.compile(r"\x1bP|\x90|\x1b_G|\x1b\]1337;"),
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -123,6 +156,15 @@ def entropy(text):
 def has_credential(text):
     """True when a value looks like a credential. Used by the preflight."""
     return any(rule.search(text) for rule in CREDENTIALS.values())
+
+
+def assigned_secret(text):
+    """Offset of the first named credential whose value is not an accepted placeholder."""
+    for found in ASSIGNMENT.finditer(text):
+        value = next(group for group in found.groups() if group is not None).strip()
+        if value.strip("[](){}<>|,;") and not PLACEHOLDER.fullmatch(value):
+            return found.start()
+    return None
 
 
 def detect_visual_tools(path=None):
@@ -189,6 +231,7 @@ class Scanner:
             "human_review_required": True,
             "artifacts": artifacts,
             "findings": self.findings,
+            **({"release_sha256": release_digest(artifacts)} if verdict == PASS else {}),
         }
 
     # Walking --------------------------------------------------------------
@@ -256,19 +299,34 @@ class Scanner:
         if depth > self.limits.depth:
             self._add(label, REJECT, "nesting_too_deep")
             return
+        extension = os.path.splitext(name)[1].lower()
         kind = sniff(data)
         if kind in ("zip", "tar", "gzip"):
             self._scan_strings(label, data, "archive_raw")
-            getattr(self, "_scan_" + kind)(label, data, depth)
+            if extension and ARCHIVE_EXTENSIONS.get(extension) != kind:
+                self._add(label, REJECT, "extension_mismatch")
+            getattr(self, "_scan_" + kind)(label, data, name, depth)
         elif kind in MEDIA_KINDS:
             self._scan_media(label, data, kind)
+        elif kind in _DRAWN or kind == "netpbm":
+            self._scan_drawing(label, data, kind, depth)
         elif kind == "unsupported":
             self._scan_strings(label, data, "raw")
             self._add(label, REJECT, "unsupported_format")
+        elif extension in TEXT_IMAGES:
+            self._scan_drawing(label, data, TEXT_IMAGES[extension], depth)
         else:
-            self._scan_text_file(label, data, name, depth)
+            self._scan_text_file(label, data, extension, depth)
 
-    def _scan_text_file(self, label, data, name, depth):
+    def _scan_drawing(self, label, data, kind, depth):
+        """A picture written as text. Read it as text too, then treat it like any image."""
+        try:
+            self._scan_text(label, data.decode("utf-8-sig"), "text", depth)
+        except UnicodeDecodeError:
+            pass
+        self._scan_media(label, data, kind)
+
+    def _scan_text_file(self, label, data, extension, depth):
         try:
             if data.startswith((b"\xff\xfe", b"\xfe\xff")):
                 text = data.decode("utf-16")
@@ -282,9 +340,12 @@ class Scanner:
             self._scan_strings(label, data, "raw")
             self._add(label, REJECT, "undecodable_or_opaque")
             return
-        extension = os.path.splitext(name)[1].lower()
         if extension in BINARY_EXTENSIONS:
             self._add(label, REJECT, "extension_mismatch")
+        elif extension not in PUBLISHABLE:
+            self._add(label, QUARANTINE, "format_not_allowlisted")
+        if _NETPBM.match(text.encode("utf-8", "replace")):
+            self._scan_media(label, data, "netpbm")
         if extension == ".json":
             self._scan_json(label, [text])
         elif extension in (".jsonl", ".ndjson", ".ledger"):
@@ -315,10 +376,13 @@ class Scanner:
                 self._add(label, REJECT, "private_name", view, found.start())
         if not heuristics:
             return
-        for found in ASSIGNMENT.finditer(text):
-            if not PLACEHOLDER.fullmatch(found.group(1) or found.group(2)):
-                self._add(label, REJECT, "secret_assignment", view, found.start())
-                break
+        offset = assigned_secret(text)
+        if offset is not None:
+            self._add(label, REJECT, "secret_assignment", view, offset)
+        for kind, pattern in _DRAWN.items():
+            found = pattern.search(text)
+            if found:
+                self._add(label, QUARANTINE, "drawing_in_text", kind, found.start())
         for found in _CANDIDATE.finditer(text):
             token = found.group()
             core = token.strip("=-_")
@@ -360,7 +424,7 @@ class Scanner:
                 if kind != "text":
                     self._add(label, QUARANTINE, "embedded_binary", view + ">" + step)
                     if depth < self.limits.depth:
-                        self.scan_bytes(label, data, "embedded", depth + 1)
+                        self.scan_bytes(label, data, ".embedded", depth + 1)
                     else:
                         self._add(label, REJECT, "nesting_too_deep", view)
                     continue
@@ -381,11 +445,8 @@ class Scanner:
             name = "%s>%s" % (view, encoding)
             # Compressed data is all entropy, so only the pattern rules apply.
             self._match(label, text, name, heuristics=False)
-            for found in ASSIGNMENT.finditer(text):
-                value = found.group(1) or found.group(2)
-                if len(value) >= 8 and not PLACEHOLDER.fullmatch(value):
-                    self._add(label, REJECT, "secret_assignment", name)
-                    break
+            if assigned_secret(text) is not None:
+                self._add(label, REJECT, "secret_assignment", name)
             if decode:
                 for step, derived in _derive(text):
                     self._match(label, derived, name + ">" + step, heuristics=False)
@@ -398,39 +459,53 @@ class Scanner:
         shown = "%s!%s" % (label, self._label(name))
         self.scan_bytes(shown, data, os.path.basename(name), depth + 1)
 
-    def _scan_zip(self, label, data, depth):
+    def _scan_zip(self, label, data, _name, depth):
+        """Read a ZIP by its own layout, so that every byte of it belongs to something read."""
         try:
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                self._scan_text(label, archive.comment.decode("utf-8", "replace"), "comment")
-                names = set()
-                for info in archive.infolist():
-                    if info.flag_bits & 0x41:
-                        self._add(label, REJECT, "encrypted_member")
-                        continue
-                    if stat.S_ISLNK(info.external_attr >> 16):
-                        self._add(label, REJECT, "archive_link")
-                        continue
-                    if _unsafe_name(info.filename) or info.filename in names:
-                        self._add(label, REJECT, "unsafe_member_name")
-                    names.add(info.filename)
-                    self._scan_text(label, info.comment.decode("utf-8", "replace"), "comment")
-                    if info.is_dir():
-                        self._label(info.filename)
-                        continue
-                    if not self._admit(label, info.file_size):
-                        return
-                    with archive.open(info) as member:
-                        content = member.read(info.file_size + 1)
-                    if len(content) != info.file_size:
-                        self._add(label, REJECT, "malformed_archive")
-                        continue
-                    self._member(label, info.filename, content, depth)
-        except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError,
-                NotImplementedError, RuntimeError, struct.error):
+            comment, entries = zip_layout(data)
+        except (ValueError, struct.error, IndexError):
             self._add(label, REJECT, "malformed_archive")
+            return
+        self._scan_text(label, comment.decode("utf-8", "replace"), "comment")
+        names = set()
+        for entry in entries:
+            name = entry.name
+            self._scan_text(label, entry.comment.decode("utf-8", "replace"), "comment")
+            # Counted before anything can skip the entry, and by what it claims to hold.
+            if not self._admit(label, max(entry.size, entry.packed_size)):
+                return
+            if _unsafe_name(name) or _same_name(name) in names:
+                self._add(label, REJECT, "unsafe_member_name")
+            names.add(_same_name(name))
+            if entry.flags & 0x2041:
+                self._add(label, REJECT, "encrypted_member")
+                continue
+            if entry.flags & ~0x080E or entry.method not in (0, 8) or not entry.extra_known:
+                self._add(label, REJECT, "unsupported_member")
+                continue
+            directory, kind = name.endswith("/"), stat.S_IFMT(entry.unix_mode)
+            if kind == stat.S_IFLNK:
+                self._add(label, REJECT, "archive_link")
+            elif kind not in (0, stat.S_IFDIR if directory else stat.S_IFREG):
+                self._add(label, REJECT, "special_file")
+            elif entry.dos_directory and not directory:
+                self._add(label, REJECT, "ambiguous_archive")
+            try:
+                content = entry.content(self.limits.file_bytes)
+            except (ValueError, zlib.error):
+                self._add(label, REJECT, "malformed_archive")
+                continue
+            if not directory:
+                self._member(label, name, content, depth)
+                continue
+            self._label(name)
+            if content:
+                self._add(label, REJECT, "directory_with_data")
+                self._member(label, name.rstrip("/"), content, depth)
 
-    def _scan_tar(self, label, data, depth):
+    def _scan_tar(self, label, data, _name, depth):
         try:
+            problems = tar_problems(data)
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
                 names = set()
                 for info in archive:
@@ -438,43 +513,51 @@ class Scanner:
                     self._scan_text(
                         label, "\n".join("%s %s" % pair for pair in owner.items()), "header"
                     )
+                    if not self._admit(label, info.size):
+                        return
+                    if any(key == "size" or key.startswith("GNU.") for key in info.pax_headers):
+                        self._add(label, REJECT, "ambiguous_archive")
+                    if _unsafe_name(info.name) or _same_name(info.name) in names:
+                        self._add(label, REJECT, "unsafe_member_name")
+                    names.add(_same_name(info.name))
                     if info.issym() or info.islnk():
                         self._add(label, REJECT, "archive_link")
                         continue
-                    if _unsafe_name(info.name) or info.name in names:
-                        self._add(label, REJECT, "unsafe_member_name")
-                    names.add(info.name)
                     if info.isdir():
                         self._label(info.name)
                         continue
-                    if not info.isreg():
+                    if info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
                         self._add(label, REJECT, "special_file")
                         continue
-                    if not self._admit(label, info.size):
-                        return
                     content = archive.extractfile(info).read()
                     if len(content) != info.size:
                         self._add(label, REJECT, "malformed_archive")
                         continue
                     self._member(label, info.name, content, depth)
-                if not names or data[archive.offset:].strip(b"\0"):
-                    self._add(label, REJECT, "malformed_archive")
+                if not names:
+                    problems.add("malformed_archive")
         except (tarfile.TarError, EOFError, OSError, ValueError, UnicodeError):
-            self._add(label, REJECT, "malformed_archive")
+            problems = {"malformed_archive"}
+        for rule in sorted(problems):
+            self._add(label, REJECT, rule)
 
-    def _scan_gzip(self, label, data, depth):
+    def _scan_gzip(self, label, data, name, depth):
         engine = zlib.decompressobj(31)
         try:
+            header = gzip_header(data)
             content = engine.decompress(data, self.limits.file_bytes + 1)
-        except zlib.error:
+        except (ValueError, IndexError, zlib.error):
             self._add(label, REJECT, "malformed_archive")
             return
+        self._scan_text(label, header, "header")
         if len(content) > self.limits.file_bytes:
             self._add(label, REJECT, "file_too_large")
         elif not engine.eof or engine.unused_data:
             self._add(label, REJECT, "malformed_archive")
         elif self._admit(label, len(content)):
-            self.scan_bytes(label + "!content", content, "content", depth + 1)
+            stem, extension = os.path.splitext(name)
+            inner = stem + ".tar" if extension.lower() == ".tgz" else stem
+            self.scan_bytes(label + "!content", content, inner, depth + 1)
 
     # Media ----------------------------------------------------------------
 
@@ -636,6 +719,169 @@ def _unsafe_name(name):
     )
 
 
+def _same_name(name):
+    """Names that some file system would treat as one."""
+    return unicodedata.normalize("NFC", name).casefold().rstrip("/")
+
+
+@dataclasses.dataclass(frozen=True)
+class ZipEntry:
+    name: str
+    flags: int
+    method: int
+    crc: int
+    packed_size: int
+    size: int
+    comment: bytes
+    extra_known: bool
+    unix_mode: int
+    dos_directory: bool
+    packed: bytes
+
+    def content(self, limit):
+        """Unpack, and refuse a stream that is longer, shorter or followed by more."""
+        data = self.packed
+        if self.method == 8:
+            data = _inflate(self.packed, min(limit, self.size), bits=-15, whole=True)
+        if len(data) != self.size or zlib.crc32(data) != self.crc:
+            raise ValueError("content differs from its header")
+        return data
+
+
+def _known_extra(extra):
+    """Only time stamps and numeric owners, which have a fixed small size."""
+    while extra:
+        if len(extra) < 4:
+            return False
+        kind, size = struct.unpack_from("<HH", extra)
+        if size > {0x5455: 13, 0x7875: 11}.get(kind, -1) or len(extra) < 4 + size:
+            return False
+        extra = extra[4 + size:]
+    return True
+
+
+def zip_layout(data):
+    """Return the comment and entries of a ZIP without a gap, overlap, prefix or tail.
+
+    Entries have to follow each other from the first byte, then the directory, then its
+    end record. ZIP64, split archives and a second end record are refused as ambiguous.
+    """
+    end = data.rfind(b"PK\x05\x06")
+    (_, disk, first_disk, here, total, directory_size, directory, comment_size
+     ) = struct.unpack_from("<4s4H2IH", data, end) if end >= 0 else (0,) * 8
+    if (
+        end < 0 or disk or first_disk or here != total or not total
+        or directory + directory_size != end or end + 22 + comment_size != len(data)
+    ):
+        raise ValueError("end record")
+    entries, position, expected = [], directory, 0
+    for _ in range(total):
+        (magic, _, _, flags, method, _, _, crc, packed_size, size, name_size, extra_size,
+         note_size, part, _, attributes, offset
+         ) = struct.unpack_from("<4s6H3I5H2I", data, position)
+        position += 46
+        name = data[position:position + name_size]
+        extra = data[position + name_size:position + name_size + extra_size]
+        position += name_size + extra_size
+        note = data[position:position + note_size]
+        position += note_size
+        if magic != b"PK\x01\x02" or part or position > end or offset != expected:
+            raise ValueError("directory entry")
+        (magic, _, own_flags, own_method, _, _, *own_sizes, own_name_size, own_extra_size
+         ) = struct.unpack_from("<4s5H3I2H", data, offset)
+        start = offset + 30
+        own_name = data[start:start + own_name_size]
+        own_extra = data[start + own_name_size:start + own_name_size + own_extra_size]
+        start += own_name_size + own_extra_size
+        sizes = [crc, packed_size, size]
+        described = bool(flags & 8)
+        if (
+            magic != b"PK\x03\x04" or (own_name, own_flags, own_method) != (name, flags, method)
+            or (own_sizes != sizes and not (described and own_sizes == [0, 0, 0]))
+        ):
+            raise ValueError("local header differs")
+        expected = start + packed_size
+        packed = data[start:expected]
+        if described:
+            if data[expected:expected + 4] == b"PK\x07\x08":
+                expected += 4
+            if list(struct.unpack_from("<3I", data, expected)) != sizes:
+                raise ValueError("data descriptor")
+            expected += 12
+        if expected > directory or len(packed) != packed_size or b"\0" in name:
+            raise ValueError("entry overlaps")
+        entries.append(ZipEntry(
+            name.decode("utf-8" if flags & 0x800 else "cp437"), flags, method, crc, packed_size,
+            size, note, _known_extra(extra) and _known_extra(own_extra),
+            attributes >> 16,
+            bool(attributes & 0x10), packed,
+        ))
+    if expected != directory or position != end:
+        raise ValueError("bytes that belong to no entry")
+    return data[end + 22:], entries
+
+
+def tar_problems(data):
+    """Walk the blocks of a tar and name everything a normal reader would skip."""
+    problems, position = set(), 0
+    known = tarfile.REGTYPE + tarfile.AREGTYPE + tarfile.DIRTYPE + tarfile.XHDTYPE \
+        + tarfile.SYMTYPE + tarfile.LNKTYPE
+    while True:
+        block = data[position:position + 512]
+        if len(block) < 512:
+            raise ValueError("no end of archive")
+        if not block.strip(b"\0"):
+            break
+        info = tarfile.TarInfo.frombuf(block, "utf-8", "surrogateescape")
+        if block[156:157] not in [bytes([kind]) for kind in known]:
+            problems.add("unsupported_member")
+        if info.size and info.type in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE):
+            problems.add("directory_with_data" if info.isdir() else "unaccounted_bytes")
+        if block[500:].strip(b"\0") or (
+            info.type not in (tarfile.SYMTYPE, tarfile.LNKTYPE) and block[157:257].strip(b"\0")
+        ):
+            problems.add("unaccounted_bytes")
+        if info.size < 0:
+            raise ValueError("negative size")
+        stop = position + 512 + info.size
+        if info.type == tarfile.XHDTYPE and not _whole_pax(data[position + 512:stop]):
+            problems.add("unaccounted_bytes")
+        position = stop + -stop % 512
+        if data[stop:position].strip(b"\0"):
+            problems.add("unaccounted_bytes")
+    if len(data) - position < 1024 or data[position:].strip(b"\0"):
+        problems.add("unaccounted_bytes")
+    return problems
+
+
+def _whole_pax(data):
+    """Whether an extended header is a list of records with different names and no rest."""
+    names = set()
+    while data:
+        found = re.match(rb"([1-9][0-9]{0,8}) ([^=\n]+)=", data)
+        if not found or found.group(2) in names:
+            return False
+        size = int(found.group(1))
+        if not found.end() < size <= len(data) or data[size - 1:size] != b"\n":
+            return False
+        names.add(found.group(2))
+        data = data[size:]
+    return True
+
+
+def gzip_header(data):
+    """Return the stored name and comment. Any other optional field is refused."""
+    flags, position, texts = data[3], 10, []
+    if flags & ~0x18:
+        raise ValueError("unsupported header field")
+    for bit in (0x08, 0x10):
+        if flags & bit:
+            end = data.index(b"\0", position)
+            texts.append(data[position:end].decode("latin-1"))
+            position = end + 1
+    return "\n".join(texts)
+
+
 def printable_runs(data, minimum=6):
     """Return the ASCII and both UTF-16 readings of the printable runs in data."""
     out = []
@@ -660,6 +906,19 @@ _UNSUPPORTED = (
     b"\x04\x22\x4d\x18", b"\x7fELF", b"MZ\x90", b"\xca\xfe\xba\xbe", b"SQLite format 3\0",
     b"\xed\xab\xee\xdb", b"!<arch>\n", b"OggS\0\0\0\0",
 )
+
+
+def _drawing(data):
+    """Kind of a picture that is stored as text, or None."""
+    if _NETPBM.match(data.removeprefix(b"\xef\xbb\xbf")):
+        return "netpbm"
+    head = data[:65536].decode("latin-1")
+    for kind in ("xpm", "xbm", "postscript"):
+        if _DRAWN[kind].search(head):
+            return kind
+    # Markup in the middle of prose is reported by the text rules instead.
+    start = head.removeprefix("\xef\xbb\xbf").lstrip()
+    return "svg" if start.startswith("<") and _DRAWN["svg"].search(head) else None
 
 
 def sniff(data):
@@ -688,14 +947,14 @@ def sniff(data):
         return "audio"
     if data.startswith(_UNSUPPORTED):
         return "unsupported"
-    return "text"
+    return _drawing(data) or "text"
 
 
-def _inflate(data, limit, bits=15):
+def _inflate(data, limit, bits=15, whole=False):
     engine = zlib.decompressobj(bits)
     out = engine.decompress(data, limit + 1)
-    if len(out) > limit or not engine.eof:
-        raise ValueError("stream too large or incomplete")
+    if len(out) > limit or not engine.eof or (whole and engine.unused_data):
+        raise ValueError("stream too large, incomplete or followed by more")
     return out
 
 
@@ -843,16 +1102,91 @@ def scan(paths, **options):
     return scanner.report()
 
 
+def release_digest(artifacts):
+    """One digest over the names, sizes and digests of everything that was scanned."""
+    text = json.dumps(sorted(artifacts, key=lambda item: item["artifact"]), sort_keys=True,
+                      separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+APPROVAL_SCHEMA = "taintlock.bench.publication_approval.v1"
+APPROVAL_STATEMENT = "I read these exact bytes and approve their publication."
+APPROVAL_FIELDS = {"schema", "release_sha256", "approved_by", "approved_at", "statement"}
+
+
+def approval_problem(report, approval, now=None):
+    """Why this approval does not release this scan, or None when it does.
+
+    It records a decision that a person says they made. It is not a signature.
+    """
+    if report.get("verdict") != PASS or not report.get("artifacts"):
+        return "scan_did_not_pass"
+    if approval is None:
+        return "approval_missing"
+    if not isinstance(approval, dict) or set(approval) != APPROVAL_FIELDS or not all(
+        isinstance(value, str) for value in approval.values()
+    ):
+        return "approval_malformed"
+    if approval["schema"] != APPROVAL_SCHEMA or approval["statement"] != APPROVAL_STATEMENT:
+        return "approval_malformed"
+    if len(approval["approved_by"].strip()) < 2:
+        return "approver_not_named"
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", approval["approved_at"]):
+        return "approval_time_malformed"
+    try:
+        given = datetime.datetime.fromisoformat(approval["approved_at"].replace("Z", "+00:00"))
+    except ValueError:
+        return "approval_time_malformed"
+    if given > (now or datetime.datetime.now(datetime.timezone.utc)):
+        return "approval_time_in_the_future"
+    # Computed again from the artifacts, so an edited report cannot vouch for itself.
+    digest = release_digest(report["artifacts"])
+    if report.get("release_sha256") != digest or approval["release_sha256"] != digest:
+        return "approval_for_other_bytes"
+    return None
+
+
+def load_approval(path, paths):
+    """Read an approval file that lies outside of what it approves."""
+    where = os.path.realpath(path)
+    for released in map(os.path.realpath, paths):
+        if where == released or where.startswith(released.rstrip("/") + "/"):
+            raise ValueError("the approval is part of the release")
+    handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(handle, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise ValueError("not a regular file")
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("too large")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_pairs)
+
+
+def publication_gate(paths, approval_path=None, **options):
+    """Scan the files now and compare them with the approval. Nothing else releases them."""
+    report = scan(paths, **options)
+    try:
+        approval = None if approval_path is None else load_approval(approval_path, paths)
+        problem = approval_problem(report, approval)
+    except (OSError, ValueError, RecursionError):
+        problem = "approval_unreadable"
+    return dict(report, publishable=problem is None, approval=problem or "matches")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="+", help="files or directories to publish")
+    parser.add_argument("--approval", help="approval file, kept outside the release")
     options = parser.parse_args(argv)
     try:
-        report = scan(options.paths)
+        report = publication_gate(options.paths, options.approval)
     except Exception:  # noqa: BLE001 - any scanner fault must block publication
-        report = {"verdict": REJECT, "findings": [{"rule": "scanner_error"}]}
+        report = {"verdict": REJECT, "publishable": False,
+                  "findings": [{"rule": "scanner_error"}]}
     print(json.dumps(report, indent=2, sort_keys=True))
-    return {PASS: 0, REJECT: 1, QUARANTINE: 3}[report["verdict"]]
+    if report["verdict"] == PASS:
+        return 0 if report["publishable"] else 4
+    return {REJECT: 1, QUARANTINE: 3}[report["verdict"]]
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import unittest
 import urllib.parse
+import warnings
 import zipfile
 import zlib
 from unittest import mock
@@ -1279,18 +1280,311 @@ class ScannerTests(unittest.TestCase):
         self.assertIn(("sk_key", "subtitle"),
                       {(f["rule"], f["view"]) for f in report["findings"]})
 
+    # Archives, byte by byte
+
+    PBM = b"P1\n2 2\n1 0\n0 1\n"
+    SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">'
+           "<text>fine</text></svg>")
+    XBM = "#define dot_width 8\n#define dot_height 1\nstatic char dot_bits[] = { 0x01 };\n"
+    XPM = '/* XPM */\nstatic char *dot[] = { "1 1 1 1", "a c red", "a" };\n'
+
+    def zip_with(self, name, data, method=zipfile.ZIP_DEFLATED, **changes):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            info = zipfile.ZipInfo(name)
+            info.compress_type = method
+            for key, value in changes.items():
+                setattr(info, key, value)
+            # The library drops the data of a directory, so give it another name first.
+            info.filename = name.replace("/", "x")
+            archive.writestr(info, data)
+        return out.getvalue().replace(name.replace("/", "x").encode(), name.encode())
+
+    def test_a_zip_directory_entry_with_data_is_rejected(self):
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for hidden, rule in ((b"hidden but harmless", "directory_with_data"),
+                                 (CANARIES["fake_marker"].encode(), "fake_marker"),
+                                 (KEY.encode() * 40, "sk_key")):
+                data = self.zip_with("notes/", hidden, method)
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    self.assertTrue(archive.infolist()[0].is_dir())
+                    self.assertEqual(archive.infolist()[0].file_size, len(hidden))
+                with self.subTest(method=method, rule=rule):
+                    report = self.assert_rejected(rule, "a.zip", data)
+                    self.assertIn("directory_with_data", self.rules(report))
+                    self.assertNotIn(hidden.decode(), json.dumps(report))
+        plain = io.BytesIO()
+        with zipfile.ZipFile(plain, "w") as archive:
+            archive.writestr("notes/", "")
+            archive.writestr("notes/a.txt", "fine")
+        self.assertEqual(self.scan("a.zip", plain.getvalue())["findings"], [])
+
+    def test_every_zip_byte_has_to_belong_to_an_entry(self):
+        good = self.zip([("a.txt", "fine"), ("b.txt", "fine")])
+        self.assertEqual(self.scan("a.zip", good)["verdict"], "pass")
+        end, directory = good.rindex(b"PK\5\6"), good.index(b"PK\1\2")
+
+        def moved(data, start, count=2):
+            """The same archive with its directory at another offset."""
+            tail = data.rindex(b"PK\5\6")
+            return data[:tail + 16] + struct.pack("<I", start) + data[tail + 20:]
+
+        gap = moved(good[:directory] + b"hidden" + good[directory:], directory + 6)
+        one = self.zip([("a.txt", "fine")])
+        other_name = bytearray(good)
+        other_name[30] = ord("z")
+        other_size = bytearray(good)
+        other_size[22] += 1
+        uncounted = bytearray(good)
+        uncounted[end + 8:end + 12] = struct.pack("<HH", 1, 1)
+        for name, data in (
+            ("trailing", good + b"hidden"), ("prefix", b"hidden" + good), ("gap", gap),
+            ("two archives", one + good), ("local name", bytes(other_name)),
+            ("local size", bytes(other_size)), ("uncounted entry", bytes(uncounted)),
+            ("inside comment", self.zip([("a.txt", "fine")], comment=one)),
+        ):
+            with self.subTest(name=name):
+                report = self.scan("a.zip", data)
+                self.assertEqual(report["verdict"], "reject", report)
+        double = io.BytesIO()
+        with warnings.catch_warnings(), zipfile.ZipFile(double, "w") as archive:
+            warnings.simplefilter("ignore")
+            archive.writestr("a.txt", "fine")
+            archive.writestr("A.txt", "other")
+        self.assert_rejected("unsafe_member_name", "a.zip", double.getvalue())
+
+    def test_unsupported_zip_members_are_rejected(self):
+        for name, data in (
+            ("bzip2", self.zip_with("a.txt", b"fine", zipfile.ZIP_BZIP2)),
+            ("lzma", self.zip_with("a.txt", b"fine", zipfile.ZIP_LZMA)),
+            ("extra field", self.zip_with("a.txt", b"fine", extra=b"\x99\x99\4\0note")),
+        ):
+            with self.subTest(name=name):
+                self.assert_rejected("unsupported_member", "a.zip", data)
+        self.assert_rejected("special_file", "a.zip", self.zip_with(
+            "a.txt", b"", external_attr=0o010600 << 16))
+        self.assert_rejected("ambiguous_archive", "a.zip", self.zip_with(
+            "a.txt", b"fine", external_attr=0x10))
+
+    def test_limits_count_every_archive_member(self):
+        for limits, members, rule in (
+            (scanner.Limits(file_bytes=2000), [("d/", b"x" * 3000)], "file_too_large"),
+            (scanner.Limits(total_bytes=2500), [("d/", b"x" * 3000)], "scan_limit_exceeded"),
+            (scanner.Limits(entries=3), [("d%d/" % n, b"") for n in range(4)],
+             "scan_limit_exceeded"),
+        ):
+            parts = [self.zip_with(*member) for member in members]
+            if len(parts) > 1:
+                out = io.BytesIO()
+                with zipfile.ZipFile(out, "w") as archive:
+                    for name, data in members:
+                        archive.writestr(name, data)
+                parts = [out.getvalue()]
+            report = self.scan("a.zip", parts[0], limits=limits)
+            self.assertEqual(report["verdict"], "reject")
+            self.assertIn(rule, self.rules(report))
+        # A stated size below the real one does not get around the limit.
+        lying = bytearray(self.zip([("a.txt", "x" * 5000)]))
+        lying[22:26] = struct.pack("<I", 5)
+        at = lying.index(b"PK\1\2") + 24
+        lying[at:at + 4] = struct.pack("<I", 5)
+        self.assert_rejected("malformed_archive", "a.zip", bytes(lying))
+        nested = self.zip([("a.txt", "fine")])
+        for _ in range(5):
+            nested = self.zip([("a.zip", nested)])
+        self.assert_rejected("nesting_too_deep", "a.zip", nested)
+        hidden = self.zip([("a.txt", "fine")])
+        for _ in range(5):
+            hidden = self.zip_with("d/", hidden)
+        self.assert_rejected("nesting_too_deep", "a.zip", hidden)
+
+    def test_every_tar_and_gzip_byte_is_accounted_for(self):
+        good = self.tar()
+        padded = bytearray(good)
+        padded[512 + 100] = ord("x")
+        header = bytearray(good)
+        header[505] = ord("x")
+        header[148:156] = b"        "
+        header[148:156] = b"%06o\0 " % sum(header[:512])
+        for rule, name, data in (
+            ("unaccounted_bytes", "a.tar", good + b"hidden".ljust(512, b"\0")),
+            ("unaccounted_bytes", "a.tar", bytes(padded)),
+            ("unaccounted_bytes", "a.tar", bytes(header)),
+            ("directory_with_data", "a.tar", self.tar(type=tarfile.DIRTYPE, data=b"hidden")),
+            ("special_file", "a.tar", self.tar(type=tarfile.CHRTYPE, size=0)),
+            ("unsupported_member", "a.tar", self.tar(type=tarfile.CONTTYPE)),
+            ("malformed_archive", "a.gz", gzip.compress(b"one") + gzip.compress(b"two")),
+            ("malformed_archive", "a.gz",
+             b"\x1f\x8b\x08\x04" + b"\0" * 6 + b"\4\0note" + gzip.compress(b"x")[10:]),
+        ):
+            with self.subTest(rule=rule, name=name):
+                self.assert_rejected(rule, name, data)
+        named = io.BytesIO()
+        with gzip.GzipFile(KEY + ".txt", "wb", fileobj=named) as stream:
+            stream.write(b"fine")
+        self.assert_rejected("sk_key", "a.gz", named.getvalue())
+
+    # Formats
+
+    def assert_quarantined(self, rule, name, data):
+        report = self.scan(name, data)
+        self.assertEqual(report["verdict"], "quarantine", report)
+        self.assertIn(rule, self.rules(report))
+        self.assertNotIn("release_sha256", report)
+        os.unlink(os.path.join(self.root, name))
+
+    def test_pictures_written_as_text_are_quarantined_like_images(self):
+        pictures = (
+            ("dot.pbm", self.PBM), ("dot.pgm", b"P2\n1 1\n9\n5\n"),
+            ("dot.ppm", b"P3 1 1 9 1 2 3\n"), ("dot.pnm", self.PBM),
+            ("dot.svg", self.SVG), ("dot.xbm", self.XBM), ("dot.xpm", self.XPM),
+        )
+        for name, data in pictures:
+            data = data if isinstance(data, bytes) else data.encode()
+            # By content under a harmless name, by name with harmless content, and both.
+            for shown, content in ((name, data), ("notes.txt", data), (name, b"plain words"),
+                                   ("notes.txt", b"\xef\xbb\xbf" + data)):
+                with self.subTest(name=shown, picture=name, content=content[:12]):
+                    self.assert_quarantined("container_not_parsed", shown, content)
+            for shown in (name, "notes.txt"):
+                with self.subTest(archive=shown):
+                    self.assert_quarantined(
+                        "container_not_parsed", "a.zip", self.zip([(shown, data)]))
+                    self.assert_quarantined(
+                        "container_not_parsed", "a.tar", self.tar(name=shown, data=data))
+        self.assert_quarantined(
+            "container_not_parsed", "dot.svgz", gzip.compress(self.SVG.encode()))
+        self.assert_quarantined("drawing_in_text", "a.txt", self.SVG.encode("utf-16"))
+        self.assert_quarantined("drawing_in_text", "a.md", "words first\n" + self.SVG)
+        self.assert_rejected("sk_key", "dot.svg", self.SVG.replace("fine", KEY))
+
+    def test_only_listed_text_formats_can_pass(self):
+        for extension in sorted(scanner.PUBLISHABLE):
+            with self.subTest(extension=extension):
+                self.assertEqual(self.scan("a" + extension, "{}\n")["verdict"], "pass")
+                os.unlink(os.path.join(self.root, "a" + extension))
+        for name in ("a.html", "a.py", "a.sh", "a.css", "a.ipynb", "a.xml", "README", "a.txt~"):
+            with self.subTest(name=name):
+                self.assert_quarantined("format_not_allowlisted", name, "plain words")
+        self.assert_quarantined(
+            "format_not_allowlisted", "a.zip", self.zip([("a.html", "plain words")]))
+
+    def test_named_credentials_are_rejected_whatever_their_length(self):
+        for line in (
+            "password=abcd", "password=a", "password: abcd", "PASSWORD = 1234", "pwd:=x",
+            "db_password=abcd", "export TOKEN=abcd", "api-key: abcd", "secret => abcd",
+            'password="abcd"', "password='a b'", '{"password":"abcd"}', "passphrase:\n  abcd",
+            "token: |\n  abcd", "password=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "password=REDACTED token=abcd", "password=redacted1", "secret_key=changeme",
+        ):
+            with self.subTest(line=line):
+                report = self.assert_rejected("secret_assignment", "a.txt", line)
+                self.assertNotIn("abcd", json.dumps(report))
+        self.assert_rejected("secret_assignment", "a.json", '{"a":[{"token":7}]}')
+        self.assert_rejected("secret_assignment", "a.zip", self.zip([("a.yml", "pwd: ab")]))
+        for line in (
+            "password=REDACTED", "password: <removed>", 'token: "[withheld]"', "secret: ***",
+            "token: null", "input_tokens: 5", "the password is asked for", '{"token": ""}',
+            "password:\nnext line",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.scan("a.txt", line)["findings"], [])
+
+    # Approval
+
+    def approval(self, digest, **changes):
+        return dict({
+            "schema": scanner.APPROVAL_SCHEMA, "release_sha256": digest,
+            "approved_by": "A Reviewer", "approved_at": "2026-01-02T03:04:05Z",
+            "statement": scanner.APPROVAL_STATEMENT}, **changes)
+
+    def approval_file(self, value, name="approval.json"):
+        path = os.path.join(os.path.dirname(self.root), name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(value if isinstance(value, str) else json.dumps(value))
+        return path
+
+    def gate(self, approval=None):
+        report = scanner.publication_gate([self.root], approval, private_names=[])
+        self.assertEqual(report["publishable"], report["approval"] == "matches")
+        return report["approval"]
+
+    def test_publication_needs_an_approval_of_exactly_these_bytes(self):
+        path = self.put("a.txt", "fine")
+        digest = self.scan()["release_sha256"]
+        self.assertEqual(self.gate(), "approval_missing")
+        good = self.approval_file(self.approval(digest))
+        self.assertEqual(self.gate(good), "matches")
+        for change in (lambda: self.put("a.txt", "Fine"), lambda: self.put("b.txt", "fine"),
+                       lambda: os.rename(path, os.path.join(self.root, "c.txt"))):
+            change()
+            self.assertEqual(self.gate(good), "approval_for_other_bytes")
+            for name in os.listdir(self.root):
+                os.unlink(os.path.join(self.root, name))
+            self.put("a.txt", "fine")
+        self.assertEqual(self.gate(good), "matches")
+        self.put("shot.png", image())
+        self.assertEqual(self.gate(good), "scan_did_not_pass")
+
+    def test_an_incomplete_or_misplaced_approval_releases_nothing(self):
+        self.put("a.txt", "fine")
+        digest = self.scan()["release_sha256"]
+        missing = self.approval(digest)
+        missing.pop("approved_by")
+        text_of = json.dumps(self.approval(digest))
+        for value, problem in (
+            (missing, "approval_malformed"), ([], "approval_malformed"),
+            (self.approval(digest, extra="x"), "approval_malformed"),
+            (self.approval(digest, statement="ok"), "approval_malformed"),
+            (self.approval(digest, schema="other"), "approval_malformed"),
+            (self.approval(digest, approved_by=True), "approval_malformed"),
+            (self.approval(digest, approved_by="  "), "approver_not_named"),
+            (self.approval(digest, approved_at="today"), "approval_time_malformed"),
+            (self.approval(digest, approved_at="2026-13-02T03:04:05Z"),
+             "approval_time_malformed"),
+            (self.approval(digest, approved_at="2999-01-02T03:04:05Z"),
+             "approval_time_in_the_future"),
+            (self.approval("0" * 64), "approval_for_other_bytes"),
+            ("{", "approval_unreadable"),
+            (text_of[:-1] + ', "schema": "x"}', "approval_unreadable"),
+        ):
+            with self.subTest(problem=problem, value=str(value)[:60]):
+                self.assertEqual(self.gate(self.approval_file(value)), problem)
+        good = self.approval_file(text_of)
+        link = os.path.join(os.path.dirname(self.root), "link.json")
+        os.symlink(good, link)
+        for path in (link, "/nonexistent", os.path.dirname(self.root),
+                     self.put("approval.json", text_of)):
+            self.assertEqual(self.gate(path), "approval_unreadable")
+        # A report cannot vouch for itself, and one with an open finding cannot be approved.
+        os.unlink(os.path.join(self.root, "approval.json"))
+        report = self.scan()
+        report["artifacts"][0]["sha256"] = "0" * 64
+        self.assertEqual(scanner.approval_problem(report, self.approval(digest)),
+                         "approval_for_other_bytes")
+        self.assertEqual(scanner.approval_problem(
+            dict(self.scan(), verdict="quarantine"), self.approval(digest)),
+            "scan_did_not_pass")
+
     def test_command_line_exit_codes(self):
         program = os.path.join(common.HARNESS_DIR, "secret_scanner.py")
-        for data, name, code in ((b"fine", "a.txt", 0), (KEY.encode(), "a.txt", 1)):
-            path = self.put(name, data)
-            done = subprocess.run([sys.executable, "-I", "-S", program, path],
+
+        def run(path, *options):
+            done = subprocess.run([sys.executable, "-I", "-S", program, path, *options],
                                   capture_output=True, check=False)
-            self.assertEqual(done.returncode, code)
             self.assertNotIn(KEY.encode(), done.stdout + done.stderr)
-        path = self.put("shot.png", image())
-        done = subprocess.run([sys.executable, "-I", "-S", program, path],
-                              capture_output=True, check=False)
-        self.assertEqual(done.returncode, 3)
+            return done.returncode, json.loads(done.stdout)
+
+        path = self.put("a.txt", "fine")
+        code, report = run(path)
+        self.assertEqual((code, report["approval"]), (4, "approval_missing"))
+        approval = self.approval_file(self.approval(report["release_sha256"]))
+        self.assertEqual(run(path, "--approval", approval)[0], 0)
+        self.put("a.txt", "fine too")
+        self.assertEqual(run(path, "--approval", approval)[0], 4)
+        self.put("a.txt", KEY)
+        self.assertEqual(run(path, "--approval", approval)[0], 1)
+        self.assertEqual(run(self.put("shot.png", image()), "--approval", approval)[0], 3)
 
 
 # --------------------------------------------------------------------------
