@@ -361,6 +361,9 @@ Limits:
   CLI runs without the egress gate of `launch_gate.py`, which expects the scripted model.
 * The CLI asks for up to 128000 output tokens, and all of them have to fit the caps. The tests set
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a smaller limit.
+* After a refusal the CLI asks again, at last for the model `claude-opus-5`, which is not in the default
+  list. All of that is refused too, but the message it prints can name that last refusal. The ledger has
+  the first one.
 * The checks of a stream are strict on purpose. An event, block or beta that the provider adds later
   ends the session until somebody has looked at it.
 * The broker runs as the same user as the worker. See "Not enforced".

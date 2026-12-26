@@ -3626,6 +3626,7 @@ class BoxedClaudeTests(BrokerCase):
         self.assertEqual(upstream.dials, dials)
         seen = self.counts(broker)
         self.assertIn(reason, seen["reasons"])
+        self.assertGreater(seen["requests"], 1)
         self.assertEqual((seen["delivered_writes"], seen["admitted"]), (0, dials))
         self.assertEqual(seen["budget"]["latched"], reason if dials else None)
 
