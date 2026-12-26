@@ -151,6 +151,20 @@ def find_forbidden_tool(value):
 
 def decide(policy, method, scheme, authority, path, query, headers, body):
     """Pure policy decision. Headers maps lower-case names to value lists."""
+    verdict = decide_head(policy, method, scheme, authority, path, query, headers)
+    if not verdict.allowed:
+        return verdict
+    if body is None:
+        return Decision(False, "bad_body_framing")
+    try:
+        parsed = common.strict_json(body)
+    except (ValueError, UnicodeDecodeError):
+        return Decision(False, "body_not_strict_json")
+    return decide_body(parsed)
+
+
+def decide_head(policy, method, scheme, authority, path, query, headers):
+    """The part of decide() that needs no body."""
     if method == "CONNECT":
         return Decision(False, "connect_tunnel")
     if headers.get("upgrade") or any(
@@ -187,12 +201,11 @@ def decide(policy, method, scheme, authority, path, query, headers, body):
                 return Decision(False, "credential_header")
     if any(v.lower() != "identity" for v in headers.get("content-encoding", [])):
         return Decision(False, "encoded_body")
-    if body is None:
-        return Decision(False, "bad_body_framing")
-    try:
-        parsed = common.strict_json(body)
-    except (ValueError, UnicodeDecodeError):
-        return Decision(False, "body_not_strict_json")
+    return Decision(True, "allowed")
+
+
+def decide_body(parsed):
+    """The part of decide() that judges a body which was parsed by strict_json()."""
     if not isinstance(parsed, dict):
         return Decision(False, "body_not_strict_json")
     reason = find_forbidden_tool(parsed)
