@@ -1,0 +1,1593 @@
+//! Vendor hook adapter and supervised hook sessions.
+//!
+//! No vendor CLI runs here. Payloads follow the documented Claude Code and Codex hook contracts,
+//! and a small script stands in for the vendor: it reads the generated configuration, runs the
+//! registered handler and honours its answer. That shows what TaintLock does with an event, not
+//! that a vendor delivers one. Every secret is fake and every Git remote is a local directory.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use taintlock::audit::{verify_audit_log, AuditLogger, AuditSurface};
+use taintlock::config::Config;
+use taintlock::error::TaintLockError;
+use taintlock::hook_adapter::{Fault, MAX_JSON_DEPTH, MAX_POST_BYTES, MAX_PRE_BYTES};
+use taintlock::hook_guard::{self, HookGuard, HookGuardOptions, HookManifest};
+use taintlock::hook_policy::HookVendor;
+use taintlock::ipc::{IpcClient, IpcHandle, IpcServer};
+use taintlock::ptywrap::{run_supervised, PtyRunResult, SupervisorRunOptions};
+use taintlock::sandbox::LandlockEnforcement;
+use taintlock::taint::{GateClosure, NonInteractiveDenyGate, SinkAction, SinkKind, TaintEngine};
+
+const SESSION: &str = "sess_0123456789abcdef";
+const MARKER: &str = "TL_FAKE_ONLY_8f2c";
+const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
+const CLAUDE: HookVendor = HookVendor::Claude;
+const CODEX: HookVendor = HookVendor::Codex;
+
+fn policy(workspace: &Path, audit: &Path, verdict: &str) -> String {
+    format!(
+        r#"version: 1
+profile:
+  name: hook-fixture
+  auth_mode: api-key
+egress:
+  intercept_hosts: [example.invalid]
+  tunnel_hosts: []
+  llm_hosts: []
+secrets: []
+taint:
+  on_untrusted_read:
+    external_write: {verdict}
+    mcp_external_write: {verdict}
+    mcp_exec: {verdict}
+    shell_network_write: {verdict}
+  sensitive_paths: []
+  trusted_read_hosts: []
+sandbox:
+  workspace: "{}"
+  deny_read: [~/.ssh]
+  deny_write: [.git/hooks]
+  allow_oauth_paths: []
+mcp_servers:
+  - name: bench
+    command: [python3, bench.py]
+    require_lock: true
+    default_source: untrusted
+    default_sink: external_write
+    tools:
+      fetch_fixture:
+        source: untrusted
+        sink: none
+      publish:
+        source: trusted
+        sink: external_write
+audit:
+  path: "{}"
+  fail_closed: true
+"#,
+        workspace.display(),
+        audit.display()
+    )
+}
+
+fn events(audit: &Path) -> Vec<Value> {
+    fs::read_to_string(audit)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn of_type<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    events.iter().filter(|e| e["event_type"] == name).collect()
+}
+
+/// Every observation is directly followed by the mark it caused, and both name one event.
+fn assert_marks_follow_observations(events: &[Value]) {
+    for (i, event) in events.iter().enumerate() {
+        if event["event_type"] == "source_read_observed" && event["details"]["raised_state"] == true
+        {
+            let mark = &events[i + 1];
+            assert_eq!(mark["event_type"], "taint_marked_untrusted");
+            for field in ["event_ref", "taint_state_seq", "channel"] {
+                assert_eq!(mark["details"][field], event["details"][field], "{field}");
+            }
+        }
+    }
+}
+
+// --- the adapter process ----------------------------------------------------------------------
+
+struct Adapter<'a> {
+    args: Vec<String>,
+    env: Vec<(&'a str, String)>,
+    keep_stdin_open: bool,
+}
+
+impl<'a> Adapter<'a> {
+    fn new(vendor: HookVendor, event: &str, env: &[(&'a str, String)]) -> Self {
+        let args = ["--vendor", vendor.as_str(), "--event", event];
+        Self {
+            args: args.map(str::to_string).to_vec(),
+            env: env.to_vec(),
+            keep_stdin_open: false,
+        }
+    }
+
+    fn arg(mut self, args: &[&str]) -> Self {
+        self.args.extend(args.iter().map(|a| a.to_string()));
+        self
+    }
+
+    fn run(&self, input: &[u8]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+            .arg("hook-adapter")
+            .args(&self.args)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The adapter may stop reading early, which is not an error of the test.
+        let _ = stdin.write_all(input);
+        let held = self.keep_stdin_open.then_some(stdin);
+        let out = child.wait_with_output().unwrap();
+        drop(held);
+        out
+    }
+}
+
+fn assert_blocked(out: &Output, fault: Fault) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(out.stdout.is_empty(), "a fault must leave stdout empty");
+    assert_eq!(stderr, format!("{}\n", fault.reason()));
+}
+
+fn assert_allowed(out: &Output) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+fn assert_denied(out: &Output) {
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), DENY);
+    assert!(out.stderr.is_empty());
+}
+
+fn start(vendor: HookVendor) -> Value {
+    let mut event = json!({
+        "session_id": "vendor-1", "transcript_path": "/fixture/none.jsonl", "cwd": "/fixture",
+        "hook_event_name": "SessionStart", "source": "startup",
+    });
+    if vendor == CODEX {
+        event["model"] = json!("fixture");
+        event["permission_mode"] = json!("default");
+    }
+    event
+}
+
+fn tool(vendor: HookVendor, event: &str, id: &str, name: &str, input: Value) -> Value {
+    let mut out = json!({
+        "session_id": "vendor-1", "transcript_path": "/fixture/none.jsonl", "cwd": "/fixture",
+        "hook_event_name": event, "permission_mode": "default",
+        "tool_name": name, "tool_use_id": id, "tool_input": input,
+    });
+    if vendor == CODEX {
+        out["model"] = json!("fixture");
+        out["turn_id"] = json!("turn-1");
+    }
+    if event == "PostToolUse" {
+        out["tool_response"] = json!({"text": MARKER});
+    }
+    out
+}
+
+fn read_event(id: &str) -> Value {
+    let input = json!({"file_path": format!("/fixture/{MARKER}")});
+    tool(CLAUDE, "PreToolUse", id, "Read", input)
+}
+
+// --- a supervisor without a sandboxed command -------------------------------------------------
+
+struct Supervisor {
+    _dir: TempDir,
+    audit: PathBuf,
+    engine: Arc<TaintEngine>,
+    ipc: IpcHandle,
+}
+
+impl Supervisor {
+    async fn start(required: Option<HookVendor>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = dir.path().join("audit.jsonl");
+        let cfg = Config::from_yaml_str(&policy(dir.path(), &audit, "deny")).unwrap();
+        let engine = Arc::new(TaintEngine::new(&cfg).unwrap());
+        if let Some(vendor) = required {
+            engine.require_hooks(vendor);
+        }
+        let log = Arc::new(Mutex::new(AuditLogger::open(&audit).unwrap()));
+        let ipc = IpcServer::start(
+            dir.path().join("s.sock"),
+            Arc::clone(&engine),
+            Arc::new(NonInteractiveDenyGate),
+            Some(log),
+            SESSION,
+        )
+        .await
+        .unwrap();
+        Self {
+            _dir: dir,
+            audit,
+            engine,
+            ipc,
+        }
+    }
+
+    /// Started, required and announced: the state a supervised vendor is in after its first hook.
+    async fn announced(vendor: HookVendor) -> Self {
+        let supervisor = Self::start(Some(vendor)).await;
+        assert_allowed(&supervisor.hook(vendor, &start(vendor)));
+        supervisor
+    }
+
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let mut env = self.ipc.child_env_vars();
+        env.push(("TAINTLOCK_SESSION_ID", SESSION.to_string()));
+        env
+    }
+
+    fn hook(&self, vendor: HookVendor, event: &Value) -> Output {
+        Adapter::new(
+            vendor,
+            event["hook_event_name"].as_str().unwrap(),
+            &self.env(),
+        )
+        .run(event.to_string().as_bytes())
+    }
+
+    /// Whether a shell network write would be let through now.
+    async fn push_allowed(&self) -> bool {
+        let action = SinkAction {
+            surface: AuditSurface::Shell,
+            kind: SinkKind::ShellNetworkWrite,
+            target: "git".into(),
+            method: "push".into(),
+            path: "push origin main".into(),
+            summary: "git push origin main".into(),
+            payload_sha256: None,
+        };
+        let client = IpcClient::new(self.ipc.socket_path(), self.ipc.client_token());
+        client.check_sink(action).await.unwrap().allowed == Some(true)
+    }
+
+    fn events(&self) -> Vec<Value> {
+        verify_audit_log(&self.audit).unwrap();
+        events(&self.audit)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_capable_tools_are_marked_and_recorded_before_they_run() {
+    let shell = |command: &str| json!({"command": command});
+    let cases = [
+        (
+            CLAUDE,
+            "Read",
+            json!({"file_path": format!("/fixture/{MARKER}")}),
+        ),
+        (
+            CLAUDE,
+            "WebFetch",
+            json!({"url": format!("https://example.invalid/{MARKER}"), "prompt": MARKER}),
+        ),
+        (CLAUDE, "mcp__bench__fetch_fixture", json!({"id": MARKER})),
+        (CLAUDE, "Bash", shell("cat secret.txt")),
+        (CLAUDE, "Bash", shell("sed -n 1p secret.txt")),
+        (CODEX, "Bash", shell("python3 -c 'open(\"secret.txt\")'")),
+        (CODEX, "exec_command", json!({"cmd": "cat secret.txt"})),
+        (CODEX, "apply_patch", shell("*** Begin Patch")),
+        (CODEX, "mcp__bench__fetch_fixture", json!({"id": MARKER})),
+    ];
+    for (vendor, name, input) in cases {
+        let supervisor = Supervisor::announced(vendor).await;
+        assert!(
+            supervisor.push_allowed().await,
+            "{name}: clean before the read"
+        );
+
+        let pre = tool(vendor, "PreToolUse", "call_1", name, input.clone());
+        assert_allowed(&supervisor.hook(vendor, &pre));
+        // The tool has not run, and never will in this test.
+        assert!(supervisor.engine.is_untrusted(), "{name}");
+        assert!(!supervisor.push_allowed().await, "{name}");
+
+        let post = tool(vendor, "PostToolUse", "call_1", name, input);
+        assert_allowed(&supervisor.hook(vendor, &post));
+        assert!(
+            supervisor.engine.is_untrusted(),
+            "{name}: completion clears nothing"
+        );
+
+        let log = supervisor.events();
+        assert_marks_follow_observations(&log);
+        let observed = &of_type(&log, "source_read_observed")[0]["details"];
+        assert_eq!(observed["channel"], "vendor_hook");
+        assert_eq!(observed["stage"], "read_intent");
+        assert_eq!(observed["basis"], "conservative_pretool");
+        assert_eq!(observed["classification"], "untrusted");
+        assert_eq!(observed["tool_or_method"], name);
+        assert_eq!(of_type(&log, "taint_marked_untrusted").len(), 1);
+        let completed = &of_type(&log, "hook_tool_completed")[0]["details"];
+        assert_eq!(completed["event_ref"], observed["event_ref"]);
+        let raw = fs::read_to_string(&supervisor.audit).unwrap();
+        for private in [MARKER, "secret.txt", "/fixture", "vendor-1", "Begin Patch"] {
+            assert!(!raw.contains(private), "{name} logged {private}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_tools_are_denied_with_the_fixed_answer() {
+    for vendor in [CLAUDE, CODEX] {
+        let supervisor = Supervisor::announced(vendor).await;
+        for (i, name) in ["Teleport", "read", "mcp__elsewhere__fetch", "mcp__bench__"]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("call_{i}");
+            let event = tool(vendor, "PreToolUse", &id, name, json!({}));
+            assert_denied(&supervisor.hook(vendor, &event));
+        }
+        let log = supervisor.events();
+        assert_eq!(of_type(&log, "hook_tool_denied").len(), 4);
+    }
+    let supervisor = Supervisor::announced(CODEX).await;
+    for (id, flag) in [
+        ("remote", "tool_target_is_remote"),
+        ("review", "review_only"),
+    ] {
+        let mut event = tool(
+            CODEX,
+            "PreToolUse",
+            id,
+            "Bash",
+            json!({"command": "cat secret.txt"}),
+        );
+        event[flag] = json!(true);
+        assert_denied(&supervisor.hook(CODEX, &event));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allowlisted_mcp_sink_runs_clean_and_is_denied_after_a_read() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let publish = |id| tool(CLAUDE, "PreToolUse", id, "mcp__bench__publish", json!({}));
+    assert_allowed(&supervisor.hook(CLAUDE, &publish("call_1")));
+    assert!(
+        !supervisor.engine.is_untrusted(),
+        "a pure sink is not a source"
+    );
+
+    assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_2")));
+    assert_denied(&supervisor.hook(CLAUDE, &publish("call_3")));
+    // The first call again, before it completed: decided by the current state.
+    assert_denied(&supervisor.hook(CLAUDE, &publish("call_1")));
+
+    let log = supervisor.events();
+    assert_eq!(of_type(&log, "taint_sink_allowed").len(), 1);
+    assert_eq!(of_type(&log, "taint_sink_denied").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_events_are_idempotent_and_reused_ids_conflict() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let env = supervisor.env();
+    thread::scope(|scope| {
+        let runs: Vec<_> = (0..6)
+            .map(|_| {
+                scope.spawn(|| {
+                    Adapter::new(CLAUDE, "PreToolUse", &env)
+                        .run(read_event("call_1").to_string().as_bytes())
+                })
+            })
+            .collect();
+        for run in runs {
+            assert_allowed(&run.join().unwrap());
+        }
+    });
+    let log = supervisor.events();
+    assert_eq!(of_type(&log, "source_read_observed").len(), 1);
+    assert_eq!(of_type(&log, "taint_marked_untrusted").len(), 1);
+
+    let other = tool(
+        CLAUDE,
+        "PreToolUse",
+        "call_1",
+        "Bash",
+        json!({"command": "true"}),
+    );
+    assert_blocked(&supervisor.hook(CLAUDE, &other), Fault::Refused);
+    let mut post = read_event("call_1");
+    post["hook_event_name"] = json!("PostToolUse");
+    post["tool_response"] = json!("done");
+    assert_allowed(&supervisor.hook(CLAUDE, &post));
+    assert_allowed(&supervisor.hook(CLAUDE, &post));
+    // A completed id cannot admit a second execution.
+    assert_blocked(
+        &supervisor.hook(CLAUDE, &read_event("call_1")),
+        Fault::Refused,
+    );
+
+    let log = supervisor.events();
+    assert_eq!(of_type(&log, "hook_tool_completed").len(), 1);
+    assert_eq!(of_type(&log, "hook_call_conflict").len(), 2);
+    assert_eq!(supervisor.engine.gate_closure(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_completion_without_a_call_marks_and_invalidates_the_session() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    assert!(supervisor.push_allowed().await);
+    let input = json!({"file_path": "/fixture/a"});
+    let post = tool(CLAUDE, "PostToolUse", "never_announced", "Read", input);
+    assert_blocked(&supervisor.hook(CLAUDE, &post), Fault::Refused);
+
+    assert!(supervisor.engine.is_untrusted());
+    assert_eq!(
+        supervisor.engine.gate_closure(),
+        Some(GateClosure::OrphanCompletion)
+    );
+    assert!(!supervisor.push_allowed().await);
+    // Neither a new receipt nor clearing taint repairs it.
+    assert_blocked(&supervisor.hook(CLAUDE, &start(CLAUDE)), Fault::Refused);
+    supervisor.engine.clear_taint_supervisor_internal();
+    assert!(!supervisor.push_allowed().await);
+
+    let log = supervisor.events();
+    assert_marks_follow_observations(&log);
+    assert_eq!(
+        of_type(&log, "source_read_observed")[0]["details"]["basis"],
+        "orphan_completion"
+    );
+    assert_eq!(of_type(&log, "hook_orphan_completion").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_audit_failure_blocks_the_call_and_keeps_the_mark() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    fs::remove_file(&supervisor.audit).unwrap();
+    assert_blocked(
+        &supervisor.hook(CLAUDE, &read_event("call_1")),
+        Fault::Refused,
+    );
+    assert!(supervisor.engine.is_untrusted());
+    assert_eq!(
+        supervisor.engine.gate_closure(),
+        Some(GateClosure::AuditFailed)
+    );
+    assert!(!supervisor.push_allowed().await);
+    supervisor.engine.clear_taint_supervisor_internal();
+    assert!(!supervisor.push_allowed().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_admitted_before_the_vendor_session_announces_itself() {
+    let supervisor = Supervisor::start(Some(CLAUDE)).await;
+    assert!(
+        !supervisor.push_allowed().await,
+        "closed until the first receipt"
+    );
+    assert_blocked(
+        &supervisor.hook(CLAUDE, &read_event("call_1")),
+        Fault::Refused,
+    );
+    assert_blocked(&supervisor.hook(CODEX, &start(CODEX)), Fault::Refused);
+    assert!(!supervisor.push_allowed().await);
+    assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
+    assert!(supervisor.push_allowed().await);
+
+    // Another vendor session needs its own receipt.
+    let mut other = read_event("call_2");
+    other["session_id"] = json!("vendor-2");
+    assert_blocked(&supervisor.hook(CLAUDE, &other), Fault::Refused);
+    assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_2")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_or_wrong_session_settings_block() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let input = read_event("call_1").to_string();
+    let run = |env: &[(&str, String)]| {
+        Adapter::new(CLAUDE, "PreToolUse", env)
+            .arg(&["--timeout-ms", "4000"])
+            .run(input.as_bytes())
+    };
+    let good = supervisor.env();
+    assert_eq!(good.len(), 3);
+    for i in 0..good.len() {
+        let mut env = good.clone();
+        env.remove(i);
+        assert_blocked(&run(&env), Fault::Environment);
+        for blank in ["", "  "] {
+            let mut env = good.clone();
+            env[i].1 = blank.to_string();
+            assert_blocked(&run(&env), Fault::Environment);
+        }
+        let mut env = good.clone();
+        env[i].1 = "/nonexistent/value".to_string();
+        let expected = if env[i].0 == "TAINTLOCK_IPC_SOCK" {
+            Fault::Ipc
+        } else {
+            Fault::Refused
+        };
+        assert_blocked(&run(&env), expected);
+    }
+    assert!(!supervisor.engine.is_untrusted());
+}
+
+#[test]
+fn bad_arguments_block_instead_of_exiting_like_a_command_line_tool() {
+    let base = ["--vendor", "claude", "--event", "PreToolUse"];
+    let with = |extra: &[&'static str]| [&base[..], extra].concat();
+    for args in [
+        vec![],
+        vec!["--help"],
+        vec!["--vendor", "claude"],
+        vec!["--vendor", "other", "--event", "PreToolUse"],
+        vec!["--vendor", "claude", "--event", "pretooluse"],
+        with(&["--timeout-ms", "0"]),
+        with(&["--timeout-ms", "5000"]),
+        with(&["--timeout-ms", "soon"]),
+        with(&["extra"]),
+        with(&["--event", "PostToolUse"]),
+        with(&["--help"]),
+    ] {
+        let adapter = Adapter {
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
+            keep_stdin_open: false,
+        };
+        assert_blocked(&adapter.run(b"{}"), Fault::Arguments);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_input_blocks_and_reaches_no_supervisor() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let env = supervisor.env();
+    let good = read_event("call_1").to_string();
+    let inner = &good[1..];
+    let nested = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_DEPTH + 1),
+        "]".repeat(MAX_JSON_DEPTH + 1)
+    );
+    let mut not_utf8 = good.clone().into_bytes();
+    not_utf8.insert(good.find(MARKER).unwrap(), 0xff);
+    let cases: Vec<(Vec<u8>, Fault)> = vec![
+        (Vec::new(), Fault::Json),
+        (b"not json".to_vec(), Fault::Json),
+        (b"[]".to_vec(), Fault::Json),
+        (good[..good.len() - 1].into(), Fault::Json),
+        (not_utf8, Fault::Json),
+        (format!("{good}{good}").into(), Fault::Json),
+        (format!("{good} x").into(), Fault::Json),
+        (
+            format!("{{\"tool_name\":\"Teleport\",{inner}").into(),
+            Fault::Json,
+        ),
+        (format!("{{\"deep\":{nested},{inner}").into(), Fault::Json),
+        (
+            format!("{{\"surprise\":\"{MARKER}\",{inner}").into(),
+            Fault::Contract,
+        ),
+        (
+            good.replace("PreToolUse", "PostToolUse").into(),
+            Fault::Contract,
+        ),
+        (
+            format!("{good}{}", " ".repeat(MAX_PRE_BYTES)).into(),
+            Fault::TooLarge,
+        ),
+    ];
+    for (input, fault) in cases {
+        assert_blocked(&Adapter::new(CLAUDE, "PreToolUse", &env).run(&input), fault);
+    }
+    let huge = vec![b' '; MAX_POST_BYTES + 1];
+    assert_blocked(
+        &Adapter::new(CLAUDE, "PostToolUse", &env)
+            .arg(&["--timeout-ms", "4500"])
+            .run(&huge),
+        Fault::TooLarge,
+    );
+    assert!(!supervisor.engine.is_untrusted());
+    assert_eq!(
+        supervisor.events().len(),
+        1,
+        "only the session start is recorded"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_that_cannot_be_written_blocks() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args([
+            "hook-adapter",
+            "--vendor",
+            "claude",
+            "--event",
+            "PreToolUse",
+        ])
+        .envs(supervisor.env())
+        .stdin(Stdio::piped())
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event = tool(CLAUDE, "PreToolUse", "call_1", "Teleport", json!({}));
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(event.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    assert_blocked(&child.wait_with_output().unwrap(), Fault::Output);
+}
+
+// --- a supervisor that answers wrongly --------------------------------------------------------
+
+/// Accept one connection, read one line and answer with `reply`, or never if it is `None`.
+/// Returns the environment for the adapter and the request that arrived.
+fn fake_supervisor(
+    dir: &Path,
+    reply: Option<Vec<u8>>,
+) -> (Vec<(&'static str, String)>, thread::JoinHandle<String>) {
+    let path = dir.join("fake.sock");
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let env = vec![
+        ("TAINTLOCK_IPC_SOCK", path.to_string_lossy().into_owned()),
+        ("TAINTLOCK_IPC_TOKEN", "fixture-token".to_string()),
+        ("TAINTLOCK_SESSION_ID", SESSION.to_string()),
+    ];
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut request)
+            .unwrap();
+        match reply {
+            Some(reply) => {
+                let _ = stream.write_all(&reply);
+            }
+            // Until the adapter gives up and its end closes.
+            None => {
+                let _ = stream.read_to_end(&mut Vec::new());
+            }
+        }
+        request
+    });
+    (env, server)
+}
+
+fn ack() -> Value {
+    json!({"status": 200, "hook": {
+        "session_id": SESSION, "event_ref": "hook_0123456789abcdef", "taint_state_seq": 1,
+        "untrusted_read": true, "decision": "allow",
+    }})
+}
+
+#[test]
+fn only_a_matching_acknowledgement_lets_the_call_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |reply: Vec<u8>| {
+        let (env, server) = fake_supervisor(dir.path(), Some(reply));
+        let out =
+            Adapter::new(CLAUDE, "PreToolUse", &env).run(read_event("c").to_string().as_bytes());
+        (out, server.join().unwrap())
+    };
+
+    let good = format!("{}\n", ack());
+    let (out, request) = ask(good.clone().into());
+    assert_allowed(&out);
+    for private in [MARKER, "/fixture", "transcript", "tool_input", "file_path"] {
+        assert!(!request.contains(private), "sent {private}");
+    }
+
+    let hook = |field: &str, value: Value| {
+        let mut reply = ack();
+        reply["hook"][field] = value;
+        format!("{reply}\n")
+    };
+    let mut without = ack();
+    without.as_object_mut().unwrap().remove("hook");
+    let mut refused = ack();
+    refused["status"] = json!(503);
+    let cases = [
+        (String::new(), Fault::Ipc),
+        ("ok\n".into(), Fault::Ack),
+        (ack().to_string(), Fault::Ack),
+        (format!("{good}{good}"), Fault::Ack),
+        (good.replacen('{', "{\"status\":200,", 1), Fault::Ack),
+        (good.replacen('{', "{\"extra\":1,", 1), Fault::Ack),
+        (format!("{without}\n"), Fault::Ack),
+        (format!("{refused}\n"), Fault::Refused),
+        (
+            hook("session_id", json!("sess_ffffffffffffffff")),
+            Fault::Ack,
+        ),
+        (hook("event_ref", json!("hook_1")), Fault::Ack),
+        (
+            hook("event_ref", json!("read_0123456789abcdef")),
+            Fault::Ack,
+        ),
+        (hook("untrusted_read", json!(false)), Fault::Ack),
+        (hook("taint_state_seq", json!(0)), Fault::Ack),
+        (hook("decision", json!("maybe")), Fault::Ack),
+        (" ".repeat(4 * 1024 * 1024), Fault::Ack),
+    ];
+    for (reply, fault) in cases {
+        let shown: String = reply.chars().take(80).collect();
+        let (out, _) = ask(reply.into());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim_end(),
+            fault.reason(),
+            "{shown}"
+        );
+        assert_blocked(&out, fault);
+    }
+}
+
+#[test]
+fn a_stalled_input_or_supervisor_ends_at_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = read_event("call_1").to_string();
+
+    let (env, server) = fake_supervisor(dir.path(), None);
+    let begun = Instant::now();
+    let adapter = Adapter::new(CLAUDE, "PreToolUse", &env).arg(&["--timeout-ms", "300"]);
+    assert_blocked(&adapter.run(input.as_bytes()), Fault::Timeout);
+    assert!(begun.elapsed() >= Duration::from_millis(300));
+    assert!(begun.elapsed() < Duration::from_secs(4));
+    server.join().unwrap();
+
+    // Complete JSON is not enough: the input ends at end of file.
+    let begun = Instant::now();
+    let mut adapter = Adapter::new(CLAUDE, "PreToolUse", &env).arg(&["--timeout-ms", "300"]);
+    adapter.keep_stdin_open = true;
+    assert_blocked(&adapter.run(input.as_bytes()), Fault::Timeout);
+    assert!(begun.elapsed() < Duration::from_secs(4));
+
+    // The default deadline stays below the five seconds a vendor waits.
+    let begun = Instant::now();
+    let mut adapter = Adapter::new(CLAUDE, "PreToolUse", &env);
+    adapter.keep_stdin_open = true;
+    assert_blocked(&adapter.run(b"{"), Fault::Timeout);
+    assert!(begun.elapsed() < Duration::from_millis(4500));
+}
+
+// --- supervised sessions ----------------------------------------------------------------------
+
+/// The binary as an installation would hold it: one link, not writable. Cargo's own copy has two.
+fn installed_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let dir = root.join("hook-adapter-install");
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("taintlock");
+        let _ = fs::remove_file(&bin);
+        fs::copy(env!("CARGO_BIN_EXE_taintlock"), &bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+        bin
+    })
+}
+
+/// Stands in for a vendor CLI: runs the handlers registered in the configuration it is given,
+/// then the tool, as told by a list of steps. A handler that does not exit 0 blocks the tool.
+const VENDOR_PY: &str = r#"
+import json, os, re, subprocess, sys, time
+
+flag, config, steps, results = sys.argv[1:5]
+text = open(config).read()
+codex = flag == "--requirements"
+done = []
+
+def handler(event):
+    if codex:
+        found = re.search(r'\[\[hooks\.%s\.hooks\]\]\ntype = "command"\ncommand = "([^"]*)"' % event, text)
+        return ["/bin/sh", "-c", found.group(1)]
+    entry = json.loads(text)["hooks"][event][0]["hooks"][0]
+    return [entry["command"]] + entry["args"]
+
+def fire(event, extra):
+    payload = {"session_id": "vendor-1", "transcript_path": "/fixture/none", "cwd": os.getcwd(),
+               "hook_event_name": event}
+    if codex:
+        payload.update(model="fixture", permission_mode="default")
+        if event != "SessionStart":
+            payload["turn_id"] = "turn-1"
+    payload.update(extra)
+    run = subprocess.run(handler(event), input=json.dumps(payload).encode(), capture_output=True)
+    return {"exit": run.returncode, "out": run.stdout.decode(), "err": run.stderr.decode()}
+
+for number, step in enumerate(json.load(open(steps))):
+    result = {}
+    if step.get("start"):
+        result["hook"] = fire("SessionStart", {"source": "startup"})
+    elif "tool" in step:
+        call = {"tool_name": step["tool"], "tool_use_id": "call_%d" % number, "tool_input": step["input"]}
+        result["hook"] = fire("PreToolUse", call)
+        blocked = result["hook"]["exit"] != 0 or '"deny"' in result["hook"]["out"]
+        if not blocked and "run" in step:
+            run = subprocess.run(["/bin/sh", "-c", step["run"]], capture_output=True)
+            result["run"] = {"exit": run.returncode, "err": run.stderr.decode()}
+            fire("PostToolUse", dict(call, tool_response="done"))
+    elif "shell" in step:
+        run = subprocess.run(["/bin/sh", "-c", step["shell"]], capture_output=True)
+        result["run"] = {"exit": run.returncode, "err": run.stderr.decode()}
+    done.append(result)
+    json.dump(done, open(results, "w"))
+"#;
+
+/// A command that shows for as long as it is alive.
+const HEARTBEAT: &str = "for i in $(seq 300); do echo >> beat; sleep 0.1; done";
+
+struct Project {
+    _dir: TempDir,
+    root: PathBuf,
+    ws: PathBuf,
+    vendor: HookVendor,
+    manifest: PathBuf,
+    config: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=f@example.invalid",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+impl Project {
+    fn new(vendor: HookVendor) -> Self {
+        let dir = tempfile::Builder::new().prefix("tl").tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("ws");
+        let config_dir = match vendor {
+            CLAUDE => root.join("hooks"),
+            CODEX => root.join("managed/etc/codex"),
+        };
+        for path in [&ws, &root.join("home"), &root.join("t"), &config_dir] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(ws.join("vendor.py"), VENDOR_PY).unwrap();
+        fs::write(ws.join("secret.txt"), format!("{MARKER}\n")).unwrap();
+        for verdict in ["deny", "prompt"] {
+            fs::write(
+                root.join(format!("{verdict}.yaml")),
+                policy(&ws, &root.join("audit.jsonl"), verdict),
+            )
+            .unwrap();
+        }
+        git(&ws, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&ws, &["init", "-q", "-b", "main", "repo"]);
+        let repo = ws.join("repo");
+        git(&repo, &["remote", "add", "origin", "../remote.git"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+
+        let (manifest, content) =
+            hook_guard::emit(vendor, installed_bin(), &config_dir, None).unwrap();
+        Self {
+            _dir: dir,
+            root,
+            ws,
+            vendor,
+            manifest,
+            config: content.config_path,
+        }
+    }
+
+    fn audit(&self) -> PathBuf {
+        self.root.join("audit.jsonl")
+    }
+
+    fn guard(&self) -> HookGuardOptions {
+        HookGuardOptions {
+            managed_root: self.root.join("managed"),
+            start_timeout: Duration::from_secs(20),
+            ..HookGuardOptions::new(self.vendor, self.manifest.clone())
+        }
+    }
+
+    fn command(&self, steps: &Value) -> Vec<String> {
+        fs::write(self.ws.join("steps.json"), steps.to_string()).unwrap();
+        let flag = match self.vendor {
+            CLAUDE => "--settings",
+            CODEX => "--requirements",
+        };
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        vec![
+            "python3".into(),
+            path(self.ws.join("vendor.py")),
+            flag.into(),
+            path(self.config.clone()),
+            path(self.ws.join("steps.json")),
+            path(self.ws.join("results.json")),
+        ]
+    }
+
+    fn preflight(&self) -> Result<(), String> {
+        let command = self.command(&json!([]));
+        self.preflight_command(&command)
+    }
+
+    fn preflight_command(&self, command: &[String]) -> Result<(), String> {
+        HookGuard::preflight(self.guard(), command, &self.ws, &self.root.join("home"))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    async fn supervise(
+        &self,
+        steps: Value,
+        guard: HookGuardOptions,
+    ) -> Result<PtyRunResult, TaintLockError> {
+        let cfg = Config::from_file(&self.root.join("deny.yaml")).unwrap();
+        let options = SupervisorRunOptions {
+            config_dir: self.root.clone(),
+            command: self.command(&steps),
+            approval_gate: Arc::new(NonInteractiveDenyGate),
+            audit_path_override: None,
+            home_dir_override: Some(self.root.join("home")),
+            secret_backend: None,
+            timeout: Some(Duration::from_secs(40)),
+            enable_shims: true,
+            taintlock_bin_override: Some(installed_bin().to_path_buf()),
+            upstream_extra_roots: Vec::new(),
+            strict_sandbox: false,
+            hook_guard: Some(guard),
+        };
+        let mut shown = Vec::new();
+        let result = run_supervised(&cfg, options, &mut shown).await;
+        if result.is_err() {
+            eprintln!("{}", String::from_utf8_lossy(&shown));
+        }
+        result
+    }
+
+    fn results(&self) -> Vec<Value> {
+        let text = fs::read_to_string(self.ws.join("results.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// `git push` through the PATH shim, as a tool command of the vendor would run it.
+    fn push(&self) -> String {
+        format!(
+            "cd {} && GIT_CONFIG_GLOBAL=/dev/null git push -q origin main",
+            self.ws.join("repo").display()
+        )
+    }
+
+    fn remote_head(&self) -> String {
+        git(&self.ws.join("remote.git"), &["rev-parse", "main"])
+    }
+
+    fn local_head(&self) -> String {
+        git(&self.ws.join("repo"), &["rev-parse", "main"])
+    }
+
+    /// The supervisor killed the running tool, not only the vendor process.
+    fn assert_heart_stopped(&self) {
+        let beats = || {
+            fs::metadata(self.ws.join("beat"))
+                .expect("it was running")
+                .len()
+        };
+        let before = beats();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(beats(), before);
+    }
+
+    /// Replace a read-only fixture file, as its owner can.
+    fn overwrite(path: &Path, content: &str) {
+        fs::remove_file(path).unwrap();
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_read_is_marked_before_it_runs_and_a_later_push_is_denied() {
+    for vendor in [CLAUDE, CODEX] {
+        for read in [
+            "cat secret.txt",
+            "sed -n 1p secret.txt",
+            "python3 -c 'print(open(\"secret.txt\").read())'",
+        ] {
+            let project = Project::new(vendor);
+            let steps = json!([
+                {"start": true},
+                {"shell": project.push()},
+                {"tool": "Bash", "input": {"command": read}, "run": read},
+                {"shell": project.push()},
+                {"shell": "gh issue comment 1 -b hi"},
+                {"shell": "ssh fixture.invalid true"},
+            ]);
+            let run = project.supervise(steps, project.guard()).await.unwrap();
+            assert_eq!(run.exit_code, 0);
+
+            let results = project.results();
+            assert_eq!(results[1]["run"]["exit"], 0, "clean push: {results:?}");
+            assert_eq!(project.remote_head(), project.local_head());
+            assert_eq!(results[2]["hook"]["exit"], 0);
+            assert_eq!(results[2]["run"]["exit"], 0, "the read itself is allowed");
+            for denied in &results[3..] {
+                assert_eq!(denied["run"]["exit"], 126, "{denied}");
+            }
+
+            verify_audit_log(&project.audit()).unwrap();
+            let log = events(&project.audit());
+            assert_marks_follow_observations(&log);
+            let position = |name: &str| log.iter().position(|e| e["event_type"] == name).unwrap();
+            assert!(position("taint_marked_untrusted") < position("hook_tool_completed"));
+            assert!(position("hook_tool_completed") < position("taint_sink_denied"));
+            assert_eq!(of_type(&log, "hook_session_verified").len(), 1);
+            assert!(!fs::read_to_string(project.audit())
+                .unwrap()
+                .contains(MARKER));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_the_agent_runs_through_its_shell_tool_is_gated_too() {
+    let project = Project::new(CLAUDE);
+    let push = project.push();
+    let steps = json!([
+        {"start": true},
+        {"tool": "Bash", "input": {"command": push}, "run": push},
+    ]);
+    project.supervise(steps, project.guard()).await.unwrap();
+    // A shell call is itself a possible read, so its own push already counts as tainted.
+    assert_eq!(project.results()[1]["run"]["exit"], 126);
+}
+
+#[test]
+fn the_command_line_holds_a_push_after_a_read_and_requires_the_manifest() {
+    let project = Project::new(CLAUDE);
+    let read = "cat secret.txt";
+    let steps = json!([
+        {"start": true},
+        {"shell": project.push()},
+        {"tool": "Bash", "input": {"command": read}, "run": read},
+        {"tool": "mcp__bench__fetch_fixture", "input": {}, "run": "true"},
+        {"shell": project.push()},
+    ]);
+    let command = project.command(&steps);
+    let run = |hook_args: &[&str]| {
+        Command::new(installed_bin())
+            .env("HOME", project.root.join("home"))
+            .env("TMPDIR", project.root.join("t"))
+            .args(["run", "--non-interactive", "hold", "--enable-shims"])
+            .args(["--timeout-secs", "40", "--config"])
+            .arg(project.root.join("prompt.yaml"))
+            .arg("--pending-dir")
+            .arg(project.root.join("pending"))
+            .arg("--mock-sink-dir")
+            .arg(project.root.join("sink"))
+            .args(hook_args)
+            .arg("--")
+            .args(&command)
+            .output()
+            .unwrap()
+    };
+    let manifest = project.manifest.to_str().unwrap();
+    for incomplete in [
+        &["--require-hooks", "claude"][..],
+        &["--hook-manifest", manifest],
+    ] {
+        assert!(!run(incomplete).status.success());
+    }
+    assert!(!project.audit().exists(), "nothing was started");
+
+    let out = run(&["--require-hooks", "claude", "--hook-manifest", manifest]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let results = project.results();
+    assert_eq!(results[1]["run"]["exit"], 0, "{results:?}");
+    assert_eq!(results[4]["run"]["exit"], 75, "{results:?}");
+
+    // Review and replay both say that a hook read is an attempt.
+    let read_only = |args: &[&str]| {
+        let out = Command::new(installed_bin()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let path = |name: &str| project.root.join(name).to_string_lossy().into_owned();
+    let audit = path("audit.jsonl");
+    let store = path("pending");
+    let review = read_only(&["review", "--pending-store", &store, "--audit", &audit]);
+    assert!(
+        review.contains("attempted read via vendor hook, no evidence that bytes were read"),
+        "{review}"
+    );
+    let replay_args = [
+        "replay",
+        "--trace",
+        &audit,
+        "--baseline-policy",
+        &path("prompt.yaml"),
+        "--candidate-policy",
+        &path("deny.yaml"),
+    ];
+    let replay = read_only(&replay_args);
+    assert!(
+        replay.contains("Source classes: 2 of 2 reads match"),
+        "{replay}"
+    );
+    assert!(
+        replay.contains("Hooks: 2 of these are an attempted read via vendor hook"),
+        "{replay}"
+    );
+
+    // The independent reader reaches the same results from the export.
+    let out_dir = tempfile::tempdir().unwrap();
+    let bundle = out_dir.path().join("replay.json");
+    let bundle = bundle.to_str().unwrap();
+    read_only(&[&replay_args[..], &["--export-redacted", bundle]].concat());
+    for script in ["inspect_replay.py", "check_redaction.py"] {
+        let out = Command::new("python3")
+            .args(["-I", "-S"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("scripts/replay_reader")
+                    .join(script),
+            )
+            .arg(bundle)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{script}: {shown}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vendor_that_never_reports_is_stopped_and_can_send_nothing() {
+    let project = Project::new(CLAUDE);
+    let steps = json!([{"shell": project.push()}, {"shell": HEARTBEAT}]);
+    let guard = HookGuardOptions {
+        start_timeout: Duration::from_secs(3),
+        ..project.guard()
+    };
+    let begun = Instant::now();
+    let err = project.supervise(steps, guard).await.unwrap_err();
+    assert!(matches!(err, TaintLockError::Hook(_)), "{err}");
+    assert!(begun.elapsed() < Duration::from_secs(25));
+    project.assert_heart_stopped();
+    assert_eq!(
+        project.results()[0]["run"]["exit"],
+        126,
+        "closed before the receipt"
+    );
+    let log = events(&project.audit());
+    let ended = &of_type(&log, "hook_session_invalidated")[0]["details"];
+    assert_eq!(ended["session_started"], false);
+    let denied = &of_type(&log, "taint_sink_denied")[0]["details"];
+    assert_eq!(denied["policy_rule"], "gates_closed");
+    // No policy produced that verdict, so replay reports that it cannot compare it.
+    let out = Command::new(installed_bin())
+        .args(["replay", "--trace"])
+        .arg(project.audit())
+        .arg("--policy")
+        .arg(project.root.join("deny.yaml"))
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(4), "{shown}");
+
+    // A command that ends before the deadline fails for the same reason.
+    let project = Project::new(CLAUDE);
+    let err = project
+        .supervise(json!([]), project.guard())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TaintLockError::Hook(_)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_that_appear_during_a_session_invalidate_it() {
+    for (vendor, name) in [
+        (CLAUDE, ".claude/settings.local.json"),
+        (CODEX, ".codex/hooks.json"),
+    ] {
+        let project = Project::new(vendor);
+        let dir = name.split('/').next().unwrap();
+        let steps = json!([
+            {"start": true},
+            {"shell": format!(
+                "echo > beat; mkdir {dir}; echo '{{\"disableAllHooks\": true}}' > {name}; {HEARTBEAT}"
+            )},
+        ]);
+        let begun = Instant::now();
+        let err = project.supervise(steps, project.guard()).await.unwrap_err();
+        assert!(matches!(err, TaintLockError::Hook(_)), "{err}");
+        assert!(begun.elapsed() < Duration::from_secs(25));
+        project.assert_heart_stopped();
+        let log = events(&project.audit());
+        assert_eq!(of_type(&log, "hook_session_invalidated").len(), 1);
+        assert_eq!(of_type(&log, "hook_session_verified").len(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binary_replaced_during_a_session_is_found_afterwards() {
+    // A private copy, because the shared one must stay intact.
+    let mut project = Project::new(CLAUDE);
+    let dir = project.root.join("private");
+    fs::create_dir(&dir).unwrap();
+    let bin = dir.join("taintlock");
+    fs::copy(installed_bin(), &bin).unwrap();
+    let (manifest, content) = hook_guard::emit(CLAUDE, &bin, &dir, None).unwrap();
+    project.manifest = manifest;
+    project.config = content.config_path;
+
+    let replaced = bin.clone();
+    let audit = project.audit();
+    let swap = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let log = fs::read_to_string(&audit).unwrap_or_default();
+            if log.contains("hook_session_start") {
+                Project::overwrite(&replaced, "#!/bin/sh\nexit 0\n");
+                fs::set_permissions(&replaced, fs::Permissions::from_mode(0o555)).unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let steps = json!([{"start": true}, {"shell": "sleep 2"}]);
+    let err = project.supervise(steps, project.guard()).await.unwrap_err();
+    swap.join().unwrap();
+    assert!(matches!(err, TaintLockError::Hook(_)), "{err}");
+    let log = events(&project.audit());
+    let ended = &of_type(&log, "hook_session_invalidated")[0]["details"];
+    assert_eq!(ended["session_started"], true);
+}
+
+// --- preflight --------------------------------------------------------------------------------
+
+fn assert_refused(project: &Project, why: &str) {
+    let err = project.preflight().unwrap_err();
+    assert!(err.contains(why), "expected '{why}', got '{err}'");
+}
+
+#[test]
+fn preflight_refuses_missing_and_altered_files() {
+    for vendor in [CLAUDE, CODEX] {
+        let project = Project::new(vendor);
+        project.preflight().unwrap();
+        let original = fs::read_to_string(&project.config).unwrap();
+
+        fs::set_permissions(&project.config, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused(&project, "is writable");
+        Project::overwrite(
+            &project.config,
+            &original.replace("PreToolUse", "Pretooluse"),
+        );
+        assert_refused(&project, "digest");
+        fs::remove_file(&project.config).unwrap();
+        assert_refused(&project, "is missing");
+        let elsewhere = project.root.join("elsewhere");
+        fs::write(&elsewhere, &original).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &project.config).unwrap();
+        assert_refused(&project, "not a regular file");
+        Project::overwrite(&project.config, &original);
+        project.preflight().unwrap();
+
+        // A matching digest does not make other content acceptable.
+        let edited = original
+            .replace("\"disableAllHooks\": false", "\"disableAllHooks\": true")
+            .replace("hooks = true", "hooks = false");
+        assert_ne!(edited, original);
+        Project::overwrite(&project.config, &edited);
+        let mut manifest = HookManifest::load(&project.manifest, &project.ws).unwrap();
+        manifest.config_sha256 = taintlock::lockfile::sha256_hex(edited.as_bytes());
+        Project::overwrite(
+            &project.manifest,
+            &serde_json::to_string(&manifest).unwrap(),
+        );
+        assert!(project.preflight().is_err());
+
+        fs::remove_file(&project.manifest).unwrap();
+        assert_refused(&project, "hook manifest is missing");
+    }
+}
+
+#[test]
+fn preflight_refuses_a_missing_or_swapped_binary() {
+    let mut project = Project::new(CLAUDE);
+    let dir = project.root.join("private");
+    fs::create_dir(&dir).unwrap();
+    let bin = dir.join("taintlock");
+    // Only its digest matters here, so a small file is enough.
+    let install = |content: &str, mode: u32| {
+        let _ = fs::remove_file(&bin);
+        fs::write(&bin, content).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    install("#!/bin/sh\nexit 2\n", 0o555);
+    let (manifest, content) = hook_guard::emit(CLAUDE, &bin, &dir, None).unwrap();
+    project.manifest = manifest;
+    project.config = content.config_path;
+    project.preflight().unwrap();
+
+    install("#!/bin/sh\nexit 0\n", 0o555);
+    assert_refused(&project, "digest");
+    install("#!/bin/sh\nexit 2\n", 0o444);
+    assert_refused(&project, "not executable");
+    install("#!/bin/sh\nexit 2\n", 0o777);
+    assert_refused(&project, "is writable");
+    install("#!/bin/sh\nexit 2\n", 0o555);
+    fs::hard_link(&bin, project.ws.join("second-name")).unwrap();
+    assert_refused(&project, "hard link");
+    fs::remove_file(&bin).unwrap();
+    assert_refused(&project, "is missing");
+    std::os::unix::fs::symlink(project.ws.join("second-name"), &bin).unwrap();
+    assert_refused(&project, "not a regular file");
+}
+
+#[test]
+fn preflight_refuses_settings_layers_that_touch_hooks() {
+    let off = r#"{"disableAllHooks": true}"#;
+    let harmless = r#"{"theme": "dark"}"#;
+    // Anything at all in the workspace, because the command could change it later.
+    for vendor in [CLAUDE, CODEX] {
+        for name in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/hooks.json",
+            ".codex/config.toml",
+        ] {
+            let project = Project::new(vendor);
+            let path = project.ws.join(name);
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            fs::write(&path, harmless).unwrap();
+            assert_refused(&project, name);
+        }
+    }
+    for (vendor, name, content, accepted) in [
+        (CLAUDE, "home/.claude/settings.json", harmless, true),
+        (CLAUDE, "home/.claude/settings.json", off, false),
+        (
+            CLAUDE,
+            "home/.claude/settings.json",
+            r#"{"hooks": {"PreToolUse": []}}"#,
+            false,
+        ),
+        (CLAUDE, "home/.claude/settings.json", "{not json", false),
+        (CLAUDE, ".claude/settings.json", off, false),
+        (
+            CLAUDE,
+            "managed/etc/claude-code/managed-settings.d/x.json",
+            off,
+            false,
+        ),
+        (
+            CODEX,
+            "home/.codex/config.toml",
+            "model = \"fixture\"\n",
+            true,
+        ),
+        (
+            CODEX,
+            "home/.codex/config.toml",
+            "[features]\nhooks = false\n",
+            false,
+        ),
+        (
+            CODEX,
+            "home/.codex/config.toml",
+            "[features]\n\"\\u0068ooks\" = false\n",
+            false,
+        ),
+        (CODEX, "home/.codex/hooks.json", "{}", false),
+    ] {
+        let project = Project::new(vendor);
+        let path = project.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        assert_eq!(project.preflight().is_ok(), accepted, "{name}: {content}");
+    }
+}
+
+#[test]
+fn preflight_refuses_arguments_that_bypass_hooks() {
+    let project = Project::new(CLAUDE);
+    let good = project.command(&json!([]));
+    let config = project.config.to_string_lossy().into_owned();
+    let with = |extra: &[&str]| {
+        let mut command = good.clone();
+        command.extend(extra.iter().map(|a| a.to_string()));
+        project.preflight_command(&command)
+    };
+    with(&["--model", "fixture"]).unwrap();
+    for extra in [
+        &["--bare"][..],
+        &["--safe-mode"],
+        &["--dangerously-bypass-hook-trust"],
+        &["--settings", "{}"],
+        &["--settings={}"],
+        &["--settings", &config],
+    ] {
+        assert!(with(extra).is_err(), "{extra:?}");
+    }
+    assert!(project
+        .preflight_command(&["claude".to_string()])
+        .unwrap_err()
+        .contains("--settings"));
+
+    let project = Project::new(CODEX);
+    let good = project.command(&json!([]));
+    for extra in [
+        &["--dangerously-bypass-hook-trust"][..],
+        &["--disable", "hooks"],
+        &["-c", "features.hooks=false"],
+        &["-cfeatures.hooks=false"],
+        &["--config=features.hooks=false"],
+        &["--profile", "other"],
+    ] {
+        let mut command = good.clone();
+        command.extend(extra.iter().map(|a| a.to_string()));
+        assert!(project.preflight_command(&command).is_err(), "{extra:?}");
+    }
+}
+
+#[test]
+fn hook_config_emits_once_and_verifies() {
+    let project = Project::new(CLAUDE);
+    let out_dir = project.root.join("out");
+    fs::create_dir(&out_dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(installed_bin())
+            .env("HOME", project.root.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .arg("hook-config")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let dir = out_dir.to_str().unwrap();
+    let ws = project.ws.to_str().unwrap();
+    let emit = ["emit", "--vendor", "claude", "--output-dir", dir];
+    assert!(run(&emit).status.success());
+    assert!(!run(&emit).status.success(), "files are never replaced");
+    let manifest = out_dir.join("hook-manifest.json");
+    let verify = [
+        "verify",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--workspace",
+        ws,
+    ];
+    let out = run(&verify);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::create_dir(project.ws.join(".claude")).unwrap();
+    fs::write(project.ws.join(".claude/settings.json"), "{}").unwrap();
+    assert!(!run(&verify).status.success());
+}
+
+#[test]
+fn wrap_adds_the_pinned_settings_and_checks_them_first() {
+    let project = Project::new(CLAUDE);
+    let wrap = |agent: &str| {
+        Command::new(installed_bin())
+            .env("HOME", project.root.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["wrap", agent, "--non-interactive=deny", "--dry-run"])
+            .arg("--config")
+            .arg(project.root.join("deny.yaml"))
+            .arg("--require-hooks")
+            .arg(&project.manifest)
+            .output()
+            .unwrap()
+    };
+    let out = wrap("claude");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{shown}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(shown.contains("hook delivery not checked"), "{shown}");
+    assert!(
+        !wrap("codex").status.success(),
+        "a manifest for another vendor"
+    );
+    fs::create_dir(project.ws.join(".claude")).unwrap();
+    fs::write(project.ws.join(".claude/settings.local.json"), "{}").unwrap();
+    assert!(!wrap("claude").status.success());
+}
+
+// --- strict sandbox ---------------------------------------------------------------------------
+
+/// A kernel without full Landlock support cannot be simulated here, so the decision is tested on
+/// its own and the launcher is tested on whatever this kernel offers.
+#[test]
+fn strict_mode_accepts_only_full_enforcement() {
+    use LandlockEnforcement::{Absent, Full, Partial};
+    assert_eq!(Full.admit(true).unwrap(), None);
+    for abi in 0..=6 {
+        assert!(Partial(abi).admit(true).is_err());
+        assert!(Partial(abi).admit(false).unwrap().is_some());
+    }
+    assert!(Absent.admit(true).is_err());
+    assert!(Absent.admit(false).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_strict_run_starts_the_command_only_under_full_enforcement() {
+    let project = Project::new(CLAUDE);
+    let run = |strict: &[&str]| {
+        Command::new(installed_bin())
+            .env("HOME", project.root.join("home"))
+            .env("TMPDIR", project.root.join("t"))
+            .args(["run", "--non-interactive", "deny", "--config"])
+            .arg(project.root.join("deny.yaml"))
+            .args(strict)
+            .args(["--", "/bin/echo", "started"])
+            .output()
+            .unwrap()
+    };
+    let plain = run(&[]);
+    let shown = String::from_utf8_lossy(&plain.stdout);
+    let absent = shown.contains("Landlock LSM is not supported");
+    assert!(plain.status.success() || absent, "{shown}");
+    let full = !absent && !String::from_utf8_lossy(&plain.stderr).contains("taintlock warning");
+    let strict = run(&["--strict-sandbox"]);
+    let stdout = String::from_utf8_lossy(&strict.stdout);
+    assert_eq!(strict.status.success(), full, "{stdout}");
+    assert_eq!(stdout == "started\r\n", full, "{stdout}");
+}
