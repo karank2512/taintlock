@@ -1814,6 +1814,40 @@ fn a_later_sensitive_read_does_not_replace_the_untrusted_source() {
         "{show}"
     );
 
+    // Order reversed: sensitive A followed by untrusted B keeps both identities separate.
+    let id = held(
+        "sensitive-then-untrusted",
+        vec![
+            source("SENSITIVE_READ", api),
+            source("UNTRUSTED_READ", ISSUE),
+        ],
+    );
+    let screen = text(&fx, &[&base[..], &[&id]].concat());
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(&format!("{ISSUE} -> UNTRUSTED_READ (")));
+    assert!(lines[1].contains(&format!("{api} -> SENSITIVE_READ (")));
+    assert!(!lines[1].contains(ISSUE), "{screen}");
+    let json = json_of(&fx, &[&base[..], &[&id]].concat());
+    assert_eq!(json["provenance"]["observed_sources"][0]["source"], ISSUE);
+    assert_eq!(
+        json["provenance"]["observed_sources"][0]["label"],
+        "UNTRUSTED_READ"
+    );
+    assert_eq!(json["provenance"]["observed_sources"][1]["source"], api);
+    assert_eq!(
+        json["provenance"]["observed_sources"][1]["label"],
+        "SENSITIVE_READ"
+    );
+    let handoff = json_of(&fx, &[&base[..], &[&id], &["--handoff"]].concat());
+    let h_sources = handoff["still_needs_review"]["observed_sources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(h_sources.len(), 2);
+    assert_ne!(h_sources[0]["source"], h_sources[1]["source"]);
+    assert_eq!(h_sources[0]["label"], "UNTRUSTED_READ");
+    assert_eq!(h_sources[1]["label"], "SENSITIVE_READ");
+
     // A single source that raises both UNTRUSTED_READ and SENSITIVE_READ preserves both labels.
     let shared = "GET https://api.example.test/secret-feed";
     let id = held(
@@ -1950,4 +1984,259 @@ fn large_redacted_handoff_compacts_to_fit_and_reopens_cleanly() {
         stderr.contains("too large") && stderr.contains("1048576"),
         "{stderr}"
     );
+}
+
+#[test]
+fn capped_handoff_retains_distinct_untrusted_source_and_discloses_decision_link_omissions() {
+    let fx = fixture();
+    // 5,200 distinct sensitive marks followed by 1 untrusted mark at seq 5200.
+    let mut prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut lines_buf = String::with_capacity(5201 * 320);
+    for seq in 0..5201u64 {
+        let (event_type, name) = if seq < 5200 {
+            (
+                "taint_marked_sensitive",
+                format!("workspace:secret-{seq:04}.txt"),
+            )
+        } else {
+            ("taint_marked_untrusted", ISSUE.to_string())
+        };
+        let mut record = AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:00.000000000Z".to_string(),
+            session_id: SESSION.to_string(),
+            surface: AuditSurface::Shell,
+            event_type: event_type.to_string(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Info,
+            details: json!({ "source": name }),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        record.entry_hash = compute_record_hash(&record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        lines_buf.push_str(&serde_json::to_string(&record).unwrap());
+        lines_buf.push('\n');
+    }
+    fs::write(&fx.audit, lines_buf).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--audit", p(&fx.audit), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.len() <= 1024 * 1024);
+
+    let snap_dir = fx.tmp.join("mixed-cap-snapshot");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("handoff.json"), &out.stdout).unwrap();
+    fs::write(
+        snap_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    let reopened_json = json_of(&fx, &["--dir", p(&snap_dir)]);
+    let session = &reopened_json["snapshot"]["sessions"][0];
+    let untrusted = session["untrusted_sources"].as_array().unwrap();
+    assert_eq!(untrusted.len(), 1);
+    assert_eq!(untrusted[0]["audit_seq"], 5200);
+    let observed = session["observed_sources"].as_array().unwrap();
+    assert_eq!(observed.len(), 512);
+    assert!(observed
+        .windows(2)
+        .all(|w| w[0]["audit_seq"].as_u64() < w[1]["audit_seq"].as_u64()));
+    assert_eq!(observed.last().unwrap()["audit_seq"], 5200);
+    let missing = reopened_json["snapshot"]["missing_evidence"].to_string();
+    assert!(
+        missing.contains("omitted 4689 additional source"),
+        "{missing}"
+    );
+
+    let reopened_text = text(&fx, &["--dir", p(&snap_dir)]);
+    let lines = source_lines(&reopened_text);
+    assert!(
+        lines[0].contains("-> UNTRUSTED_READ (audit #5200"),
+        "{}",
+        lines[0]
+    );
+
+    // 3,100 untrusted marks across 14 names followed by 22 holds omit decision source links
+    // and explicitly disclose the omission in missing_evidence.
+    let fx2 = fixture();
+    let mut prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut buf2 = String::with_capacity(3122 * 320);
+    for seq in 0..3100u64 {
+        let mut record = AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:00.000000000Z".to_string(),
+            session_id: SESSION.to_string(),
+            surface: AuditSurface::Shell,
+            event_type: "taint_marked_untrusted".to_string(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Info,
+            details: json!({ "source": format!("workspace:issue-{:02}.md", (seq % 14) + 1) }),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        record.entry_hash = compute_record_hash(&record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        buf2.push_str(&serde_json::to_string(&record).unwrap());
+        buf2.push('\n');
+    }
+    for i in 0..22u64 {
+        let seq = 3100 + i;
+        let mut record = AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:01.000000000Z".to_string(),
+            session_id: SESSION.to_string(),
+            surface: AuditSurface::Shell,
+            event_type: "taint_sink_denied".to_string(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Deny,
+            details: json!({
+                "target": "git",
+                "method": "push",
+                "path": "push origin main",
+                "reason": "untrusted",
+            }),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        record.entry_hash = compute_record_hash(&record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        buf2.push_str(&serde_json::to_string(&record).unwrap());
+        buf2.push('\n');
+    }
+    fs::write(&fx2.audit, buf2).unwrap();
+
+    let h2 = json_of(&fx2, &["--audit", p(&fx2.audit), "--handoff"]);
+    let decisions = h2["sessions"][0]["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 22);
+    assert!(decisions
+        .iter()
+        .all(|d| d["observed_source_seqs"].as_array().unwrap().is_empty()));
+    let missing2 = h2["missing_evidence"].to_string();
+    assert!(
+        missing2.contains("observed_source_seqs") && missing2.contains("22 decision(s)"),
+        "{missing2}"
+    );
+}
+
+#[test]
+fn imported_v1_repeats_and_near_limit_reexport_are_safe() {
+    let fx = fixture();
+    let (id, _) = hold(&gate(&fx, now()), "sess-one", "one");
+    let mut base = json_of(&fx, &["--pending-store", p(&fx.pending), "--handoff"]);
+    let dir = fx.tmp.join("v1-repeats");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    // Two folded rows of the same key covering #0-2 and #3-6 report 6 repeats ending at #6.
+    base["still_needs_review"]["observed_sources"] = json!([
+        {
+            "surface": "shell",
+            "source": "source-11111111",
+            "event_type": "taint_marked_untrusted",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "audit_seq": 0,
+            "label": "UNTRUSTED_READ",
+            "repeat_count": 2,
+            "last_audit_seq": 2
+        },
+        {
+            "surface": "shell",
+            "source": "source-11111111",
+            "event_type": "taint_marked_untrusted",
+            "timestamp": "2026-01-01T00:00:03Z",
+            "audit_seq": 3,
+            "label": "UNTRUSTED_READ",
+            "repeat_count": 3,
+            "last_audit_seq": 6
+        }
+    ]);
+    fs::write(dir.join("handoff.json"), base.to_string()).unwrap();
+    let screen = text(&fx, &["--dir", p(&dir)]);
+    assert!(
+        screen.contains("; repeated 6 time(s), last at audit #6)"),
+        "{screen}"
+    );
+
+    // Overflowing repeat_count never panics.
+    base["still_needs_review"]["observed_sources"][0]["repeat_count"] = json!(u64::MAX);
+    fs::write(dir.join("handoff.json"), base.to_string()).unwrap();
+    let screen = text(&fx, &["--dir", p(&dir)]);
+    assert!(
+        screen.contains(&format!(
+            "; repeated {} time(s), last at audit #6)",
+            u64::MAX
+        )),
+        "{screen}"
+    );
+
+    // A near-limit compact v1 snapshot (~1,048,550 bytes) opens, re-exports within 1 MiB,
+    // and the re-exported payload reopens cleanly.
+    let mut near = json_of(&fx, &["--pending-store", p(&fx.pending), "--handoff"]);
+    let base_len = serde_json::to_string(&near).unwrap().len();
+    let pad_len = (1024usize * 1024 - 26).saturating_sub(base_len);
+    near["omitted"] = json!(format!(
+        "{}{}",
+        near["omitted"].as_str().unwrap(),
+        "x".repeat(pad_len)
+    ));
+    let compact_bytes = serde_json::to_string(&near).unwrap();
+    assert!(compact_bytes.len() <= 1024 * 1024);
+    assert!(compact_bytes.len() >= 1024 * 1024 - 128);
+    let near_dir = fx.tmp.join("near-limit-v1");
+    fs::create_dir_all(&near_dir).unwrap();
+    fs::write(near_dir.join("handoff.json"), &compact_bytes).unwrap();
+    fs::write(
+        near_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    // Opening in text mode still shows the SNAPSHOT reader note.
+    let screen = text(&fx, &["--dir", p(&near_dir)]);
+    assert!(screen.contains("SNAPSHOT Read-only redacted snapshot."));
+
+    // Re-exporting stays <= 1 MiB without injecting snapshot_note, and reopens cleanly.
+    let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--dir", p(&near_dir), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.len() <= 1024 * 1024,
+        "re-exported snapshot exceeded 1 MiB: {} bytes",
+        out.stdout.len()
+    );
+    let reexported: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(reexported.get("snapshot_note").is_none());
+    assert_eq!(reexported["pending_id"], id.as_str());
+
+    let reopen_dir = fx.tmp.join("near-limit-reopened");
+    fs::create_dir_all(&reopen_dir).unwrap();
+    fs::write(reopen_dir.join("handoff.json"), &out.stdout).unwrap();
+    fs::write(
+        reopen_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+    let reopened = json_of(&fx, &["--dir", p(&reopen_dir)]);
+    assert_eq!(reopened["pending_id"], id.as_str());
 }

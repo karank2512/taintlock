@@ -1070,6 +1070,7 @@ fn presentable(proposal: &Value) -> bool {
         str_at(proposal, "/action/path").to_string(),
         str_at(proposal, "/taint/last_source").to_string(),
         str_at(proposal, "/taint/last_untrusted_source").to_string(),
+        str_at(proposal, "/taint/last_sensitive_source").to_string(),
     ];
     fields.extend(proposal_argv(proposal));
     fields.iter().all(|f| approval_display_text(f).is_some())
@@ -2288,6 +2289,7 @@ impl PendingHoldGate {
         let taint = json!({
             "labels": labels, "last_source": last_source,
             "last_untrusted_source": snapshot.last_untrusted_source(),
+            "last_sensitive_source": snapshot.last_sensitive_source(),
         });
         let action_value =
             serde_json::to_value(action).map_err(|_| perr("could not encode the held action"))?;

@@ -985,10 +985,13 @@ fn handle_review(args: ReviewArgs) -> Result<u8> {
     match (args.handoff, json) {
         (false, true) => print_json(&view)?,
         (false, false) => print!("{}", experience::render_text(&view)),
-        (true, true) => print_json(&experience::handoff(&view))?,
+        (true, true) => print!(
+            "{}",
+            experience::format_handoff_json(&experience::handoff(&view))?
+        ),
         (true, false) => print!(
             "{}",
-            experience::render_handoff_text(&experience::handoff(&view))
+            experience::render_handoff_text_for_view(&view, &experience::handoff(&view))
         ),
     }
     Ok(0)

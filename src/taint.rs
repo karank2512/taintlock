@@ -46,6 +46,13 @@ impl TaintSnapshot {
         let last = self.sources.iter().rev().find(raised)?;
         Some(&last.source)
     }
+
+    /// The most recent source that raised `SENSITIVE_READ`.
+    pub fn last_sensitive_source(&self) -> Option<&str> {
+        let raised = |s: &&TaintEventRecord| s.label == "SENSITIVE_READ";
+        let last = self.sources.iter().rev().find(raised)?;
+        Some(&last.source)
+    }
 }
 
 /// Classification of an action sink evaluated by the cross-surface taint engine.

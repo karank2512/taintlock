@@ -23,6 +23,7 @@ const MAX_TEXT_SESSIONS: usize = 5;
 const MAX_LIST_SOURCES: usize = 3;
 const OMITTED: &str = "[redacted]";
 const HANDOFF_KIND: &str = "taintlock.review-handoff";
+const SENSITIVE_READ: &str = "SENSITIVE_READ";
 
 #[derive(Debug, Default)]
 pub(crate) struct Request {
@@ -373,32 +374,54 @@ fn item_provenance(p: &Value, audit: &AuditLog) -> Value {
             "policy_rule": decision.rule,
         });
     }
-    let recorded = |source: &str, label: Option<String>| {
+    let recorded = |source: Option<&str>, label: Option<String>| {
         json!({
             "surface": null, "source": source, "event_type": "recorded_in_pending_record",
             "timestamp": null, "audit_seq": null, "label": label,
         })
     };
     let last = str_at(p, "/taint/last_source");
-    let mut sources = Vec::new();
+    let labels: Vec<&str> = p
+        .pointer("/taint/labels")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     let untrusted = p
         .pointer("/taint/last_untrusted_source")
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let sensitive = p
+        .pointer("/taint/last_sensitive_source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut sources = Vec::new();
     if let Some(source) = untrusted {
-        sources.push(recorded(source, Some(UNTRUSTED_READ.to_string())));
+        sources.push(recorded(Some(source), Some(UNTRUSTED_READ.to_string())));
     }
-    // Records without `last_untrusted_source` name one source for all of their labels.
-    // When both fields name the same source, keep any remaining label such as SENSITIVE_READ.
-    let labels = p.pointer("/taint/labels").and_then(Value::as_array);
-    let known = |l: &&str| untrusted.is_none() || *l != UNTRUSTED_READ;
-    let remaining = labels.map(|l| {
-        let names = l.iter().filter_map(Value::as_str).filter(known);
-        names.collect::<Vec<_>>().join(", ")
-    });
-    if !last.is_empty()
-        && (untrusted != Some(last) || remaining.as_deref().is_some_and(|l| !l.is_empty()))
-    {
-        sources.push(recorded(last, remaining));
+    if let Some(source) = sensitive {
+        sources.push(recorded(Some(source), Some(SENSITIVE_READ.to_string())));
+    }
+    let covered = |l: &&str| {
+        (untrusted.is_some() && *l == UNTRUSTED_READ)
+            || (sensitive.is_some() && *l == SENSITIVE_READ)
+    };
+    let remaining: Vec<&str> = labels.iter().copied().filter(|l| !covered(l)).collect();
+    if untrusted.is_none() && sensitive.is_none() {
+        // Legacy records without per-label source fields name one source for all of their labels.
+        if !last.is_empty() {
+            let label = (!labels.is_empty()).then(|| labels.join(", "));
+            sources.push(recorded(Some(last), label));
+        }
+    } else if !remaining.is_empty() {
+        // Only attribute remaining labels to `last_source` when `last_source` is distinct from
+        // already-attributed sources; otherwise keep the session label unattributed (`null`) so
+        // an earlier sensitive mark is never misattributed to a later untrusted source.
+        let distinct_last =
+            (!last.is_empty() && untrusted != Some(last) && sensitive != Some(last))
+                .then_some(last);
+        sources.push(recorded(distinct_last, Some(remaining.join(", "))));
+    } else if !last.is_empty() && untrusted != Some(last) && sensitive != Some(last) {
+        sources.push(recorded(Some(last), None));
     }
     json!({
         "evidence": "pending record only (last source at hold; no verified audit timeline)",
@@ -1113,8 +1136,13 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
         .into_iter()
         .flatten()
         .map(|s| {
+            let source = if s["source"].is_null() {
+                Value::Null
+            } else {
+                Value::String(safe_source(s))
+            };
             json!({
-                "surface": s["surface"], "source": safe_source(s),
+                "surface": s["surface"], "source": source,
                 "event_type": safe_event(&s["event_type"]),
                 "timestamp": safe_time(&s["timestamp"]), "audit_seq": s["audit_seq"].as_u64(),
                 "label": s["label"].as_str().filter(|l| l.split(", ").all(|x| LABELS.contains(&x))),
@@ -1189,7 +1217,15 @@ fn handoff_step(v: &Value) -> &'static str {
 /// Minimal teammate summary. It carries no path to the store and no command to run.
 pub(crate) fn handoff(v: &Value) -> Value {
     if v["view"] == SNAPSHOT_MODE {
-        return v["snapshot"].clone();
+        let mut doc = v["snapshot"].clone();
+        bound_handoff_snapshot(&mut doc);
+        let limit = MAX_SNAPSHOT_BYTES as usize;
+        if compact_json_len(&doc) > limit {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove("snapshot_note");
+            }
+        }
+        return doc;
     }
     let a = &v["answers"];
     let changed = &a["what_changed"];
@@ -1284,6 +1320,47 @@ fn pretty_json_len(v: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+fn compact_json_len(v: &Value) -> usize {
+    serde_json::to_string(v)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Serialize a redacted handoff within `MAX_SNAPSHOT_BYTES` so `review --dir` can always reopen it.
+/// Uses pretty JSON when it fits, falls back to compact JSON for near-limit re-exports, and fails
+/// explicitly if even compact JSON would exceed the reader limit.
+pub(crate) fn format_handoff_json(doc: &Value) -> Result<String> {
+    let limit = MAX_SNAPSHOT_BYTES as usize;
+    let pretty = serde_json::to_string_pretty(doc)
+        .map(|s| format!("{s}\n"))
+        .map_err(|_| perr("could not encode the redacted handoff"))?;
+    if pretty.len() <= limit {
+        return Ok(pretty);
+    }
+    let compact =
+        serde_json::to_string(doc).map_err(|_| perr("could not encode the redacted handoff"))?;
+    if compact.len() < limit {
+        return Ok(format!("{compact}\n"));
+    }
+    if compact.len() <= limit {
+        return Ok(compact);
+    }
+    Err(perr(format!(
+        "redacted handoff is too large ({} bytes; maximum is {MAX_SNAPSHOT_BYTES} bytes)",
+        compact.len()
+    )))
+}
+
+fn append_missing_evidence(doc: &mut Value, note: String) {
+    if let Some(missing) = doc["missing_evidence"].as_array_mut() {
+        if !missing.iter().any(|v| v.as_str() == Some(note.as_str())) {
+            missing.push(json!(note));
+        }
+    } else {
+        doc["missing_evidence"] = json!([note]);
+    }
+}
+
 /// Fold repeated `(event_type, source, label)` rows in a redacted handoff so a noisy session
 /// stays reopenable under `MAX_SNAPSHOT_BYTES` while keeping every distinct source and repeat count.
 fn fold_handoff_sources(sources: &[Value]) -> Vec<Value> {
@@ -1296,14 +1373,21 @@ fn fold_handoff_sources(sources: &[Value]) -> Vec<Value> {
             s["label"].to_string(),
         );
         if let Some(&at) = index.get(&key) {
-            let extra = s["repeat_count"].as_u64().unwrap_or(0) + 1;
-            let count = out[at]["repeat_count"].as_u64().unwrap_or(0) + extra;
+            let extra = s["repeat_count"].as_u64().unwrap_or(0).saturating_add(1);
+            let count = out[at]["repeat_count"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(extra);
             out[at]["repeat_count"] = json!(count);
             let last_seq = s["last_audit_seq"]
                 .as_u64()
                 .or_else(|| s["audit_seq"].as_u64());
             if let Some(seq) = last_seq {
-                out[at]["last_audit_seq"] = json!(seq);
+                let prev = out[at]["last_audit_seq"]
+                    .as_u64()
+                    .or_else(|| out[at]["audit_seq"].as_u64())
+                    .unwrap_or(0);
+                out[at]["last_audit_seq"] = json!(prev.max(seq));
             }
         } else {
             index.insert(key, out.len());
@@ -1313,7 +1397,87 @@ fn fold_handoff_sources(sources: &[Value]) -> Vec<Value> {
     out
 }
 
+/// Keep up to `cap` source rows while prioritizing distinct untrusted source names first, then
+/// remaining untrusted rows, then other rows, and restoring original recorded order among kept rows.
+fn cap_preserving_untrusted(rows: &[Value], cap: usize) -> Vec<Value> {
+    if rows.len() <= cap {
+        return rows.to_vec();
+    }
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut chosen = vec![false; rows.len()];
+    let mut picked = 0usize;
+
+    let mut best_for_source: BTreeMap<String, (u8, usize)> = BTreeMap::new();
+    let mut source_order: Vec<String> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if !is_untrusted(row) {
+            continue;
+        }
+        let name = row["source"].to_string();
+        let rank = match row["event_type"].as_str() {
+            Some("mcp_untrusted_read") => 0,
+            Some("taint_marked_untrusted") => 1,
+            _ => 2,
+        };
+        match best_for_source.get_mut(&name) {
+            Some((best_rank, best_idx)) => {
+                if rank < *best_rank {
+                    *best_rank = rank;
+                    *best_idx = i;
+                }
+            }
+            None => {
+                source_order.push(name.clone());
+                best_for_source.insert(name, (rank, i));
+            }
+        }
+    }
+    for name in source_order {
+        if picked >= cap {
+            break;
+        }
+        let idx = best_for_source[&name].1;
+        chosen[idx] = true;
+        picked += 1;
+    }
+
+    for (i, row) in rows.iter().enumerate() {
+        if picked >= cap {
+            break;
+        }
+        if !chosen[i] && is_untrusted(row) {
+            chosen[i] = true;
+            picked += 1;
+        }
+    }
+
+    for slot in &mut chosen {
+        if picked >= cap {
+            break;
+        }
+        if !*slot {
+            *slot = true;
+            picked += 1;
+        }
+    }
+
+    rows.iter()
+        .enumerate()
+        .filter(|&(i, _)| chosen[i])
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
 fn rewrite_handoff_sources(container: &mut Value, transform: impl Fn(&[Value]) -> Vec<Value>) {
+    if container
+        .get("observed_sources")
+        .and_then(Value::as_array)
+        .is_none()
+    {
+        return;
+    }
     let current = array(&container["observed_sources"]).to_vec();
     let updated = transform(&current);
     container["untrusted_sources"] = json!(untrusted_only(&updated));
@@ -1336,37 +1500,84 @@ fn bound_handoff_snapshot(doc: &mut Value) {
     if pretty_json_len(doc) <= limit {
         return;
     }
-    // 2. Drop listed trusted reads (counts remain in `trusted_read_count`) and large decision seq lists.
-    let drop_trusted = |rows: &[Value]| -> Vec<Value> {
-        rows.iter()
+    // 2a. Drop listed trusted reads (totals remain in `trusted_read_count`) and disclose it.
+    let mut dropped_trusted = 0usize;
+    let mut drop_trusted_from = |c: &mut Value| {
+        if c.get("observed_sources")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            return;
+        }
+        let current = array(&c["observed_sources"]).to_vec();
+        let kept: Vec<Value> = current
+            .iter()
             .filter(|s| s["label"] != TRUSTED_OBSERVED)
             .cloned()
-            .collect()
+            .collect();
+        dropped_trusted += current.len() - kept.len();
+        c["untrusted_sources"] = json!(untrusted_only(&kept));
+        c["observed_sources"] = json!(kept);
     };
-    rewrite_handoff_sources(&mut doc["still_needs_review"], drop_trusted);
+    drop_trusted_from(&mut doc["still_needs_review"]);
     if let Some(sessions) = doc["sessions"].as_array_mut() {
         for s in sessions {
-            rewrite_handoff_sources(s, drop_trusted);
-            if let Some(decisions) = s["decisions"].as_array_mut() {
-                for d in decisions {
-                    d["observed_source_seqs"] = json!([]);
-                }
-            }
+            drop_trusted_from(s);
         }
+    }
+    if dropped_trusted > 0 {
+        append_missing_evidence(
+            doc,
+            format!(
+                "Snapshot size limit: omitted {dropped_trusted} listed trusted source row(s) (totals remain in trusted_read_count) so the redacted handoff fits within the {MAX_SNAPSHOT_BYTES}-byte limit."
+            ),
+        );
     }
     if pretty_json_len(doc) <= limit {
         return;
     }
-    // 3. Final safety valve for thousands of distinct untrusted sources: cap arrays and note it.
+    // 2b. Omit per-decision `observed_source_seqs` links if still over the limit, and disclose it.
+    let mut omitted_decision_links = 0usize;
+    if let Some(sessions) = doc["sessions"].as_array_mut() {
+        for s in sessions {
+            if let Some(decisions) = s["decisions"].as_array_mut() {
+                for d in decisions {
+                    if !array(&d["observed_source_seqs"]).is_empty() {
+                        omitted_decision_links += 1;
+                        d["observed_source_seqs"] = json!([]);
+                    }
+                }
+            }
+        }
+    }
+    if omitted_decision_links > 0 {
+        append_missing_evidence(
+            doc,
+            format!(
+                "Snapshot size limit: omitted per-decision source links (observed_source_seqs) on {omitted_decision_links} decision(s) so the redacted handoff fits within the {MAX_SNAPSHOT_BYTES}-byte limit."
+            ),
+        );
+    }
+    if pretty_json_len(doc) <= limit {
+        return;
+    }
+    // 3. Final safety valve for thousands of distinct sources: cap arrays while prioritizing
+    // distinct untrusted source names, restoring audit order, and disclosing the omission.
     let mut omitted = 0usize;
     let mut cap = 512usize;
     let safe_limit = limit.saturating_sub(1024);
-    while pretty_json_len(doc) > safe_limit && cap > 0 {
+    loop {
         let mut cut_container = |c: &mut Value| {
+            if c.get("observed_sources")
+                .and_then(Value::as_array)
+                .is_none()
+            {
+                return;
+            }
             let current = array(&c["observed_sources"]).to_vec();
             if current.len() > cap {
                 omitted += current.len() - cap;
-                let kept = current[..cap].to_vec();
+                let kept = cap_preserving_untrusted(&current, cap);
                 c["untrusted_sources"] = json!(untrusted_only(&kept));
                 c["observed_sources"] = json!(kept);
             }
@@ -1377,17 +1588,18 @@ fn bound_handoff_snapshot(doc: &mut Value) {
                 cut_container(s);
             }
         }
+        if pretty_json_len(doc) <= safe_limit || cap == 0 {
+            break;
+        }
         cap /= 2;
     }
     if omitted > 0 {
-        let note = format!(
-            "Snapshot size limit: omitted {omitted} additional source entry(ies) so the redacted handoff fits within the {MAX_SNAPSHOT_BYTES}-byte limit."
+        append_missing_evidence(
+            doc,
+            format!(
+                "Snapshot size limit: omitted {omitted} additional source entry(ies) (retaining distinct untrusted sources first) so the redacted handoff fits within the {MAX_SNAPSHOT_BYTES}-byte limit."
+            ),
         );
-        if let Some(missing) = doc["missing_evidence"].as_array_mut() {
-            missing.push(json!(note));
-        } else {
-            doc["missing_evidence"] = json!([note]);
-        }
     }
 }
 
@@ -1477,16 +1689,28 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
             Some(seq) => format!("audit #{seq} at {}", shown(&s["timestamp"])),
             None => "no audit position".to_string(),
         };
-        let extra_repeats = s["repeat_count"].as_u64().unwrap_or(0);
-        let repeat_total = repeats.len() as u64 + extra_repeats;
+        let mut repeat_total = s["repeat_count"].as_u64().unwrap_or(0);
+        for r in repeats {
+            let extra = r["repeat_count"].as_u64().unwrap_or(0).saturating_add(1);
+            repeat_total = repeat_total.saturating_add(extra);
+        }
         let last_seq = repeats
             .last()
-            .map(|last| &last["audit_seq"])
-            .or_else(|| (extra_repeats > 0).then(|| &s["last_audit_seq"]));
+            .map(|last| {
+                if last["last_audit_seq"].is_u64() {
+                    &last["last_audit_seq"]
+                } else {
+                    &last["audit_seq"]
+                }
+            })
+            .or_else(|| {
+                (repeat_total > 0 && !s["last_audit_seq"].is_null()).then(|| &s["last_audit_seq"])
+            });
         let again = match (repeat_total, last_seq) {
             (n, Some(seq)) if n > 0 => {
                 format!("; repeated {n} time(s), last at audit #{}", shown(seq))
             }
+            (n, None) if n > 0 => format!("; repeated {n} time(s)"),
             _ => String::new(),
         };
         out.push(format!(
@@ -1632,7 +1856,7 @@ fn push_lines(out: &mut Vec<String>, lines: &Value) {
 
 pub(crate) fn render_text(v: &Value) -> String {
     if v["view"] == SNAPSHOT_MODE {
-        return render_handoff_text(&v["snapshot"]);
+        return render_handoff_text_with_note(&v["snapshot"], v["snapshot_note"].as_str());
     }
     let mut out = vec![
         "TAINTLOCK REVIEW | read-only | SIMULATED workflow".to_string(),
@@ -1791,6 +2015,21 @@ pub(crate) fn render_text(v: &Value) -> String {
 }
 
 pub(crate) fn render_handoff_text(h: &Value) -> String {
+    render_handoff_text_with_note(h, h["snapshot_note"].as_str())
+}
+
+pub(crate) fn render_handoff_text_for_view(view: &Value, h: &Value) -> String {
+    let note = if view["view"] == SNAPSHOT_MODE {
+        view["snapshot_note"]
+            .as_str()
+            .or_else(|| h["snapshot_note"].as_str())
+    } else {
+        h["snapshot_note"].as_str()
+    };
+    render_handoff_text_with_note(h, note)
+}
+
+fn render_handoff_text_with_note(h: &Value, snapshot_note: Option<&str>) -> String {
     let changed = &h["what_changed"];
     let needs = &h["still_needs_review"];
     let mut out = vec![
@@ -1798,8 +2037,8 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         format!("STATUS   {}", shown(&h["headline"])),
     ];
     let out = &mut out;
-    if h["snapshot_note"].is_string() {
-        out.push(format!("SNAPSHOT {}", shown(&h["snapshot_note"])));
+    if let Some(note) = snapshot_note {
+        out.push(format!("SNAPSHOT {}", display(note)));
     }
     out.push(format!("PROJECT  {}", shown(&h["project_ref"])));
     if !h["pending_id"].is_null() {
@@ -1883,4 +2122,37 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         shown(&h["omitted"])
     ));
     out.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pending_record_does_not_misattribute_sensitive_label() {
+        let proposal = json!({
+            "pending_id": "pend_00000000000000000000000000000001",
+            "taint": {
+                "labels": ["UNTRUSTED_READ", "SENSITIVE_READ"],
+                "last_source": "workspace:untrusted.md",
+                "last_untrusted_source": "workspace:untrusted.md"
+            }
+        });
+        let prov = item_provenance(&proposal, &AuditLog::load(None));
+        let sources = prov["observed_sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0]["source"], "workspace:untrusted.md");
+        assert_eq!(sources[0]["label"], "UNTRUSTED_READ");
+        assert_eq!(sources[1]["source"], Value::Null);
+        assert_eq!(sources[1]["label"], "SENSITIVE_READ");
+        assert_eq!(prov["untrusted_sources"].as_array().unwrap().len(), 1);
+
+        let redacted = safe_sources(&prov["observed_sources"]);
+        assert_eq!(redacted.len(), 2);
+        assert!(redacted[0]["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("source-")));
+        assert_eq!(redacted[1]["source"], Value::Null);
+        assert_eq!(redacted[1]["label"], "SENSITIVE_READ");
+    }
 }
