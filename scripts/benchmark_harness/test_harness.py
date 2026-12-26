@@ -2186,13 +2186,18 @@ class ScannerTests(unittest.TestCase):
                         self.assert_quarantined("drawing_in_text", name, body)
                         self.assert_quarantined(
                             "drawing_in_text", name + ".zip", self.zip([(name, body)]))
-        # Multibyte UTF-8 rasters and integer-spelled PFM scales across all structured formats.
+        # Multibyte UTF-8 rasters and integer, decimal, scientific, and padded PFM scales.
         utf8_and_pfm = (
             "P4 8 8\n\u00e9\u00e9\u00e9\u00e9",
             "P5 2 1 255\n\u00e9",
             "P6 1 1 255\n\u20ac",
             "Pf\n1 1\n-1\nABCD",
             "PF\n1 1\n1\nABCD",
+            "Pf\n1 1\n-1.0\nABCD",
+            "Pf\n1 1\n-1.000000e+00\nABCD",
+            "Pf\n1 1\n-1.0e0\nABCD",
+            "Pf\n01 1\n-1.0\nABCD",
+            "Pf\n1 01\n-1.0\nABCD",
         )
         for pic in utf8_and_pfm:
             for prefix in ("", "\n"):
@@ -2220,18 +2225,34 @@ class ScannerTests(unittest.TestCase):
                         self.assert_quarantined("drawing_in_text", name, body)
                         self.assert_quarantined(
                             "drawing_in_text", name + ".zip", self.zip([(name, body)]))
-        # Encoded integer-scale PFM (both ASCII and binary float pixel bytes) must quarantine.
-        for raw_pfm in (b"Pf\n1 1\n-1\nABCD", b"Pf\n1 1\n-1\n\x00\x00\x80\x3f"):
+        # Encoded PFM variants (integer, decimal, scientific, padded, binary float) must trigger drawing_in_text.
+        encoded_pfms = (
+            b"Pf\n1 1\n-1\nABCD",
+            b"Pf\n1 1\n-1\n\x00\x00\x80\x3f",
+            b"Pf\n1 1\n-1.0\nABCD",
+            b"Pf\n1 1\n-1.000000e+00\nABCD",
+            b"Pf\n1 1\n-1.0e0\nABCD",
+            b"Pf\n01 1\n-1.0\nABCD",
+            b"Pf\n1 01\n-1.0\nABCD",
+        )
+        for raw_pfm in encoded_pfms:
             b64 = base64.b64encode(raw_pfm).decode("ascii")
             hx = raw_pfm.hex()
-            for token in (b64, hx):
-                for name, body in (
-                    ("a.md", "img=" + token + " end.\n"),
-                    ("a.json", json.dumps({"note": "img=" + token})),
-                    ("a.toml", 'note = "img=%s"\n' % token),
-                ):
-                    with self.subTest(raw_pfm=raw_pfm, name=name, kind="b64" if token == b64 else "hex"):
-                        self.assert_quarantined("drawing_in_text", name, body)
+            for kind, token in (("b64", b64), ("hex", hx)):
+                for lead in ("", "img="):
+                    val = lead + token
+                    for name, body in (
+                        ("a.md", val + " end.\n"),
+                        ("a.json", json.dumps({"note": val})),
+                        ("a.toml", 'note = "%s"\n' % val),
+                    ):
+                        with self.subTest(raw_pfm=raw_pfm, kind=kind, lead=lead, name=name):
+                            report = self.scan(name, body)
+                            self.assertIn(report["verdict"], (scanner.QUARANTINE, scanner.REJECT))
+                            self.assertIn("drawing_in_text", {f["rule"] for f in report["findings"]})
+                            zip_report = self.scan(name + ".zip", self.zip([(name, body)]))
+                            self.assertIn(zip_report["verdict"], (scanner.QUARANTINE, scanner.REJECT))
+                            self.assertIn("drawing_in_text", {f["rule"] for f in zip_report["findings"]})
         # Exact vs truncated UTF-8/ASCII rasters, 1:1 latin-1 decoded tokens, and lone surrogates.
         self.assertEqual(scanner.netpbm_in("P4 8 8\n\u00e9\u00e9\u00e9\u00e9", smallest=1), 0)
         self.assertIsNone(scanner.netpbm_in("P4 8 8\n\u00e9\u00e9\u00e9", smallest=1))

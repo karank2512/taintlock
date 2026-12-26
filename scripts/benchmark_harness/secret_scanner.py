@@ -142,7 +142,8 @@ _DRAWN = {
     "postscript": re.compile(r"%!PS\b"),
     "netpbm": re.compile(
         r"(?m)^[ \t]*(?:P7\s+(?:#[^\n]*\n\s*)*(?:WIDTH|HEIGHT|DEPTH|MAXVAL|TUPLTYPE)\s"
-        r"|P[Ff]\s+[1-9][0-9]*\s+[1-9][0-9]*\s+[+-]?(?:[0-9]*\.[0-9]+|[1-9][0-9]*(?:\.[0-9]*)?)(?=\s))"),
+        r"|P[Ff]\s+0*[1-9][0-9]*\s+0*[1-9][0-9]*\s+[+-]?"
+        r"(?:0*[1-9][0-9]*(?:\.[0-9]*)?|0*\.[0-9]*[1-9][0-9]*)(?:[Ee][+-]?[0-9]+)?(?=\s))"),
     "terminal": re.compile(r"\x1bP|\x90|\x1b_G|\x1b\]1337;"),
 }
 # Between two fields of a picture in text: space, a comment, or the quote marks of a new line.
