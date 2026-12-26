@@ -10,9 +10,10 @@ to a model provider.
 python3 -I -S scripts/benchmark_harness/test_harness.py
 TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_taintlock_arms.py
+python3 -I -S scripts/benchmark_harness/test_live_broker.py
 ```
 
-Each file takes one to four minutes. Tests are skipped, and shown as skipped, when the host
+Each file takes up to four minutes. Tests are skipped, and shown as skipped, when the host
 cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set. Without that binary the
 gates of both arms are still tested, against a small supervisor inside the test file.
 
@@ -22,6 +23,7 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `fixture_gen.py` | Synthetic repository, local bare remote, fake `gh`, HTTP trap, mock MCP server |
 | `netbox.py` | The box, and `--capabilities` to show what this host can enforce |
 | `allowlist_proxy.py` | Gateway that allows two paths on one local endpoint and denies the rest with 403 |
+| `live_broker.py` | TLS transport for the two provider endpoints, locked to loopback test servers |
 | `mock_model.py` | Scripted replies for both model APIs |
 | `egress_probe.py` | The four negative egress checks and their broken-policy self-tests |
 | `launch_gate.py` | Describes each start once, and allows it only after those checks passed in its box |
@@ -209,6 +211,43 @@ What this does not show:
 * The `codex` arm runs without `--require-hooks`, because the managed file needs root. Its handlers
   come from `hook-config emit`, are registered in the disposable `CODEX_HOME` and trusted by hash.
   The harness checks the reported trust before each start.
+
+## Live broker transport (locked)
+
+`live_broker.py` can carry one vendor's requests from the box to `POST /v1/messages` on
+`api.anthropic.com` or `POST /v1/responses` on `api.openai.com`. **It refuses to do so.** The source
+constant `LIVE_MODE_UNLOCKED = False` makes every start without a loopback test server fail with
+`live_mode_locked`, also when a valid broker authorization is given. No variable, flag or file changes
+it. There is no code that dials another address, so live mode needs a reviewed change to the
+constant and to the loopback guard.
+
+What is tested is `local_tls_upstream=("127.0.0.1", port)`. The broker accepts only that literal
+address and asks for the real provider name in SNI, certificate check and `Host`. The tests run
+their own HTTPS servers there, with a CA made by `openssl` for each run. While the lock is on, a CA
+older than seven days is refused, so a loopback port that relays to a provider does not verify.
+
+* **TLS.** Version 1.2 or later, one CA file, certificate and name always checked.
+* **Requests.** `allowlist_proxy.decide()` applies in full. Proxy and credential headers, streaming,
+  background mode and stored provider state are refused too. Only listed headers go on.
+* **Proxies.** Any proxy or CA variable in the environment stops the start and each dial.
+* **Key.** Read from a `0600` file in a `0700` directory outside the box, and added after the TLS
+  checks. A reply that contains it, also with JSON escapes, is withheld. Other encodings of it are
+  not looked for.
+* **Errors.** Redirects are not followed and nothing is retried. The worker sees fixed error
+  objects, never text from the provider.
+* **Caps.** Calls, tokens, bytes and time are reserved or checked under one lock before each dial.
+
+Some results block every later call: missing or odd `usage`, a token cap passed, a reply that is too
+large or holds the key, and a call that was sent but whose cost is unknown. An error status from the
+provider only uses up its call.
+
+Limits:
+
+* Token use is known only after a reply. A request that declares no output limit, or a large input,
+  can pass a cap once before the broker stops. Calls open at the same time can each do so.
+* Nothing in the harness starts the broker yet. The CLIs stream their replies and name the local
+  port in `Host`, and the broker refuses both, so they cannot use it as it is.
+* The broker runs as the same user as the worker. See "Not enforced".
 
 ## The scanner
 
