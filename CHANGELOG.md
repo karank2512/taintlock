@@ -38,10 +38,12 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 ### Fixed
 
 * `taintlock review` could print ten trusted reads and leave the untrusted source of a hold in the
-  JSON output. Untrusted sources now come first and in full in the item, session and handoff views,
-  `--list` names them, and trusted reads are shown as a count.
-* `pending show` and the approval prompt name the untrusted source when a later sensitive read
-  was also recorded.
+  JSON output. Audited item, session and handoff views now list every distinct untrusted source
+  first (subject to the 512-character display cap), `--list` names up to three and counts the rest,
+  trusted reads are shown as a count, and large redacted handoffs fold repeated source rows to stay
+  within the 1 MiB snapshot limit.
+* `pending show`, pending-only review and the approval prompt name the latest untrusted source when
+  a later sensitive read was also recorded (preserving both labels when one source raised both).
 
 ### Known limitations
 

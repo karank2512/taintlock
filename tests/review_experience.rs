@@ -14,7 +14,10 @@ use std::time::SystemTime;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
-use taintlock::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use taintlock::audit::{
+    compute_record_hash, AuditDecision, AuditEvent, AuditLogger, AuditRecord, AuditSurface,
+    OwaspTag, GENESIS_PREV_HASH,
+};
 use taintlock::config::Config;
 use taintlock::ipc::{IpcClient, IpcServer};
 use taintlock::lockfile::sha256_hex;
@@ -1811,10 +1814,140 @@ fn a_later_sensitive_read_does_not_replace_the_untrusted_source() {
         "{show}"
     );
 
+    // A single source that raises both UNTRUSTED_READ and SENSITIVE_READ preserves both labels.
+    let shared = "GET https://api.example.test/secret-feed";
+    let id = held(
+        "same-source",
+        vec![
+            source("UNTRUSTED_READ", shared),
+            source("SENSITIVE_READ", shared),
+        ],
+    );
+    let screen = text(&fx, &[&base[..], &[&id]].concat());
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(&format!("{shared} -> UNTRUSTED_READ (")));
+    assert!(lines[1].contains(&format!("{shared} -> SENSITIVE_READ (")));
+    let json = json_of(&fx, &[&base[..], &[&id]].concat());
+    assert_eq!(
+        json["provenance"]["untrusted_sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        json["provenance"]["observed_sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        json["provenance"]["observed_sources"][1]["label"],
+        "SENSITIVE_READ"
+    );
+    let handoff = json_of(&fx, &[&base[..], &[&id], &["--handoff"]].concat());
+    assert_eq!(
+        handoff["still_needs_review"]["observed_sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        handoff["still_needs_review"]["observed_sources"][1]["label"],
+        "SENSITIVE_READ"
+    );
+
     // A hold with no recorded source says so instead of implying one.
     let id = held("two", vec![]);
     for extra in [&[][..], &["--handoff"]] {
         let screen = text(&fx, &[&base[..], &[&id], extra].concat());
         assert!(screen.contains("This evidence does not name the untrusted source."));
     }
+}
+
+#[test]
+fn large_redacted_handoff_compacts_to_fit_and_reopens_cleanly() {
+    let fx = fixture();
+    // Write 3,100 valid hash-chained marks directly so the test stays O(N) instead of O(N^2).
+    let mut prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut lines_buf = String::with_capacity(3100 * 320);
+    for seq in 0..3100u64 {
+        let name = format!("workspace:issue-{:02}.md", (seq % 14) + 1);
+        let mut record = AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:00.000000000Z".to_string(),
+            session_id: SESSION.to_string(),
+            surface: AuditSurface::Shell,
+            event_type: "taint_marked_untrusted".to_string(),
+            owasp_tag: OwaspTag::Asi01,
+            decision: AuditDecision::Info,
+            details: json!({ "source": name }),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        record.entry_hash = compute_record_hash(&record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        lines_buf.push_str(&serde_json::to_string(&record).unwrap());
+        lines_buf.push('\n');
+    }
+    fs::write(&fx.audit, lines_buf).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--audit", p(&fx.audit), "--handoff", "--json"])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.len() <= 1024 * 1024,
+        "handoff exceeded 1 MiB: {} bytes",
+        out.stdout.len()
+    );
+
+    let snap_dir = fx.tmp.join("large-snapshot");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("handoff.json"), &out.stdout).unwrap();
+    fs::write(
+        snap_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+
+    let reopened = text(&fx, &["--dir", p(&snap_dir)]);
+    let lines = source_lines(&reopened);
+    assert_eq!(lines.len(), 14, "{reopened}");
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.contains("-> UNTRUSTED_READ (") && l.contains("repeated ")),
+        "{reopened}"
+    );
+
+    // An externally supplied handoff over 1 MiB returns an explicit size diagnostic.
+    let huge_dir = fx.tmp.join("huge-snapshot");
+    fs::create_dir_all(&huge_dir).unwrap();
+    fs::write(huge_dir.join("handoff.json"), vec![b' '; 1024 * 1024 + 64]).unwrap();
+    fs::write(
+        huge_dir.join("review-bundle.json"),
+        json!({ "mode": "redacted_snapshot", "handoff": "handoff.json" }).to_string(),
+    )
+    .unwrap();
+    let err = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["review", "--dir", p(&huge_dir)])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    assert!(!err.status.success());
+    let stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(
+        stderr.contains("too large") && stderr.contains("1048576"),
+        "{stderr}"
+    );
 }
