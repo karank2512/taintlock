@@ -189,7 +189,9 @@ struct IpcState {
     session_id: String,
     /// Shutdown was requested: finish what was admitted, admit nothing new.
     closing: AtomicBool,
-    /// The session's record is final. Changed and read only under the audit lock.
+    /// Serializes non-hook state transitions against final sealing.
+    lifecycle: Mutex<bool>,
+    /// The session's record is final. Changed and read only under the lifecycle and audit locks.
     sealed: AtomicBool,
     /// Ends every wait for the lock of the audit log.
     cutoff: LockCutoff,
@@ -207,12 +209,29 @@ impl IpcState {
     }
 
     /// Make both records final: the ledger of hook calls and the audit log. An event holds the
-    /// ledger from its first check to its last change, also while it waits for the log. It is thus
-    /// over before the ledger is sealed, or finds it sealed and changes nothing.
+    /// ledger or lifecycle lock from its first check to its last change, also while it waits for
+    /// the log. It is thus over before sealing completes, or finds the session sealed and changes
+    /// nothing.
     fn seal(&self) {
         self.taint.seal_hooks();
+        let mut sealed = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _held = self.audit.as_ref().map(|audit| audit.lock());
+        *sealed = true;
         self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    fn enter_unsealed(&self) -> std::result::Result<std::sync::MutexGuard<'_, bool>, IpcResponse> {
+        let guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard || self.sealed.load(Ordering::SeqCst) {
+            return Err(IpcResponse::err(503, "the session has ended"));
+        }
+        Ok(guard)
     }
 
     /// Append a record. A failure closes every gate of the session at once, because its later
@@ -411,6 +430,7 @@ impl IpcServer {
             audit,
             session_id: session_id.into(),
             closing: AtomicBool::new(false),
+            lifecycle: Mutex::new(false),
             sealed: AtomicBool::new(false),
             cutoff,
             cut_off: AtomicUsize::new(0),
@@ -587,6 +607,10 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let state_seq = state.taint.mark_untrusted_read(surface, source.clone());
             if state
                 .record_audit(
@@ -606,6 +630,10 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let state_seq = state.taint.mark_sensitive_read(surface, source.clone());
             if state
                 .record_audit(
@@ -622,6 +650,9 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
         IpcOp::CheckSink { action, argv } => {
+            if state.sealed.load(Ordering::SeqCst) {
+                return IpcResponse::err(503, "the session has ended");
+            }
             let taint = Arc::clone(&state.taint);
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
@@ -715,6 +746,10 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
         | IpcOp::ObserveHookPostTool(_)
         | IpcOp::ConsumeHookAdmission(_) => IpcResponse::err(500, "hook event was not dispatched"),
         IpcOp::ClearTaint { admin_nonce } => {
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
                 Ok(state_seq) => {
@@ -883,6 +918,7 @@ mod audit_tests {
             audit: Some(Arc::new(Mutex::new(log))),
             session_id: "fixture".into(),
             closing: AtomicBool::new(false),
+            lifecycle: Mutex::new(false),
             sealed: AtomicBool::new(false),
             cutoff,
             cut_off: AtomicUsize::new(0),
@@ -988,8 +1024,17 @@ mod audit_tests {
 
         state.seal();
         let log = fs::read(dir.path().join("audit")).unwrap();
+        let before_rev = state.taint.revision();
+        let before = state.taint.snapshot();
+        let sensitive = IpcOp::MarkSensitive {
+            surface: AuditSurface::Mcp,
+            source: "secret-fixture".into(),
+        };
         assert_eq!(ask(&state, "fixture", mark).await.status, 503);
+        assert_eq!(ask(&state, "fixture", sensitive).await.status, 503);
         assert_eq!(fs::read(dir.path().join("audit")).unwrap(), log);
+        assert_eq!(state.taint.revision(), before_rev);
+        assert_eq!(state.taint.snapshot().sources, before.sources);
         assert_eq!(state.taint.gate_closure(), None, "nothing failed");
     }
 }
