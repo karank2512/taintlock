@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use taintlock::error::TaintLockError;
 use taintlock::hook_adapter::{Fault, MAX_JSON_DEPTH, MAX_POST_BYTES, MAX_PRE_BYTES};
 use taintlock::hook_guard::{self, HookGuard, HookGuardOptions, HookLaunch, HookManifest};
 use taintlock::hook_policy::HookVendor;
-use taintlock::ipc::{IpcClient, IpcHandle, IpcServer};
+use taintlock::ipc::{IpcClient, IpcHandle, IpcServer, MAX_CONNECTIONS, TRANSFER_LIMIT};
 use taintlock::ptywrap::{run_supervised, PtyRunResult, SupervisorRunOptions};
 use taintlock::sandbox::LandlockEnforcement;
 use taintlock::taint::{GateClosure, NonInteractiveDenyGate, SinkAction, SinkKind, TaintEngine};
@@ -230,6 +230,14 @@ fn tool(vendor: HookVendor, event: &str, id: &str, name: &str, input: Value) -> 
 fn read_event(id: &str) -> Value {
     let input = json!({"file_path": format!("/fixture/{MARKER}")});
     tool(CLAUDE, "PreToolUse", id, "Read", input)
+}
+
+/// Lock the audit log as another process of the same user could, until the value is dropped.
+fn lock_log(path: &Path) -> fs::File {
+    use nix::fcntl::{flock, FlockArg};
+    let file = fs::File::open(path).unwrap();
+    flock(file.as_raw_fd(), FlockArg::LockExclusive).unwrap();
+    file
 }
 
 // --- a supervisor without a sandboxed command -------------------------------------------------
@@ -885,6 +893,120 @@ const BODY: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b
 const PAYLOAD: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
 
 /// What a receiver sends about one delivery of the listed publish tool.
+/// Nothing waits for a log that somebody keeps locked: neither the hook, nor the end of the
+/// session. What was not recorded in time is not counted and is not added afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_that_stays_locked_delays_neither_the_hook_nor_the_shutdown() {
+    // The session ends after the completion was refused, or while it still waits.
+    for wait_for_answer in [true, false] {
+        let supervisor = Supervisor::announced(CLAUDE).await;
+        assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_1")));
+        let recorded = fs::read(&supervisor.audit).unwrap();
+        let input = json!({"file_path": "/fixture/a"});
+        let post = tool(CLAUDE, "PostToolUse", "call_1", "Read", input);
+        let env = supervisor.env();
+        let socket = supervisor.ipc.socket_path().to_path_buf();
+        let (engine, audit) = (Arc::clone(&supervisor.engine), supervisor.audit.clone());
+
+        let held = lock_log(&audit);
+        let begun = Instant::now();
+        let waiting = thread::spawn(move || {
+            Adapter::new(CLAUDE, "PostToolUse", &env).run(post.to_string().as_bytes())
+        });
+        if wait_for_answer {
+            while !waiting.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let Supervisor { _dir, ipc, .. } = supervisor;
+        assert_eq!(ipc.shutdown().await, 0);
+        let status = engine.seal_hooks();
+        assert!(begun.elapsed() < Duration::from_millis(2500));
+        assert_blocked(&waiting.join().unwrap(), Fault::Refused);
+        assert!(begun.elapsed() < Duration::from_millis(2500));
+
+        assert_eq!(engine.gate_closure(), Some(GateClosure::AuditFailed));
+        assert_eq!((status.completed, status.outstanding), (0, 1));
+        assert_eq!(fs::read(&audit).unwrap(), recorded);
+        drop(held);
+        // Whoever still waited would write now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fs::read(&audit).unwrap(), recorded);
+        assert_eq!(engine.seal_hooks(), status);
+        assert!(UnixStream::connect(&socket).is_err());
+    }
+}
+
+/// A supervisor whose shutdown began keeps no event waiting longer than the shutdown itself, also
+/// when many events queue for the same log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_completions_share_one_wait_for_a_locked_log() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let calls: Vec<_> = (0..12).map(|id| format!("call_{id}")).collect();
+    for id in &calls {
+        assert_allowed(&supervisor.hook(CLAUDE, &read_event(id)));
+    }
+    let recorded = fs::read(&supervisor.audit).unwrap();
+    let held = lock_log(&supervisor.audit);
+    let begun = Instant::now();
+    let posts: Vec<_> = calls
+        .iter()
+        .map(|id| {
+            let input = json!({"file_path": "/fixture/a"});
+            let post = tool(CLAUDE, "PostToolUse", id, "Read", input).to_string();
+            let env = supervisor.env();
+            thread::spawn(move || Adapter::new(CLAUDE, "PostToolUse", &env).run(post.as_bytes()))
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let Supervisor {
+        _dir,
+        audit,
+        engine,
+        ipc,
+    } = supervisor;
+    ipc.shutdown().await;
+    assert!(begun.elapsed() < Duration::from_millis(2500));
+    for post in posts {
+        assert_eq!(post.join().unwrap().status.code(), Some(2));
+    }
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.seal_hooks().completed, 0);
+    assert_eq!(engine.seal_hooks().outstanding, calls.len());
+    assert_eq!(fs::read(&audit).unwrap(), recorded);
+}
+
+/// More connections than the server serves are closed at once, and one that sends nothing is
+/// closed in time. Both are reported, because either could have been about to say something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_are_bounded_in_number_and_time_and_the_rest_is_reported() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let begun = Instant::now();
+    let mut stalled: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| UnixStream::connect(supervisor.ipc.socket_path()).unwrap())
+        .collect();
+    let mut excess = UnixStream::connect(supervisor.ipc.socket_path()).unwrap();
+    excess
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(excess.read(&mut [0; 16]).unwrap(), 0, "closed unread");
+    assert!(begun.elapsed() < TRANSFER_LIMIT, "without waiting");
+    // Its hooks are refused meanwhile, and work again once the others were cut off.
+    assert_blocked(&supervisor.hook(CLAUDE, &read_event("call_1")), Fault::Ipc);
+    for connection in &mut stalled {
+        connection
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(connection.read(&mut [0; 16]).unwrap(), 0);
+    }
+    assert!(begun.elapsed() < TRANSFER_LIMIT + Duration::from_secs(3));
+    assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_2")));
+    assert_eq!(supervisor.ipc.shutdown().await, MAX_CONNECTIONS + 2);
+}
+
 fn delivery(event_ref: &str, request: usize) -> Value {
     json!({
         "op": "consume_hook_admission", "request_id": format!("{request:032x}"),
@@ -2806,6 +2928,64 @@ fn a_relative_configured_audit_log_is_checked_where_it_lands() {
     );
     assert!(!project.ws.join("started").exists());
     assert!(!project.ws.join("fresh.jsonl").exists());
+}
+
+/// The whole command line ends in time, while another process still keeps the log locked.
+#[test]
+fn a_supervised_run_ends_while_its_log_is_locked() {
+    let project = Project::new(CLAUDE);
+    let wait = "touch running; while [ ! -e go ]; do sleep 0.02; done";
+    let command = project.command(&json!([
+        {"start": true},
+        {"shell": format!("({HEARTBEAT}) > beat.log 2>&1 &")},
+        {"tool": "Bash", "input": {"command": wait}, "run": wait},
+        {"shell": "sleep 30"},
+    ]));
+    let mut child = Command::new(installed_bin())
+        .env("HOME", project.root.join("home"))
+        .env("TMPDIR", project.root.join("t"))
+        .args(["run", "--require-hooks", "claude", "--hook-manifest"])
+        .arg(&project.manifest)
+        .args(["--hook-arbitrary-command", "--config"])
+        .arg(project.root.join("deny.yaml"))
+        .arg("--")
+        .args(&command)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !project.ws.join("running").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let held = lock_log(&project.audit());
+    let recorded = fs::read(project.audit()).unwrap();
+    fs::write(project.ws.join("go"), "").unwrap();
+    let code = exit_within(&mut child, Duration::from_millis(2900));
+    assert!(code.is_some_and(|code| code != 0), "{code:?}");
+    let mut shown = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut shown)
+        .unwrap();
+    assert!(
+        shown.contains("session invalidated: an audit record could not be written"),
+        "{shown}"
+    );
+    project.assert_heart_stopped();
+    assert_eq!(fs::read(project.audit()).unwrap(), recorded);
+    drop(held);
+    let log = events(&project.audit());
+    for absent in [
+        "hook_tool_completed",
+        "hook_session_verified",
+        "session_end",
+    ] {
+        assert_eq!(of_type(&log, absent).len(), 0, "{absent}");
+    }
 }
 
 /// Files that match their digests but do not work are found by running them, before the command.

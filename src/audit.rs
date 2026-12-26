@@ -6,6 +6,8 @@ use std::os::unix::{
     io::AsRawFd,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -165,6 +167,27 @@ pub(crate) fn checked_audit_path(path: &Path, writable: &[&Path]) -> Result<Path
     }
 }
 
+/// How long one record waits for a log that another process has locked. It has to stay well below
+/// the time a hook adapter gives the supervisor for its answer.
+pub const LOCK_LIMIT: Duration = Duration::from_secs(1);
+const LOCK_PAUSE: Duration = Duration::from_millis(1);
+
+/// A moment at which every wait for the lock of one log ends, however long it may otherwise take.
+/// A session that ends sets it, and the waits that already began obey it too.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockCutoff(Arc<Mutex<Option<Instant>>>);
+
+impl LockCutoff {
+    pub(crate) fn set(&self, moment: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = moment;
+    }
+
+    fn passed(&self) -> bool {
+        let moment = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        moment.is_some_and(|moment| Instant::now() >= moment)
+    }
+}
+
 /// Append-only hash-chained JSONL audit logger.
 /// On open, any existing file is fully verified before new records may be appended.
 ///
@@ -178,6 +201,8 @@ pub struct AuditLogger {
     failed: bool,
     next_seq: u64,
     last_hash: String,
+    lock_limit: Duration,
+    cutoff: LockCutoff,
 }
 
 impl AuditLogger {
@@ -192,7 +217,8 @@ impl AuditLogger {
         }
 
         let parent = parent_identity(&path)?;
-        let mut file = locked_file(&path, true)?;
+        let cutoff = LockCutoff::default();
+        let mut file = locked_file(&path, true, LOCK_LIMIT, &cutoff)?;
         let meta = file.metadata().map_err(|e| TaintLockError::io(&path, e))?;
         let mut logger = Self {
             path,
@@ -202,6 +228,8 @@ impl AuditLogger {
             failed: false,
             next_seq: 0,
             last_hash: GENESIS_PREV_HASH.into(),
+            lock_limit: LOCK_LIMIT,
+            cutoff,
         };
         logger.refresh(&mut file)?;
         Ok(logger)
@@ -268,6 +296,15 @@ impl AuditLogger {
         &self.path
     }
 
+    /// Change how long one record may wait for the lock.
+    pub fn set_lock_limit(&mut self, limit: Duration) {
+        self.lock_limit = limit;
+    }
+
+    pub(crate) fn cutoff(&self) -> LockCutoff {
+        self.cutoff.clone()
+    }
+
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -276,7 +313,8 @@ impl AuditLogger {
         &self.last_hash
     }
 
-    /// Append a single audit event as one canonical JSONL line and sync to disk.
+    /// Append a single audit event as one canonical JSONL line and sync to disk. Waiting for the
+    /// lock is bounded. After any failure, a wait that ran out included, nothing is appended again.
     pub fn append(&mut self, event: AuditEvent) -> Result<AuditRecord> {
         if self.failed {
             return Err(self.chain_error("previous audit write failed"));
@@ -287,7 +325,7 @@ impl AuditLogger {
     }
 
     fn append_locked(&mut self, event: AuditEvent) -> Result<AuditRecord> {
-        let mut file = locked_file(&self.path, false)?;
+        let mut file = locked_file(&self.path, false, self.lock_limit, &self.cutoff)?;
         self.refresh(&mut file)?;
         if event.session_id.trim().is_empty() {
             return Err(TaintLockError::AuditFormat {
@@ -361,7 +399,10 @@ fn parent_identity(path: &Path) -> Result<Identity> {
 
 // Each operation owns a distinct open file description. Closing it releases
 // flock on every return path, including errors, and on process exit.
-fn locked_file(path: &Path, create: bool) -> Result<File> {
+//
+// The lock is asked for without blocking, at least once and then until `limit` or the cutoff: a
+// blocking call could not be ended while another process keeps the lock.
+fn locked_file(path: &Path, create: bool, limit: Duration, cutoff: &LockCutoff) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -370,19 +411,23 @@ fn locked_file(path: &Path, create: bool) -> Result<File> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| TaintLockError::io(path, e))?;
+    let begun = Instant::now();
     loop {
-        match flock(file.as_raw_fd(), FlockArg::LockExclusive) {
+        match flock(file.as_raw_fd(), FlockArg::LockExclusiveNonblock) {
             Ok(()) => return Ok(file),
             Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EWOULDBLOCK) => {}
             Err(e) => return Err(TaintLockError::io(path, e.into())),
         }
+        if begun.elapsed() >= limit || cutoff.passed() {
+            let late = io::Error::new(io::ErrorKind::TimedOut, "the audit log stayed locked");
+            return Err(TaintLockError::io(path, late));
+        }
+        std::thread::sleep(LOCK_PAUSE);
     }
 }
 
-pub(crate) fn append_shared(
-    audit: &std::sync::Mutex<AuditLogger>,
-    event: AuditEvent,
-) -> Result<()> {
+pub(crate) fn append_shared(audit: &Mutex<AuditLogger>, event: AuditEvent) -> Result<()> {
     audit
         .lock()
         .map_err(|_| TaintLockError::io_no_path(std::io::Error::other("audit lock poisoned")))?
@@ -574,6 +619,85 @@ pub fn compute_record_hash(record: &AuditRecord) -> Result<String> {
 
     let canonical = canonical_json_string(&Value::Object(obj))?;
     Ok(sha256_hex(canonical.as_bytes()))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::thread;
+
+    fn event() -> AuditEvent {
+        AuditEvent {
+            session_id: "fixture".into(),
+            surface: AuditSurface::Supervisor,
+            event_type: "fixture".into(),
+            owasp_tag: OwaspTag::None,
+            decision: AuditDecision::Info,
+            details: serde_json::json!({}),
+            timestamp: None,
+        }
+    }
+
+    fn hold(path: &Path) -> File {
+        let file = File::open(path).unwrap();
+        flock(file.as_raw_fd(), FlockArg::LockShared).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_record_waits_for_a_lock_that_is_released_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let mut log = AuditLogger::open(&path).unwrap();
+        let held = hold(&path);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        log.append(event()).unwrap();
+        release.join().unwrap();
+        assert_eq!(verify_audit_log(&path).unwrap().record_count, 1);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_limit_or_the_cutoff_and_the_log_stays_closed() {
+        for (limit, cutoff) in [(100, None), (60_000, Some(100)), (60_000, Some(0))] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit");
+            let mut log = AuditLogger::open(&path).unwrap();
+            log.append(event()).unwrap();
+            log.set_lock_limit(Duration::from_millis(limit));
+            let held = hold(&path);
+            let shared = log.cutoff();
+            // The cutoff arrives while the record is already waiting.
+            let set = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                if let Some(ms) = cutoff {
+                    shared.set(Some(Instant::now() + Duration::from_millis(ms)));
+                }
+            });
+            let begun = Instant::now();
+            let err = log.append(event()).unwrap_err();
+            assert!(begun.elapsed() < Duration::from_secs(2));
+            assert!(err.to_string().contains("stayed locked"), "{err}");
+            set.join().unwrap();
+            drop(held);
+            log.cutoff().set(None);
+            assert!(log.append(event()).is_err(), "a record is missing");
+            assert_eq!(verify_audit_log(&path).unwrap().record_count, 1);
+        }
+    }
+
+    #[test]
+    fn a_log_that_is_locked_at_the_start_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        drop(AuditLogger::open(&path).unwrap());
+        let _held = hold(&path);
+        let begun = Instant::now();
+        assert!(AuditLogger::open(&path).is_err());
+        assert!(begun.elapsed() < 2 * LOCK_LIMIT);
+    }
 }
 
 #[cfg(test)]

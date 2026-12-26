@@ -822,7 +822,7 @@ fn conclude_guarded_session(
         (None, false) => Some("a tool call or a supervisor connection has no recorded end"),
         (None, true) => None,
     };
-    crate::audit::append_shared(
+    let recorded = crate::audit::append_shared(
         audit,
         AuditEvent {
             session_id: session_id.to_string(),
@@ -851,7 +851,12 @@ fn conclude_guarded_session(
             }),
             timestamp: None,
         },
-    )?;
+    );
+    if recorded.is_err() {
+        // Without its verdict in the log the session has none, so nothing more is recorded.
+        taint.close_gates(GateClosure::AuditFailed);
+        return Err(hook_failure(taint));
+    }
     Ok(match closure {
         Some(_) => Err(hook_failure(taint)),
         None if !complete && result.is_ok() => Err(TaintLockError::HookIncomplete {

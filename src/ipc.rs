@@ -1,18 +1,19 @@
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use zeroize::Zeroizing;
 
-use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, LockCutoff, OwaspTag};
 use crate::error::{Result, TaintLockError};
 use crate::hook_policy::{
     refuse, HookAck, HookObserver, HookRefusal, HookReply, HookSessionStart, HookSinkReply,
@@ -33,6 +34,11 @@ pub const SESSION_ID_ENV: &str = "TAINTLOCK_SESSION_ID";
 pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 /// How long accepted connections may take to finish once the server stops accepting new ones.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// Connections served at one time. Any other is closed unread, which every client takes as a
+/// refusal.
+pub const MAX_CONNECTIONS: usize = 64;
+/// How long a connection may take to send its request, and again to take its answer.
+pub const TRANSFER_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,16 +164,20 @@ impl IpcHandle {
 
     /// Stop accepting connections, let the accepted ones finish for a bounded time, end the rest
     /// and attempt to unlink the socket. While they finish, marks and tool completions still count,
-    /// and nothing new is admitted. Returns how many connections had to be ended: what they were
-    /// about to report is unknown. No record is written through this server afterwards.
+    /// and nothing new is admitted. Returns how many connections were ended now or cut off earlier:
+    /// what they were about to report is unknown. No record is written through this server
+    /// afterwards, and none that still waits for a locked audit log delays the end.
     pub async fn shutdown(self) -> usize {
         self.state.closing.store(true, Ordering::SeqCst);
+        self.state.cutoff.set(Some(Instant::now() + DRAIN_LIMIT));
         let _ = self.shutdown_tx.send(true);
         // If the listener itself failed, nothing is known about its connections either.
         let ended = self.task.await.unwrap_or(1);
         self.state.seal();
+        // The session's own last records get their usual time.
+        self.state.cutoff.set(None);
         let _ = fs::remove_file(&self.socket_path);
-        ended
+        ended + self.state.cut_off.load(Ordering::SeqCst)
     }
 }
 
@@ -181,6 +191,10 @@ struct IpcState {
     closing: AtomicBool,
     /// The session's record is final. Changed and read only under the audit lock.
     sealed: AtomicBool,
+    /// Ends every wait for the lock of the audit log.
+    cutoff: LockCutoff,
+    /// Connections that were closed before they had sent a request or taken their answer.
+    cut_off: AtomicUsize,
 }
 
 impl IpcState {
@@ -192,7 +206,11 @@ impl IpcState {
         }
     }
 
+    /// Make both records final: the ledger of hook calls and the audit log. An event holds the
+    /// ledger from its first check to its last change, also while it waits for the log. It is thus
+    /// over before the ledger is sealed, or finds it sealed and changes nothing.
     fn seal(&self) {
+        self.taint.seal_hooks();
         let _held = self.audit.as_ref().map(|audit| audit.lock());
         self.sealed.store(true, Ordering::SeqCst);
     }
@@ -379,6 +397,13 @@ impl IpcServer {
         }
 
         let client_token = mint_random_hex_token(32)?;
+        let cutoff = match &audit {
+            Some(audit) => audit
+                .lock()
+                .map_err(|_| TaintLockError::Ipc("audit lock poisoned".to_string()))?
+                .cutoff(),
+            None => LockCutoff::default(),
+        };
         let state = Arc::new(IpcState {
             client_token: client_token.clone(),
             taint,
@@ -387,12 +412,15 @@ impl IpcServer {
             session_id: session_id.into(),
             closing: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
+            cutoff,
+            cut_off: AtomicUsize::new(0),
         });
         let shared = Arc::clone(&state);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
+            let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -403,9 +431,14 @@ impl IpcServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _addr)) => {
+                                let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                                    state.cut_off.fetch_add(1, Ordering::SeqCst);
+                                    continue;
+                                };
                                 let conn_state = Arc::clone(&state);
                                 connections.spawn(async move {
                                     let _ = handle_ipc_connection(stream, conn_state).await;
+                                    drop(place);
                                 });
                             }
                             Err(_) => break,
@@ -436,10 +469,7 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
     let (read_half, mut write_half) = stream.into_split();
     let mut limited = BufReader::new(read_half.take((MAX_IPC_LINE_BYTES + 1) as u64));
     let mut line = String::new();
-    let n = limited
-        .read_line(&mut line)
-        .await
-        .map_err(TaintLockError::io_no_path)?;
+    let n = in_time(&state, limited.read_line(&mut line)).await?;
     if n == 0 {
         return Ok(());
     }
@@ -462,15 +492,22 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
     let mut encoded = serde_json::to_string(&response)
         .map_err(|err| TaintLockError::Ipc(format!("failed to encode IPC response: {}", err)))?;
     encoded.push('\n');
-    write_half
-        .write_all(encoded.as_bytes())
-        .await
-        .map_err(TaintLockError::io_no_path)?;
-    write_half
-        .flush()
-        .await
-        .map_err(TaintLockError::io_no_path)?;
-    Ok(())
+    in_time(&state, write_half.write_all(encoded.as_bytes())).await?;
+    in_time(&state, write_half.flush()).await
+}
+
+/// One transfer of a connection. A peer that stalls it is cut off, and that is counted.
+async fn in_time<T>(
+    state: &IpcState,
+    transfer: impl Future<Output = std::io::Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(TRANSFER_LIMIT, transfer).await {
+        Ok(done) => done.map_err(TaintLockError::io_no_path),
+        Err(_) => {
+            state.cut_off.fetch_add(1, Ordering::SeqCst);
+            Err(TaintLockError::Ipc("an IPC peer stalled".to_string()))
+        }
+    }
 }
 
 /// Authenticate a request and hand it to the part that answers its kind.
@@ -838,6 +875,7 @@ mod audit_tests {
     fn state(dir: &Path) -> Arc<IpcState> {
         let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
         let log = AuditLogger::open(dir.join("audit")).unwrap();
+        let cutoff = log.cutoff();
         Arc::new(IpcState {
             client_token: Zeroizing::new("fixture".into()),
             taint: Arc::new(TaintEngine::new(&cfg).unwrap()),
@@ -846,6 +884,8 @@ mod audit_tests {
             session_id: "fixture".into(),
             closing: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
+            cutoff,
+            cut_off: AtomicUsize::new(0),
         })
     }
 
