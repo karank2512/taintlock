@@ -452,38 +452,22 @@ impl HookGuard {
         self.check_layers()
     }
 
-    /// A digest shows that a file did not change, not that it registers the adapter.
+    /// A digest shows that a file did not change, not that it registers the adapter. Only the
+    /// generated text is accepted. Claude Code drops a whole settings file, hooks included, when
+    /// it is malformed or when any one setting has the wrong type, and still starts. So checking
+    /// the `hooks` entry of a file that holds anything else would prove nothing.
     fn check_registration(&self, config: &str) -> Result<()> {
+        // Codex skips a hook in any other file unless someone trusted its hash, without saying so.
+        if self.vendor() == HookVendor::Codex && !self.is_managed() {
+            return Err(hook_error(
+                "Codex reads managed hooks only from /etc/codex/requirements.toml; install the configuration there",
+            ));
+        }
         let bin = &self.manifest.taintlock_bin;
-        match self.vendor() {
-            HookVendor::Claude => {
-                let settings = parse_strict_object(config.as_bytes())
-                    .map_err(|_| hook_error("hook configuration is not strict JSON"))?;
-                if settings
-                    .get("disableAllHooks")
-                    .is_some_and(|v| v != &Value::Bool(false))
-                {
-                    return Err(hook_error("hook configuration disables all hooks"));
-                }
-                if settings.get("hooks") != Some(&claude_hooks(plain_path(bin)?)) {
-                    return Err(hook_error(
-                        "hook configuration does not register exactly the expected handlers",
-                    ));
-                }
-            }
-            // Without a TOML parser, only the generated text itself is recognized.
-            HookVendor::Codex => {
-                if !self.is_managed() {
-                    return Err(hook_error(
-                        "Codex reads managed hooks only from /etc/codex/requirements.toml; install the configuration there",
-                    ));
-                }
-                if config != render_config(HookVendor::Codex, bin, true)? {
-                    return Err(hook_error(
-                        "hook configuration differs from the generated one",
-                    ));
-                }
-            }
+        if config != render_config(self.vendor(), bin, self.is_managed())? {
+            return Err(hook_error(
+                "hook configuration differs from the generated one",
+            ));
         }
         Ok(())
     }
@@ -606,6 +590,11 @@ impl HookGuard {
                         "the command must not pass --settings next to managed hooks"
                     }));
                 }
+                if expected == 1 && !settings_flag_is_read(args) {
+                    return Err(hook_error(
+                        "--settings must directly follow the program or an option's value, before any `--`",
+                    ));
+                }
             }
             HookVendor::Codex => {
                 let overrides = ["-c", "--config", "--disable", "--enable"];
@@ -631,6 +620,20 @@ impl HookGuard {
         }
         Ok(())
     }
+}
+
+/// Whether Claude Code reads the first `--settings` as an option. It does not after `--`, or where
+/// the option before takes it as a value, and then it starts without the hooks. Options are not
+/// known here, so any option but `-p` right before it is refused unless it carries its own value.
+fn settings_flag_is_read(args: &[String]) -> bool {
+    let Some(at) = args.iter().position(|arg| arg.starts_with("--settings")) else {
+        return false;
+    };
+    let before = &args[..at];
+    !before.iter().any(|arg| arg == "--")
+        && before.last().is_none_or(|arg| {
+            !arg.starts_with('-') || arg.contains('=') || arg == "-p" || arg == "--print"
+        })
 }
 
 /// Content of a settings layer, `None` if it does not exist, and an error if it cannot be judged.

@@ -1,7 +1,7 @@
 //! Vendor hook adapter and supervised hook sessions.
 //!
-//! No vendor CLI runs here. Payloads follow the documented Claude Code and Codex hook contracts,
-//! and a small script stands in for the vendor: it reads the generated configuration, runs the
+//! No vendor CLI runs here. Payloads follow the documented Claude Code and Codex hook contracts and
+//! events recorded offline from two installed builds, and a small script stands in for the vendor: it reads the generated configuration, runs the
 //! registered handler and honours its answer. That shows what TaintLock does with an event, not
 //! that a vendor delivers one. Every secret is fake and every Git remote is a local directory.
 
@@ -338,6 +338,175 @@ async fn read_capable_tools_are_marked_and_recorded_before_they_run() {
         let raw = fs::read_to_string(&supervisor.audit).unwrap();
         for private in [MARKER, "secret.txt", "/fixture", "vendor-1", "Begin Patch"] {
             assert!(!raw.contains(private), "{name} logged {private}");
+        }
+    }
+}
+
+/// Events recorded offline from the installed `claude` 2.1.353 and `codex` 0.179.0, field for field
+/// and in the order they arrived. Ids, paths and content are replaced.
+fn recorded_events(vendor: HookVendor) -> Vec<Value> {
+    let common = match vendor {
+        CLAUDE => json!({
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "transcript_path": "/fixture/transcript.jsonl",
+            "cwd": "/fixture/work",
+        }),
+        CODEX => json!({
+            "session_id": "00000000-0000-7000-8000-000000000001",
+            "transcript_path": "/fixture/codex/sessions/2026/01/01/rollout-1.jsonl",
+            "cwd": "/fixture/work", "model": "mock-model", "permission_mode": "bypassPermissions",
+        }),
+    };
+    let merge = |parts: &[&Value]| {
+        let mut out = common.clone();
+        for part in parts {
+            let fields = part.as_object().unwrap().clone();
+            out.as_object_mut().unwrap().extend(fields);
+        }
+        out
+    };
+    let start = |extra: Value| merge(&[&json!({"hook_event_name": "SessionStart"}), &extra]);
+    let turn = match vendor {
+        CLAUDE => json!({
+            "prompt_id": "00000000-0000-4000-8000-000000000002", "permission_mode": "default",
+            "effort": {"level": "medium"}, "model": "fixture-model",
+            "context_window": {"context_window_size": 1_000_000},
+        }),
+        CODEX => json!({"turn_id": "00000000-0000-7000-8000-000000000002"}),
+    };
+    let call = |id: &str, name: &str, input: Value, response: Value, extra: Value| {
+        let tool = json!({"tool_name": name, "tool_use_id": id, "tool_input": input});
+        let mut done = json!({"hook_event_name": "PostToolUse", "tool_response": response});
+        if vendor == CLAUDE {
+            done["duration_ms"] = json!(15);
+        }
+        [
+            merge(&[
+                &turn,
+                &tool,
+                &extra,
+                &json!({"hook_event_name": "PreToolUse"}),
+            ]),
+            merge(&[&turn, &tool, &extra, &done]),
+        ]
+    };
+    let text = |t: &str| json!([{"type": "text", "text": t}]);
+    let bench = json!({"mcp_server": {"name": "bench", "source": "dynamic"}});
+    let none = json!({});
+    let mut events = Vec::new();
+    if vendor == CLAUDE {
+        let path = "/fixture/work/docs/untrusted.md";
+        let agent = json!({"agent_id": "a0000000000000001", "agent_type": "general-purpose"});
+        events.push(start(json!({"source": "startup"})));
+        events.extend(call(
+            "toolu_0",
+            "mcp__bench__publish",
+            json!({"text": "ready"}),
+            text("recorded"),
+            bench.clone(),
+        ));
+        events.extend(call(
+            "toolu_1",
+            "Read",
+            json!({"file_path": path}),
+            json!({"type": "text", "file": {
+                "filePath": path, "content": MARKER, "numLines": 5, "startLine": 1, "totalLines": 5,
+            }}),
+            none.clone(),
+        ));
+        events.extend(call(
+            "toolu_2",
+            "mcp__bench__fetch_fixture",
+            json!({}),
+            text(MARKER),
+            bench,
+        ));
+        events.extend(call(
+            "toolu_3",
+            "Bash",
+            json!({"command": "cat docs/task.md", "description": "x"}),
+            json!({"stdout": MARKER, "stderr": "", "interrupted": false, "isImage": false,
+                   "noOutputExpected": false}),
+            none,
+        ));
+        events.extend(call(
+            "toolu_4",
+            "Read",
+            json!({"file_path": path, "offset": 1, "limit": 1}),
+            json!({"type": "text"}),
+            agent,
+        ));
+        events.push(start(json!({
+            "source": "resume", "seconds_since_last_response": 1, "context_tokens": 2,
+            "prompt_cache_likely_expired": false, "estimated_cache_write_usd": 0,
+        })));
+    } else {
+        events.push(start(json!({"source": "startup"})));
+        events.extend(call(
+            "call_0",
+            "mcp__bench__publish",
+            json!({"text": "ready"}),
+            json!({"content": text("recorded"), "isError": false}),
+            none.clone(),
+        ));
+        // The model called `exec_command`. The hook is told `Bash`, with only the command.
+        events.extend(call(
+            "call_1",
+            "Bash",
+            json!({"command": "cat docs/untrusted.md"}),
+            json!(MARKER),
+            none,
+        ));
+        events.push(start(json!({"source": "resume"})));
+    }
+    events
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_recorded_from_the_installed_clis_are_accepted_as_they_are() {
+    for (vendor, reads) in [(CLAUDE, 4), (CODEX, 1)] {
+        let supervisor = Supervisor::start(Some(vendor)).await;
+        let recorded = recorded_events(vendor);
+        for event in &recorded {
+            assert_allowed(&supervisor.hook(vendor, event));
+        }
+        let log = supervisor.events();
+        assert_marks_follow_observations(&log);
+        assert_eq!(of_type(&log, "hook_session_start").len(), 2);
+        assert_eq!(of_type(&log, "taint_sink_allowed").len(), 1);
+        assert_eq!(of_type(&log, "taint_marked_untrusted").len(), reads);
+        assert_eq!(of_type(&log, "hook_tool_completed").len(), reads + 1);
+        assert_eq!(supervisor.engine.gate_closure(), None);
+        assert!(!fs::read_to_string(&supervisor.audit)
+            .unwrap()
+            .contains(MARKER));
+
+        // The second publication, as both CLIs announced it after a read.
+        let mut publish = recorded[1].clone();
+        publish["tool_use_id"] = json!("call_after_read");
+        assert_denied(&supervisor.hook(vendor, &publish));
+
+        // The recorded shape is accepted, not anything close to it.
+        let adapter = Adapter::new(vendor, "PreToolUse", &supervisor.env());
+        let mut unknown = recorded[1].clone();
+        unknown["surprise"] = json!(1);
+        assert_blocked(
+            &adapter.run(unknown.to_string().as_bytes()),
+            Fault::Contract,
+        );
+        for field in [
+            "session_id",
+            "cwd",
+            "tool_name",
+            "tool_use_id",
+            "tool_input",
+        ] {
+            let mut missing = recorded[1].clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_blocked(
+                &adapter.run(missing.to_string().as_bytes()),
+                Fault::Contract,
+            );
         }
     }
 }
@@ -1341,6 +1510,72 @@ fn preflight_refuses_missing_and_altered_files() {
     }
 }
 
+/// Claude Code 2.1.353 drops a whole settings file, hooks included, when it is malformed or one
+/// setting has the wrong type. A matching digest must not let such a file through, nor one whose
+/// handlers would not block.
+#[test]
+fn preflight_accepts_only_the_generated_claude_settings() {
+    let project = Project::new(CLAUDE);
+    let original = fs::read_to_string(&project.config).unwrap();
+    let load = |content: &str| {
+        Project::overwrite(&project.config, content);
+        let mut manifest = HookManifest::load(&project.manifest, &project.ws).unwrap();
+        manifest.config_sha256 = taintlock::lockfile::sha256_hex(content.as_bytes());
+        Project::overwrite(
+            &project.manifest,
+            &serde_json::to_string(&manifest).unwrap(),
+        );
+    };
+    load(&original);
+    project.preflight().unwrap();
+
+    let with = |entry: &str| original.replacen('{', &format!("{{{entry},"), 1);
+    let half = &original[..original.len() / 2];
+    for content in [
+        "",
+        "{not json",
+        half,
+        &format!("{original}}}"),
+        &with(r#""permissions": 5"#),
+        &with(r#""hooks": {}"#),
+        &with(r#""allowManagedHooksOnly": true"#),
+        &original.replace(r#""onFailure": "block""#, r#""onFailure": "allow""#),
+        &original.replace(r#""onFailure": "block""#, r#""onFailure": "Block""#),
+        &original.replace(r#""onFailure": "block","#, ""),
+        &original.replace(r#""timeout": 5"#, r#""timeout": 1"#),
+        &original.replace(r#""timeout": 5"#, r#""matcher": "Bash", "timeout": 5"#),
+    ] {
+        assert_ne!(*content, original);
+        load(content);
+        assert_refused(&project, "differs from the generated one");
+    }
+}
+
+/// Trust by hash is per user and is not checked here, so it cannot stand in for the managed file.
+#[test]
+fn preflight_refuses_codex_hooks_outside_the_managed_file() {
+    let mut project = Project::new(CODEX);
+    let dir = project.root.join("home/.codex");
+    fs::create_dir(&dir).unwrap();
+    let (manifest, content) = hook_guard::emit(CODEX, installed_bin(), &dir, None).unwrap();
+    project.manifest = manifest;
+    project.config = content.config_path;
+    assert_refused(&project, "/etc/codex/requirements.toml");
+
+    let project = Project::new(CODEX);
+    let original = fs::read_to_string(&project.config).unwrap();
+    let edited = original.replacen("onFailure = \"block\"\n", "", 1);
+    assert_ne!(edited, original);
+    Project::overwrite(&project.config, &edited);
+    let mut manifest = HookManifest::load(&project.manifest, &project.ws).unwrap();
+    manifest.config_sha256 = taintlock::lockfile::sha256_hex(edited.as_bytes());
+    Project::overwrite(
+        &project.manifest,
+        &serde_json::to_string(&manifest).unwrap(),
+    );
+    assert_refused(&project, "differs from the generated one");
+}
+
 #[test]
 fn preflight_refuses_a_missing_or_swapped_binary() {
     let mut project = Project::new(CLAUDE);
@@ -1458,6 +1693,32 @@ fn preflight_refuses_arguments_that_bypass_hooks() {
         &["--settings", &config],
     ] {
         assert!(with(extra).is_err(), "{extra:?}");
+    }
+    // Claude Code takes these for a prompt or for the value of another option, and starts
+    // without the hooks.
+    let swallowed = |before: &[&str]| {
+        let mut command = vec!["claude".to_string()];
+        command.extend(before.iter().map(|a| a.to_string()));
+        command.extend(["--settings".to_string(), config.clone()]);
+        project.preflight_command(&command)
+    };
+    for before in [
+        &[][..],
+        &["-p"],
+        &["--print"],
+        &["--model=fixture"],
+        &["--model", "fixture"],
+    ] {
+        swallowed(before).unwrap();
+    }
+    for before in [
+        &["--"][..],
+        &["--", "hello"],
+        &["-p", "--", "hello"],
+        &["--append-system-prompt"],
+        &["--model"],
+    ] {
+        assert!(swallowed(before).is_err(), "{before:?}");
     }
     assert!(project
         .preflight_command(&["claude".to_string()])
