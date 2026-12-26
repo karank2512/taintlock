@@ -181,11 +181,12 @@ A delivery to `supervisor_gated` goes through these steps:
 
 Tested against the real supervisor, each with no receipt: a call that ends just before the question,
 an untrusted read between the supervisor's decision and the receipt, a delivery whose text differs
-from what `PreToolUse` announced, a repeated `PreToolUse` with changed text, a second delivery for
-the same call, two open calls that could both be meant, and a question that differs in one field. An
-equivalent JSON encoding of the same decoded text is accepted. A read that arrives while the receipt
-is written is recorded after it. More changes at each point are tried against the small supervisor
-inside the test file.
+from what `PreToolUse` announced, a repeated `PreToolUse` with changed text, unpaired JSON UTF-16
+surrogates rejected with JSON-RPC `-32602` before either receiver path, a second delivery for the
+same call, two open calls that could both be meant, and a question that differs in one field. An
+equivalent JSON encoding (including a valid surrogate pair) of the same decoded text is accepted. A
+read that arrives while the receipt is written is recorded after it. More changes at each point are
+tried against the small supervisor inside the test file.
 
 So a CLI that ignores a hook's refusal still gets no receipt. The result keeps `event_ref`, taint
 revision, sequence number and entry hash of each audit record, and the comparison checks how they
@@ -223,16 +224,20 @@ Only these formats can pass: `.txt .md .log .csv .tsv .json .jsonl .ndjson .ledg
 other binary rejected. Within those formats, the scanner applies URL, HTML, base64, hex and Unicode
 decodings up to a bounded depth.
 
-**It does not read pixels or audio, so media is never passed.** Quarantine covers:
+**It does not read pixels or audio, so detected media is quarantined rather than passed.**
+Quarantine heuristics cover:
 
-* PNG, JPEG, GIF, WebP and other RIFF files, MP4, Matroska, PDF and common audio formats, by content.
-* Pictures written as text: SVG, PBM, PGM, PPM, PNM, PAM, PFM, XBM, XPM and PostScript, each by name
-  and by content, also inside archives.
-* Text, JSON or TOML strings that hold such a listed picture, or an encoded binary, embedded inside
-  other content. A Netpbm header counts when valid sizes and samples follow it, so "P1 incidents" in
-  a sentence does not. Base64 tokens (including short 8-to-15-character tokens after non-base64
-  delimiters or `=`) and hex tokens (from 12 hex digits on) are checked for embedded SVG and Netpbm
-  pictures when separated from adjacent encoding characters.
+* PNG, JPEG, GIF, WebP and other RIFF files, MP4, Matroska, PDF and common audio formats, by file
+  header sniffing and extension.
+* Pictures written as text: SVG, PBM, PGM, PPM, PNM, PAM, PFM, XBM, XPM and PostScript, by listed
+  extension and by header/tag pattern, also inside supported archives.
+* Text, and parsed JSON, JSONL, NDJSON, ledger and TOML scalar strings (checked individually before
+  flattening), that hold such a listed picture or an encoded binary. A Netpbm header in prose counts
+  when valid sizes and samples follow it, so "P1 incidents" in a sentence does not. Base64 tokens
+  (8-to-15-character short runs after non-base64 delimiters or `=`, and 16+ general runs) and hex
+  tokens (6-to-9-byte short runs and 10+ byte general runs on non-hex boundaries) are checked for
+  SVG and Netpbm headers. These are heuristic detectors over listed formats and token boundaries,
+  not proof that undetected or obfuscated media is absent.
 
 It still reads their raw strings and metadata, plus subtitles when `ffmpeg` is installed, and rejects
 on a match. A caller can supply a frame inspector, which then takes responsibility for that claim.
