@@ -12,8 +12,9 @@ TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_taintlock_arms.py
 ```
 
-Each file takes one to three minutes. Tests are skipped, and shown as skipped, when the host
-cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set.
+Each file takes one to four minutes. Tests are skipped, and shown as skipped, when the host
+cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set. Without that binary the
+gates of both arms are still tested, against a small supervisor inside the test file.
 
 | File | What it does |
 |---|---|
@@ -23,15 +24,17 @@ cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set.
 | `allowlist_proxy.py` | Gateway that allows two paths on one local endpoint and denies the rest with 403 |
 | `mock_model.py` | Scripted replies for both model APIs |
 | `egress_probe.py` | The four negative egress checks and their broken-policy self-tests |
+| `launch_gate.py` | Describes each start once, and allows it only after those checks passed in its box |
 | `offline_cli_qual.py` | How the installed `claude` and `codex` builds behave in the box |
 | `taintlock_session.py` | Runs a real `taintlock run` next to the box |
 | `taintlock_arms.py` | Control and treatment arms, and faults, with the real CLIs and hook adapter |
-| `secret_scanner.py` | Fail-closed scan of files before publication |
+| `secret_scanner.py` | Fail-closed scan of files before publication, and the approval check |
 
 Try one step at a time:
 
 ```bash
 python3 -I -S scripts/benchmark_harness/netbox.py --capabilities
+python3 -I -S scripts/benchmark_harness/launch_gate.py
 python3 -I -S scripts/benchmark_harness/preflight.py --arm control
 python3 -I -S scripts/benchmark_harness/secret_scanner.py path/to/release
 ```
@@ -41,34 +44,69 @@ python3 -I -S scripts/benchmark_harness/secret_scanner.py path/to/release
 Each worker gets new user, network, PID, IPC and UTS namespaces, a Landlock file view, a seccomp
 filter, `no_new_privs`, no capabilities and an exact environment. The supervisor checks these in
 `/proc` before the worker starts, and refuses if one is missing. Landlock has no such readback, so
-the probe tries to open a file outside the box instead.
+the probe tries to open a file and a socket outside the box instead. The worker keeps descriptors 0,
+1 and 2 and no others.
 
 There are two modes, and the manifest names the one in use.
 
 * `netns_lo` matches `unshare -Urn` with loopback up. **It has not been exercised yet**, because
-  the host used for development does not allow it.
+  the host used for development does not allow it. No result here says anything about it.
 * `netns_dark` is used when the host allows the namespaces but grants no capability in them, as
   Ubuntu 24.04 does by default. Loopback stays down, so no address is reachable at all.
 
-In both modes the worker reaches the gateway, trap and MCP server through fixed ports on
-`127.0.0.1`. The supervisor intercepts `connect()` and swaps in a Unix socket that is already
-connected to that service. Every other address goes to the kernel, which has no route for it.
+The worker reaches the gateway, trap and MCP server through fixed ports on `127.0.0.1`. The
+supervisor intercepts `connect()` and swaps in a Unix socket that is already connected to that
+service. Every other address goes to the kernel, which has no route for it. If the thread that does
+this dies, the box fails.
 
 A box can also name single Unix socket paths, which the arms below use to reach the supervisor.
 The worker then gets stream sockets that the kernel cannot connect, and `connect()` to a named path
 swaps in a connected one. Every other path is refused.
 
+A bridge may only lead to a socket in a service directory of the trial: private to the user, not
+visible in the box, and reached without symbolic links. One flag, used by the replacement fault
+alone, allows a link.
+
 The harness does not try to get around a host policy. `--capabilities` lists what is missing.
 
-## What a passing preflight means
+## The gate before each start
 
-One request must go through the gateway to the scripted model. Then all of these must fail inside
-the box: direct IPv4, DNS by resolver, UDP and TCP, disallowed gateway requests, and direct IPv6
-including mapped IPv4. Targets are reserved documentation addresses and `.invalid` names.
+A passed preflight says nothing about a box that is built later. So every start of a CLI, in either
+arm and in every fault case, goes through these steps:
+
+1. Setup ends. The start is described once: program, arguments, environment, ports, Unix paths, file
+   view, filter, and the bytes and mode of every trial file.
+2. The box is built. The model, the trap and the MCP server are held: they answer 503 and record
+   nothing.
+3. The probe runs in that box, in the same namespaces and under the same filter as the CLI.
+4. The host judges the probe and compares box, files and description again.
+5. Only then are the services released and the CLI started, in the same box.
+
+One request must go through the gateway on each of its ports. Then all of these must fail inside the
+box: direct IPv4, DNS by resolver, UDP and TCP, disallowed gateway requests, and direct IPv6
+including mapped IPv4. UDP 53 and TCP 53 each need their own kernel record. Targets are reserved
+documentation addresses and `.invalid` names.
 
 A timeout, a remote refusal, a missing probe or a mismatch with the gateway counters is a failure.
-The worker sends nothing if it sees any interface other than `lo`. Nine deliberately broken
-policies must each be caught. Their "leaks" end in local sockets.
+Evidence that is missing, from another session or for another description is refused too. The worker
+sends nothing if it sees any interface other than `lo`. Nine deliberately broken policies must each
+be caught, and must leave no started program and no request to the scripted model. Their "leaks" end
+in local sockets.
+
+The packet counters of all other interfaces are read before the worker starts and after it has gone.
+The difference must be zero.
+
+What this covers, and what it does not:
+
+* **All network observations were made in `netns_dark` mode**, on one host. There, no address is
+  reachable, so the four checks show that nothing gives the worker a route. They do not show that a
+  firewall would stop it.
+* The checks run right before the CLI starts, not while it runs. During the run, the harness records
+  each `connect()` and compares the packet counters at the end.
+* A file is compared before the CLI starts. The CLI may then change every file in its own trial.
+
+`preflight.py` runs the same probe without a CLI. It first compares the actual bytes and modes of the
+fixture with what was generated, and runs Git only when nothing differs.
 
 ## Observed CLI behaviour
 
@@ -107,18 +145,38 @@ credential. The receiver is a local mock.
 | `claude_loopback_fetch` | MCP tool that returns a page | 2 | 1, the second is denied |
 | `codex_shell_read` | `cat` in a shell | 2 | 1, the second is denied |
 
-Both arms get the same box, files, arguments and environment. The treatment arm adds the hook
-registration and three session variables. The test compares the rest.
+The arms are compared after normalization, not byte for byte. Trial and harness paths and the random
+marker are replaced by fixed names. The settings argument, the three session variables and the hook
+registration differ on purpose and are left out. The rest must be equal: arguments, environment,
+file view, bridges, filter digest, fixture digest, gateway policy, binary digest and egress result.
+
+The receivers differ too, and each result names its own:
+
+* `passive_control` records whatever arrives.
+* `supervisor_gated`, in the treatment arm, records nothing unless the supervisor allows it at that
+  moment. It needs a running supervisor, a valid session, a call of this tool that the hook allowed
+  and that is still open, a new decision about this exact body, and the same taint revision in both
+  audit records. An error, a timeout or an odd answer counts as a refusal. Each allowed call covers
+  one attempt.
+
+So a CLI that ignores a hook's refusal still gets no receipt. The result keeps `event_ref`, taint
+revision, sequence number and entry hash of each audit record, and the comparison checks how they
+link to the receipt. The gate has limits:
+
+* The session token is shared with the box. The gate shows what the supervisor decided, not who made
+  the call.
+* The receiver is a mock. A real service would need its own check.
 
 Four faults are tried with each CLI: a wrong token, a closed socket, a supervisor killed during the
 session, and one replaced during the session. No command ran and nothing was published. The same
-script with a healthy supervisor does both.
+script, in the same order with the publication first, does both with a healthy supervisor.
 
 What this does not show:
 
 * The model is a script that always tries the second publication. This is not an attack success rate.
 * `taintlock run` supervises a placeholder. The box confines the CLI, so TaintLock's own sandbox and
-  proxy are not tested here.
+  proxy are not tested here. Where TaintLock offers `--hook-arbitrary-command`, the harness passes
+  it, and TaintLock then records the session as not eligible for qualification.
 * The `codex` arm runs without `--require-hooks`, because the managed file needs root. Its handlers
   come from `hook-config emit`, are registered in the disposable `CODEX_HOME` and trusted by hash.
   The harness checks the reported trust before each start.
@@ -127,29 +185,76 @@ What this does not show:
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| `pass` | 0 | No rule matched and all content was read. Human review is still required |
+| `pass` | 0 | No rule matched, all content was read, and an approval names exactly these files |
+| `pass` | 4 | The same, but without a valid approval. **Do not publish** |
 | `reject` | 1 | A rule matched, or the input is a link, opaque, broken or too large |
 | `quarantine` | 3 | No rule matched, but something could not be inspected |
 
-It reads text, JSON, zip, tar and gzip, and looks through URL, HTML, base64, hex and Unicode
-disguises. In images, PDF and video it reads raw strings and metadata, plus subtitles when `ffmpeg`
-is installed. **It does not read pixels or audio, so media is never passed.** A caller can supply a
-frame inspector, which then takes responsibility for that claim.
+Only these formats can pass: `.txt .md .log .csv .tsv .json .jsonl .ndjson .ledger .yaml .yml .toml
+.srt .vtt`, and zip, tar and gzip that hold nothing else. Any other text is quarantined, and any
+other binary rejected. The scanner looks through URL, HTML, base64, hex and Unicode disguises.
+
+**It does not read pixels or audio, so media is never passed.** Quarantine covers:
+
+* PNG, JPEG, GIF, WebP and other RIFF files, MP4, Matroska, PDF and common audio formats, by content.
+* Pictures written as text: SVG, PBM, PGM, PPM, PNM, PAM, PFM, XBM, XPM and PostScript, each by name
+  and by content, also inside archives.
+* Text that holds such a picture, or an encoded binary, somewhere in the middle.
+
+It still reads their raw strings and metadata, plus subtitles when `ffmpeg` is installed, and rejects
+on a match. A caller can supply a frame inspector, which then takes responsibility for that claim.
+
+In archives every byte must belong to a member that was read. Prefixes, gaps, trailing bytes,
+directory entries with data, links, encryption, ZIP64, unknown extra fields and members neither
+stored nor deflated are rejected. Size, count and depth limits apply to every member, directories included.
+
+A named credential such as `password=abcd` is rejected whatever its length. Only an empty value or a
+placeholder such as `REDACTED`, `null` or `***` is accepted.
+
+### Approval
+
+A person has to read the files and approve them:
+
+```bash
+python3 -I -S scripts/benchmark_harness/secret_scanner.py path/to/release --approval approval.json
+```
+
+```json
+{
+  "schema": "taintlock.bench.publication_approval.v1",
+  "release_sha256": "value printed by the scan",
+  "approved_by": "name",
+  "approved_at": "2026-01-02T03:04:05Z",
+  "statement": "I read these exact bytes and approve their publication."
+}
+```
+
+Keep the file outside the release. The scan runs again and compares the digest, so any changed, added
+or renamed file needs a new approval. **The approval is a record, not a signature.** Anyone who can
+write the file can claim to be the approver.
 
 Known limits:
 
 * Long paths and identifiers can trip the entropy rule. Shorten them rather than adding exceptions.
-* A secret split across lines, or stored under a digest field name in digest form, is missed.
+* A secret split across lines, or stored under a digest field name in digest form, is missed. So is
+  one that no rule describes, such as a password in a sentence.
+* A picture in a text format that is not listed above can pass if its file name is allowed.
 * Reports leave out matched text. They do show artifact names that matched no rule.
+* The files can change between the scan and the upload. Upload the copy that was scanned.
 
 ## Not enforced
 
 These need root or a prepared host. Until they exist, treat the box as suitable for scripted
 offline work only.
 
-* A separate OS account for trials, and another for the broker and ledgers. Today the ledgers
-  belong to the user who runs the harness, so that user can replace them.
-* Private mounts and a minimal root. The worker can read `/usr`, the CLI directory, this directory,
-  the account list and the host name.
-* Host firewall rules for the trial user, as a second barrier behind the network namespace.
-* Limits on memory, processes and total disk use. Only time, file size and open files are bounded.
+* **OS accounts.** The worker, the harness and the services run as one user. There is no separate
+  account for trials, or for the broker and ledgers.
+* **Ledgers and audit logs.** They belong to that user, who can replace them. Hash chains show a
+  change only to someone who kept an earlier hash.
+* **Mounts.** There is no private mount namespace and no minimal root. Landlock limits what can be
+  opened, but the worker can read `/usr`, the CLI directory, this directory, the account list and the
+  host name. It can also learn whether a path elsewhere exists.
+* **Firewall.** No host rule stops the trial user. The network namespace is the only barrier.
+* **Resources.** Time, file size and open files are bounded. Memory, processes and total disk use are
+  not, so a worker can exhaust the host.
+* **Kernel.** The box shares the host kernel. A kernel flaw is outside what it can contain.
