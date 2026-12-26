@@ -22,7 +22,7 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   optional `git`, `gh` and `ssh` shims, output scrubbing, and Seatbelt or Landlock confinement.
 * `run --require-hooks`, `hook-config` and `hook-adapter` (experimental): vendor hooks for Claude
   Code and Codex that mark a session before a built-in tool runs and fail closed. Tested with
-  synthetic events only, not with a live client.
+  synthetic events, and offline with one build of each client and a scripted model.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.

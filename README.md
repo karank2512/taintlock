@@ -186,7 +186,7 @@ that is unknown, and the report says so. The Python
 | Claude Code, Codex CLI and other vendor clients | No live subscription or authenticated model completion is verified. `wrap --dry-run` checks the policy and launch prerequisites only. |
 | `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement. |
 | `auth_mode: api-key` | Exercised with fake keys in local fixtures only. |
-| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events and a stand-in for the vendor, never with a live Claude Code or Codex session. The vendor decides whether a hook runs. |
+| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. The vendor decides whether a hook runs. |
 | Vendor approval callbacks | No adapter ships here. They can fail open. |
 
 ## Limits to know before you rely on it

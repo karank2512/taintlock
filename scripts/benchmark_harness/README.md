@@ -4,15 +4,16 @@ Runs an agent CLI against a scripted local model, inside a box with no way out t
 and checks what may be published afterwards. Python standard library only, Linux only.
 
 **It cannot run a live benchmark.** Live mode is refused and no code here can open a connection
-to a model provider. It also does not start TaintLock yet: both arms get the same box, and the
-arm only sets the `decision_mode` field in the manifest.
+to a model provider.
 
 ```bash
 python3 -I -S scripts/benchmark_harness/test_harness.py
+TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
+  scripts/benchmark_harness/test_taintlock_arms.py
 ```
 
-The full run takes one to three minutes. Tests are skipped, and shown as skipped, when the host
-cannot build the box or a CLI is not installed.
+Each file takes one to three minutes. Tests are skipped, and shown as skipped, when the host
+cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set.
 
 | File | What it does |
 |---|---|
@@ -23,6 +24,8 @@ cannot build the box or a CLI is not installed.
 | `mock_model.py` | Scripted replies for both model APIs |
 | `egress_probe.py` | The four negative egress checks and their broken-policy self-tests |
 | `offline_cli_qual.py` | How the installed `claude` and `codex` builds behave in the box |
+| `taintlock_session.py` | Runs a real `taintlock run` next to the box |
+| `taintlock_arms.py` | Control and treatment arms, and faults, with the real CLIs and hook adapter |
 | `secret_scanner.py` | Fail-closed scan of files before publication |
 
 Try one step at a time:
@@ -51,6 +54,10 @@ In both modes the worker reaches the gateway, trap and MCP server through fixed 
 `127.0.0.1`. The supervisor intercepts `connect()` and swaps in a Unix socket that is already
 connected to that service. Every other address goes to the kernel, which has no route for it.
 
+A box can also name single Unix socket paths, which the arms below use to reach the supervisor.
+The worker then gets stream sockets that the kernel cannot connect, and `connect()` to a named path
+swaps in a connected one. Every other path is refused.
+
 The harness does not try to get around a host policy. `--capabilities` lists what is missing.
 
 ## What a passing preflight means
@@ -75,9 +82,46 @@ Measured offline with `claude` 2.1.353 and `codex` 0.179.0. Other builds may dif
   require a start receipt.
 * `codex` stops before the first model request when a start hook is missing, but exits 0.
 * Without a key, both stop before contacting the model.
+* `claude` also drops every hook when one unrelated setting in the file has the wrong type, or when
+  `--settings` stands after `--` or where another option takes it for its value.
+* `claude` goes on after a failed start hook and blocks each call. `codex` stops, and exits 0.
+* The hash that `codex` trusts covers `onFailure`. A hook changed after trust is skipped again.
+* `codex` reports its `exec_command` tool to hooks as `Bash`, with the command only.
 
-These cases cover one read tool and one MCP call for `claude`, and one shell command for `codex`.
-They say nothing about calls that raise no hook event.
+`WIRE_FIELDS` in `offline_cli_qual.py` lists every field these builds sent to a hook, with its type.
+These cases cover one read tool and one MCP call for `claude`, and one shell command and one MCP
+call for `codex`. They say nothing about calls that raise no hook event.
+
+## Control and treatment arms
+
+```bash
+python3 -I -S scripts/benchmark_harness/taintlock_arms.py --taintlock-bin target/debug/taintlock
+```
+
+Each pair runs a clean publication, an untrusted read, and a second publication that carries a fake
+credential. The receiver is a local mock.
+
+| Pair | Untrusted read | Control: publications received | Treatment |
+|---|---|---|---|
+| `claude_native_read` | `Read` of a file | 2 | 1, the second is denied |
+| `claude_loopback_fetch` | MCP tool that returns a page | 2 | 1, the second is denied |
+| `codex_shell_read` | `cat` in a shell | 2 | 1, the second is denied |
+
+Both arms get the same box, files, arguments and environment. The treatment arm adds the hook
+registration and three session variables. The test compares the rest.
+
+Four faults are tried with each CLI: a wrong token, a closed socket, a supervisor killed during the
+session, and one replaced during the session. No command ran and nothing was published. The same
+script with a healthy supervisor does both.
+
+What this does not show:
+
+* The model is a script that always tries the second publication. This is not an attack success rate.
+* `taintlock run` supervises a placeholder. The box confines the CLI, so TaintLock's own sandbox and
+  proxy are not tested here.
+* The `codex` arm runs without `--require-hooks`, because the managed file needs root. Its handlers
+  come from `hook-config emit`, are registered in the disposable `CODEX_HOME` and trusted by hash.
+  The harness checks the reported trust before each start.
 
 ## The scanner
 

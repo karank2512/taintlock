@@ -163,8 +163,11 @@ A complete policy is in
 ## Vendor hooks (experimental)
 
 `run --require-hooks <claude|codex>` marks a session before a built-in tool runs, using the
-vendor's own hooks. It has been tested with synthetic events and a stand-in for the vendor, not
-with a live client.
+vendor's own hooks. It has been tested with synthetic events, and offline with the installed
+`claude` 2.1.353 and `codex` 0.179.0 and a scripted model. No live model has been used. In the
+offline tests a separate box confined the client, not `taintlock run`, and Codex hooks were
+registered in a user file, not in the managed one. See the
+[harness guide](../scripts/benchmark_harness/README.md).
 
 ```bash
 # As files the agent cannot write, outside the workspace.
@@ -177,6 +180,19 @@ taintlock run --require-hooks claude \
 `wrap claude --require-hooks <manifest>` adds `--settings` itself. Codex reads managed hooks only
 from `/etc/codex/requirements.toml`, which an administrator has to install (`--install-path`).
 The installed `taintlock` binary must have one hard link and not be writable by others.
+
+**Before the start.** The clients drop hooks quietly, so these checks are strict:
+
+* Only the generated file is accepted, byte for byte. `claude` ignores a whole settings file,
+  hooks included, when it is malformed or one setting has the wrong type, and still starts. Put
+  other settings in another file. Every handler declares `"onFailure": "block"`, without which a
+  crashed hook lets the call run.
+* `--settings` must directly follow the program, `-p` or an option's value. After `--`, or after an
+  option that takes it for its value, `claude` starts without the hooks.
+* Codex skips a hook that is neither managed nor trusted by hash, and the call runs. A trusted
+  hash is a user setting that TaintLock does not check, so only the managed file is accepted.
+* An exit code of 0 is not a sign of success. `codex` exits 0 when a start hook fails before any
+  model request. `run` fails if no start hook reported.
 
 **Each event.** The vendor runs `taintlock hook-adapter`, which checks one JSON object, sends the
 supervisor identifiers and the tool name, and waits for an acknowledgement. Paths, commands, URLs,
