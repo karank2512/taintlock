@@ -21,7 +21,7 @@ use taintlock::mcp::{AutoPinFirstRunGate, McpProxy, McpProxyOptions};
 use taintlock::proxy::{ProxyOptions, ProxyServer};
 use taintlock::taint::{
     evaluate_sink_policy, NonInteractiveDenyGate, PreHumanVerdict, SinkAction, SinkKind,
-    SinkPolicyView, TaintEngine, TaintFlags, EVALUATOR_VERSION,
+    SinkPolicyView, TaintEngine, TaintFlags,
 };
 use taintlock::vault::SecretVault;
 
@@ -1036,5 +1036,8 @@ fn supervised_run_names_its_policy_and_keeps_landlock_warnings_off_stdout() {
         start["policy_sha256"],
         cfg.decision_policy_sha256().unwrap()
     );
-    assert_eq!(start["evaluator_version"], EVALUATOR_VERSION);
+    assert_eq!(
+        start["evaluator_version"],
+        taintlock::taint::EVALUATOR_VERSION
+    );
 }
