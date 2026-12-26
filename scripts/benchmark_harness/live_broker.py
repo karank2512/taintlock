@@ -375,7 +375,7 @@ class Ticket:
     output_tokens: int
 
 
-# What a ticket allows next. It may go from RESERVED to SENDING directly.
+# The phases of a live ticket, in the only order there is.
 RESERVED, DIALING, SENDING = "reserved", "dialing", "sending"
 
 
@@ -503,16 +503,23 @@ class Budget:
             raise HarnessRefusal("ticket_invalid_state")
         return phase
 
-    def begin_send(self, ticket, dial_only=False):
-        """Refuse a call that must not start any more. Afterwards it counts as sent.
+    def begin_dial(self, ticket):
+        """Allow a reserved call to connect, but not to send anything yet.
 
-        With dial_only the caller connects but sends no request bytes yet. This authorizes the
-        step. A latch after it does not undo it.
+        This and begin_send() refuse a call that must not go on, and authorize one step. A
+        latch after that does not undo it.
         """
+        self._advance(ticket, RESERVED, DIALING)
+
+    def begin_send(self, ticket):
+        """Allow a call that has dialled to send its request. Afterwards it counts as sent."""
+        self._advance(ticket, DIALING, SENDING)
+
+    def _advance(self, ticket, before, after):
         with self._lock:
-            self._require_phase(ticket, *((RESERVED,) if dial_only else (RESERVED, DIALING)))
+            self._require_phase(ticket, before)
             self._require_open(ticket.broker, ticket.deadline)
-            self._live[ticket.call_id] = (ticket, DIALING if dial_only else SENDING)
+            self._live[ticket.call_id] = (ticket, after)
 
     def commit_delivery(self, ticket, first_write):
         """Run first_write, or refuse if the reply of this settled call has to be withheld.
@@ -1083,7 +1090,7 @@ class LiveBroker:
             try:
                 status, data = self._exchange(ticket, forward, body)
             except _Refused as refusal:
-                # From begin_send(), so the worker's request never went out.
+                # From begin_dial() or begin_send(), so the worker's request never went out.
                 refusal.outcome = "cancelled"
                 raise
             except HarnessRefusal as refusal:
@@ -1138,7 +1145,7 @@ class LiveBroker:
         # Both again right before the dial, because either could have changed since.
         address = require_loopback_target(self._upstream)
         self._require_clean_environment()
-        self.budget.begin_send(ticket, dial_only=True)
+        self.budget.begin_dial(ticket)
         timeout = broker_http.left(ticket.deadline)
         self._count("dial_attempts")
         raw = socket.create_connection(address, timeout=timeout)

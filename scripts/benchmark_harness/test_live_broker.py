@@ -1526,6 +1526,7 @@ class CapTests(BrokerCase):
         self.assertEqual(refusal(41, 1), "input_over_headroom")
         self.assertEqual(refusal(1, 5), "output_over_headroom")
         self.assertEqual(refusal(37, 3), "total_over_headroom")
+        budget.begin_dial(ticket)
         budget.begin_send(ticket)
         budget.settle(ticket, {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
         budget.abandon(budget.reserve(99, 4))
@@ -1830,7 +1831,7 @@ class CapTests(BrokerCase):
         budget = live_broker.Budget(CAPS)
         usage = live_broker.read_usage("claude", {"usage": USAGE})
         ticket = budget.reserve(3, 2)
-        budget.begin_send(ticket, dial_only=True)
+        budget.begin_dial(ticket)
         budget.begin_send(ticket)
         self.assertEqual(budget.settle(ticket, usage)[1], True)
         self.assert_not_a_live_ticket(budget, ticket)
@@ -1841,27 +1842,49 @@ class CapTests(BrokerCase):
         self.assertEqual(set(budget._reserved.values()), {0})
         # Once bytes may have been sent, an end without usage latches.
         ticket = budget.reserve(3, 2)
+        budget.begin_dial(ticket)
         budget.begin_send(ticket)
         budget.abandon(ticket)
         self.assertEqual(budget.snapshot()["latched"], "usage_unknown")
         self.assert_not_a_live_ticket(budget, ticket)
 
+    @staticmethod
+    def state(budget):
+        return (budget.snapshot(), dict(budget._reserved), dict(budget._live),
+                dict(budget._settled))
+
+    def test_a_call_cannot_send_before_it_has_dialled(self):
+        budget = live_broker.Budget(CAPS)
+        usage = live_broker.read_usage("claude", {"usage": USAGE})
+        ticket = budget.reserve(3, 2)
+        before = self.state(budget)
+        self.assertEqual(before[1:3], (
+            {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            {ticket.call_id: (ticket, live_broker.RESERVED)}))
+        for step in (lambda: budget.begin_send(ticket), lambda: budget.settle(ticket, usage)):
+            with self.assertRaises(HarnessRefusal) as caught:
+                step()
+            self.assertEqual(caught.exception.codes, ["ticket_invalid_state"])
+            self.assertEqual(self.state(budget), before)
+        # The refused steps took nothing away from the right ones.
+        budget.begin_dial(ticket)
+        self.assertEqual(budget._live[ticket.call_id], (ticket, live_broker.DIALING))
+        budget.begin_send(ticket)
+        self.assertEqual(budget._live[ticket.call_id], (ticket, live_broker.SENDING))
+        self.assertEqual(budget._reserved, before[1])
+        self.assertEqual(budget.settle(ticket, usage), (usage, True))
+
     def assert_not_a_live_ticket(self, budget, ticket):
         """No step takes this ticket, and trying changes nothing."""
-        def state():
-            return (budget.snapshot(), dict(budget._reserved), dict(budget._live),
-                    dict(budget._settled))
-
-        before = state()
+        before = self.state(budget)
         usage = live_broker.read_usage("claude", {"usage": USAGE})
-        for step in (lambda: budget.begin_send(ticket),
-                     lambda: budget.begin_send(ticket, dial_only=True),
+        for step in (lambda: budget.begin_dial(ticket), lambda: budget.begin_send(ticket),
                      lambda: budget.settle(ticket, usage), lambda: budget.abandon(ticket),
                      lambda: budget.abandon(ticket, "usage_unknown")):
             self.assertEqual(codes_of(step), ["ticket_invalid_state"])
-            self.assertEqual(state(), before)
+            self.assertEqual(self.state(budget), before)
         budget.abandon(ticket, "usage_unknown", unless_ended=True)
-        self.assertEqual(state(), before)
+        self.assertEqual(self.state(budget), before)
 
     def test_only_the_issued_ticket_moves_a_call(self):
         budget = live_broker.Budget(CAPS)
@@ -1874,14 +1897,13 @@ class CapTests(BrokerCase):
             self.assert_not_a_live_ticket(budget, wrong)
         # Each step once and in order.
         self.assertEqual(codes_of(budget.settle, ticket, usage), ["ticket_invalid_state"])
-        budget.begin_send(ticket, dial_only=True)
-        for step in (lambda: budget.begin_send(ticket, dial_only=True),
+        budget.begin_dial(ticket)
+        for step in (lambda: budget.begin_dial(ticket),
                      lambda: budget.settle(ticket, usage)):
             self.assertEqual(codes_of(step), ["ticket_invalid_state"])
         budget.begin_send(ticket)
-        for dial_only in (True, False):
-            self.assertEqual(codes_of(budget.begin_send, ticket, dial_only),
-                             ["ticket_invalid_state"])
+        for step in (budget.begin_dial, budget.begin_send):
+            self.assertEqual(codes_of(step, ticket), ["ticket_invalid_state"])
         for wrong in (None, {}, {**usage, "input_tokens": -1}, {**usage, "total_tokens": True},
                       {**usage, "calls": 1}, {"input_tokens": 1}):
             self.assertEqual(codes_of(budget.settle, ticket, wrong), ["usage_invalid"])
@@ -2337,6 +2359,7 @@ class OrderTests(BrokerCase):
         for name in ("latch", "close_broker"):
             budget = live_broker.Budget(CAPS)
             ticket = budget.reserve(3, 2)
+            budget.begin_dial(ticket)
             budget.begin_send(ticket)
             budget.settle(ticket, live_broker.read_usage("claude", {"usage": USAGE}))
             other = threading.Thread(target=getattr(budget, name), args=(1,))
@@ -2353,18 +2376,18 @@ class OrderTests(BrokerCase):
     def test_a_latch_after_the_authorization_does_not_undo_it(self):
         # Allowed to dial: the connection is made, and nothing is sent. Allowed to send: the
         # request goes out, is paid for, and its reply is withheld.
-        for dial_only, requests, outcome in ((True, 0, "cancelled"), (False, 1, "withheld")):
-            with self.subTest(dial_only=dial_only):
+        for step, requests, outcome in (("begin_dial", 0, "cancelled"),
+                                        ("begin_send", 1, "withheld")):
+            with self.subTest(step=step):
                 upstream = self.upstream()
                 broker = self.broker(upstream)
-                begin = broker.budget.begin_send
+                begin = getattr(broker.budget, step)
 
-                def latch_after(ticket, **options):
-                    begin(ticket, **options)
-                    if options.get("dial_only", False) is dial_only:
-                        broker.budget.latch("usage_unknown")
+                def latch_after(ticket):
+                    begin(ticket)
+                    broker.budget.latch("usage_unknown")
 
-                with mock.patch.object(broker.budget, "begin_send", latch_after):
+                with mock.patch.object(broker.budget, step, latch_after):
                     self.assertEqual(self.call(broker), self.cancelled("budget_latched"))
                 self.assertEqual((self.outcomes(broker), broker.snapshot()["dial_attempts"]),
                                  ({outcome: 1}, 1))
