@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import allowlist_proxy as gateway  # noqa: E402
+import broker_requests  # noqa: E402
 import common  # noqa: E402
 import fixture_gen  # noqa: E402
 import live_broker  # noqa: E402
@@ -48,6 +49,19 @@ CAPS = BudgetCaps(
     request_timeout_seconds=10,
 )
 USAGE = {"input_tokens": 3, "output_tokens": 2}
+BODIES = {
+    "claude": {"model": "claude-haiku-5-5", "max_tokens": 16,
+               "messages": [{"role": "user", "content": "hello"}]},
+    "codex": {"model": "gpt-6-luna", "max_output_tokens": 16, "store": False,
+              "input": "hello"},
+}
+DROP = object()
+
+
+def body_for(vendor, **changes):
+    """A valid request body with some fields replaced, or removed with DROP."""
+    fields = {**BODIES[vendor], **changes}
+    return json.dumps({k: v for k, v in fields.items() if v is not DROP}).encode()
 
 
 def codes_of(call, *arguments, **options):
@@ -173,8 +187,24 @@ def ok(usage=USAGE, **fields):
     return 200, {}, json.dumps(dict(fields, usage=usage)).encode()
 
 
+def load_secret(folder, key):
+    """Write a key the way an operator has to, and load it."""
+    path = os.path.join(folder, "key-" + secrets.token_hex(4))
+    with open(path, "xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(key)
+    return BrokerSecret.load(path)
+
+
 class BrokerCase(unittest.TestCase):
     def setUp(self):
+        # The shell that runs the tests may have a proxy or a CA file configured.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in list(os.environ):
+            if name.upper() in live_broker.PROXY_VARIABLES or name.upper().endswith("_PROXY"):
+                del os.environ[name]
         folder = tempfile.TemporaryDirectory(prefix="tlbroker-")
         self.addCleanup(folder.cleanup)
         self.folder = folder.name
@@ -203,17 +233,19 @@ class BrokerCase(unittest.TestCase):
 
     def broker(self, upstream=None, vendor="claude", limits=CAPS, **options):
         options.setdefault("local_tls_upstream", upstream.address if upstream else None)
-        options.setdefault("environment", {})
         options.setdefault("ca_file", TRUSTED.ca)
-        broker = LiveBroker(vendor, BrokerSecret(self.key.encode()), limits,
+        broker = LiveBroker(vendor, load_secret(self.folder, self.key.encode()), limits,
                             ledger=self.new_ledger(), **options)
         self.addCleanup(broker.close)
         return broker
 
-    def call(self, broker, body=b"{}", method="POST", target=None, headers=None):
-        """One worker request. Returns the status and the parsed reply."""
+    def call(self, broker, body=None, method="POST", target=None, headers=None):
+        """One worker request. Returns the status and the parsed reply.
+
+        body holds raw bytes, or changes to a valid request.
+        """
         if not isinstance(body, bytes):
-            body = json.dumps(body).encode()
+            body = body_for(broker.vendor, **(body or {}))
         status, reply_headers, reply = common.http_call(
             broker.endpoint, method, target or PATHS[broker.vendor],
             {"Host": HOSTS[broker.vendor], **(headers or {})}, body)
@@ -226,7 +258,49 @@ class BrokerCase(unittest.TestCase):
         self.assertEqual(self.call(broker, **options),
                          (status, {"error": {"type": kind, "reason": reason}}))
 
+    def raw(self, broker, data, end=False):
+        """Send bytes as they are and return everything that comes back."""
+        with common.dial(broker.endpoint) as sock:
+            sock.sendall(data)
+            if end:
+                sock.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := sock.recv(4096):
+                reply += chunk
+        return reply
+
+    def head(self, broker, *lines, length=None):
+        """The head of a valid request, with more header lines."""
+        start = ["POST %s HTTP/1.1" % PATHS[broker.vendor], "Host: " + HOSTS[broker.vendor]]
+        if length is not None:
+            start.append("Content-Length: %d" % length)
+        return "\r\n".join([*start, *lines, "", ""]).encode("latin-1")
+
+    def counts(self, broker):
+        """The counters after every handler has finished."""
+        self.assertTrue(broker.wait_idle(10))
+        return broker.snapshot()
+
+    def events(self, broker):
+        """Kind, call and reason of each ledger entry after the start."""
+        self.assertTrue(broker.wait_idle(10))
+        return [(e["kind"], e["fields"]["call_id"], e["fields"].get("reason"))
+                for e in broker.ledger.entries()[1:]]
+
+    def fail_ledger(self, broker, *kinds, error=OSError):
+        """Make the ledger fail once for each of these kinds."""
+        append, left = broker.ledger.append, list(kinds)
+
+        def failing(kind, **fields):
+            if kind in left:
+                left.remove(kind)
+                raise error
+            return append(kind, **fields)
+
+        return mock.patch.object(broker.ledger, "append", failing)
+
     def assert_ledger_is_clean(self, broker, *texts):
+        self.assertTrue(broker.wait_idle(10))
         with open(broker.ledger.path, encoding="ascii") as handle:
             recorded = handle.read()
         for text in (self.key, common.LOCAL_PLACEHOLDER_KEY, *texts):
@@ -303,7 +377,22 @@ class LockTests(BrokerCase):
         broker._upstream = ("192.0.2.1", 443)
         with mock.patch.object(socket, "create_connection", side_effect=AssertionError):
             self.refused(broker, 403, "policy", "live_mode_locked")
-        self.assertEqual(broker.snapshot()["upstream_dials"], 0)
+        self.assertEqual(self.counts(broker)["dial_attempts"], 0)
+
+    def test_a_target_changed_after_the_reservation_is_not_dialled(self):
+        broker = self.broker(self.upstream())
+        reserve = broker.budget.reserve
+
+        def change(*arguments):
+            broker._upstream = ("192.0.2.1", 443)
+            return reserve(*arguments)
+
+        with mock.patch.object(broker.budget, "reserve", change), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError):
+            self.refused(broker, 403, "policy", "live_mode_locked")
+        seen = self.counts(broker)
+        self.assertEqual((seen["admitted"], seen["cancelled"], seen["denied"],
+                          seen["dial_attempts"]), (1, 1, 0, 0))
 
     def test_an_old_ca_is_refused_so_a_relay_to_a_provider_cannot_verify(self):
         later = time.time() + live_broker.TEST_CA_MAX_AGE + 60
@@ -362,7 +451,9 @@ class TlsTests(BrokerCase):
         upstream = self.upstream(vendor=vendor, **options)
         broker = self.broker(upstream, vendor)
         self.refused(broker, 502, "upstream_error", reason)
-        self.assertEqual((upstream.requests, broker.snapshot()["upstream_dials"]), ([], 1))
+        seen = self.counts(broker)
+        self.assertEqual((upstream.requests, seen["dial_attempts"], seen["upstream_errors"]),
+                         ([], 1, 1))
         self.assertEqual(upstream.dials, 1)
         self.assert_ledger_is_clean(broker)
         # Nothing was sent, so this costs a call but does not end the session.
@@ -408,12 +499,42 @@ class TlsTests(BrokerCase):
         # That server works for an old client, so the refusal is about the version.
         self.refuses("tls_failure", context=server)
 
-    def test_no_common_cipher_is_refused(self):
-        server = server_context(CERTIFICATES["claude"])
-        server.maximum_version = ssl.TLSVersion.TLSv1_2
-        # The certificate has an EC key, so no RSA suite can be used.
-        server.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384")
-        self.refuses("tls_failure", context=server)
+    def test_only_forward_secret_aead_suites_are_offered(self):
+        offered = {c["name"]: c for c in live_broker.tls_context(TRUSTED.ca).get_ciphers()}
+        old = {name for name, c in offered.items() if c["protocol"] != "TLSv1.3"}
+        self.assertEqual(old, set(live_broker.TLS12_CIPHERS))
+        self.assertTrue(all(c["aead"] for c in offered.values()))
+
+        def server(cipher):
+            context = server_context(CERTIFICATES["claude"])
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+            context.set_ciphers(cipher)
+            return context
+
+        used = []
+
+        def reply(handler):
+            used.append((handler.connection.version(), handler.connection.cipher()[0]))
+            handler.reply(200, ok()[2])
+
+        for cipher in ("ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305"):
+            broker = self.broker(self.upstream(reply, context=server(cipher)))
+            self.assertEqual(self.call(broker)[0], 200)
+            self.assertEqual(used.pop(), ("TLSv1.2", cipher))
+        self.assertEqual(self.call(self.broker(self.upstream(reply)))[0], 200)
+        self.assertEqual(used.pop()[0], "TLSv1.3")
+
+        # These servers have a certificate the broker trusts, so only the suite is at fault.
+        for cipher in ("ECDHE-ECDSA-AES128-SHA", "ECDHE-ECDSA-AES256-SHA384"):
+            with self.subTest(cipher=cipher):
+                legacy = server(cipher + ":@SECLEVEL=0")
+                control = ssl.create_default_context(cafile=TRUSTED.ca)
+                control.set_ciphers(cipher + ":@SECLEVEL=0")
+                upstream = self.upstream(context=legacy)
+                with socket.create_connection(upstream.address, 10) as raw, \
+                        control.wrap_socket(raw, server_hostname=HOSTS["claude"]) as tls:
+                    self.assertEqual(tls.cipher()[0], cipher)
+                self.refuses("tls_failure", context=legacy)
 
     def test_ca_bundle_must_be_a_good_regular_file(self):
         with open(TRUSTED.ca, "rb") as handle:
@@ -424,6 +545,15 @@ class TlsTests(BrokerCase):
         os.mkfifo(fifo, 0o600)
         with open(TRUSTED.issue("api.anthropic.com")[0], "rb") as handle:
             leaf = handle.read()
+        self.write("good.pem", good)
+        linked = self.folder + "-link"
+        os.symlink(self.folder, linked)
+        self.addCleanup(os.unlink, linked)
+        for name, mode in (("inner", 0o755), ("shared", 0o777)):
+            os.mkdir(os.path.join(self.folder, name))
+            os.chmod(os.path.join(self.folder, name), mode)
+            self.write(name + "/good.pem", good)
+        shared = os.path.join(self.folder, "shared")
         for path, code in (
             (link, "ca_bundle_unreadable"),
             (os.path.join(self.folder, "missing.pem"), "ca_bundle_unreadable"),
@@ -438,6 +568,11 @@ class TlsTests(BrokerCase):
             (self.write("leaf.pem", leaf), "ca_bundle_invalid"),
             (self.write("mixed.pem", good + leaf), "ca_bundle_invalid"),
             (self.write("shared.pem", good, 0o666), "ca_bundle_writable_by_others"),
+            (self.write("group.pem", good, 0o620), "ca_bundle_writable_by_others"),
+            (self.write("other.pem", good, 0o602), "ca_bundle_writable_by_others"),
+            (os.path.join(linked, "good.pem"), "ca_bundle_unreadable"),
+            (os.path.join(linked, "inner", "good.pem"), "ca_bundle_unreadable"),
+            (os.path.join(shared, "good.pem"), "ca_bundle_writable_by_others"),
         ):
             with self.subTest(path=path):
                 if code == "ca_bundle_unreadable" and os.geteuid() == 0:
@@ -459,14 +594,16 @@ class RequestPolicyTests(BrokerCase):
         for reason, options in cases:
             with self.subTest(vendor=vendor, reason=reason, options=options):
                 self.refused(broker, 403, "policy", reason, **options)
-        snapshot = broker.snapshot()
-        self.assertEqual((upstream.dials, snapshot["upstream_dials"]), (0, 0))
-        self.assertEqual((snapshot["denied"], snapshot["allowed"]), (len(cases), 0))
+        snapshot = self.counts(broker)
+        self.assertEqual((upstream.dials, snapshot["dial_attempts"]), (0, 0))
+        self.assertEqual((snapshot["denied"], snapshot["admitted"]), (len(cases), 0))
         # A denied request takes nothing from the budget.
         self.assertEqual(snapshot["budget"]["calls"], 0)
         entries = self.assert_ledger_is_clean(broker, "worker-chosen", "blocked.invalid")
         self.assertEqual([e["fields"]["reason"] for e in entries[1:]],
                          [reason for reason, _ in cases])
+        self.assertEqual([e["fields"]["call_id"] for e in entries[1:]],
+                         list(range(1, len(cases) + 1)))
         self.assertEqual(self.call(broker)[0], 200)
 
     def test_method_host_path_and_query(self):
@@ -485,36 +622,34 @@ class RequestPolicyTests(BrokerCase):
                 ("query_not_allowed", dict(target=path + "?worker-chosen=1")),
                 ("connect_tunnel", dict(method="CONNECT", target=host + ":443")),
                 ("connect_tunnel", dict(method="CONNECT", target="blocked.invalid:443")),
-                ("bad_authority", dict(target="*")),
-                ("host_not_allowed", dict(target="https://blocked.invalid" + path)),
-                ("host_not_allowed", dict(target="https://%s%s" % (HOSTS[other], path))),
-                ("host_not_allowed", dict(target="https://%s:8443%s" % (host, path))),
-                ("host_not_allowed", dict(target="http://%s%s" % (host, path))),
-                ("scheme_not_allowed", dict(target="http://%s:443%s" % (host, path))),
-                ("bad_authority", dict(target="https://user@%s%s" % (host, path))),
-                ("bad_authority", dict(target="https://%s%s#a" % (host, path))),
-                ("bad_authority", dict(target="https://[%s" % path)),
-                ("host_header_mismatch", dict(target="https://%s%s" % (host, path),
-                                              headers={"Host": "blocked.invalid"})),
+                ("query_not_allowed", dict(target=path + "?")),
+                *(("target_form_refused", dict(target=target)) for target in (
+                    "*", host, "https://%s%s" % (host, path), "https://%s:443%s" % (host, path),
+                    "HTTPS://%s%s" % (host, path), "http://%s%s" % (host, path),
+                    "http://%s:443%s" % (host, path), "https://%s%s#a" % (host, path),
+                    "https://user@%s%s" % (host, path), "https://blocked.invalid" + path,
+                    "https://%s%s" % (HOSTS[other], path), "https://[" + path)),
                 ("host_not_allowed", dict(headers={"Host": "blocked.invalid"})),
                 ("host_not_allowed", dict(headers={"Host": HOSTS[other]})),
                 ("host_not_allowed", dict(headers={"Host": "127.0.0.1"})),
                 ("host_not_allowed", dict(headers={"Host": host + ":80"})),
                 ("bad_authority", dict(headers={"Host": ""})),
-                ("blocked_host", dict(target="https://github.com" + path)),
+                ("bad_authority", dict(headers={"Host": "https://" + host})),
+                ("blocked_host", dict(headers={"Host": "github.com"})),
+                *(("host_not_literal", dict(headers={"Host": name})) for name in (
+                    host + ".", host + "...", host + ":00443", host + ".:443", host.upper())),
             ]
             self.denied_before_dial(vendor, cases)
 
     def test_head_is_refused_without_a_body(self):
         broker = self.broker(self.upstream())
         self.assertEqual(self.call(broker, method="HEAD"), (403, {}))
-        self.assertEqual(broker.snapshot()["reasons"], {"method_not_allowed": 1})
+        self.assertEqual(self.counts(broker)["reasons"], {"method_not_allowed": 1})
 
-    def test_the_matching_absolute_form_is_accepted(self):
-        broker = self.broker(self.upstream())
-        for target in ("https://api.anthropic.com/v1/messages",
-                       "https://api.anthropic.com:443/v1/messages"):
-            self.assertEqual(self.call(broker, target=target)[0], 200)
+    def test_the_port_may_be_named_in_the_host_header(self):
+        for vendor, host in HOSTS.items():
+            broker = self.broker(self.upstream(vendor=vendor), vendor)
+            self.assertEqual(self.call(broker, headers={"Host": host + ":443"})[0], 200)
 
     def test_headers(self):
         cases = [
@@ -529,7 +664,9 @@ class RequestPolicyTests(BrokerCase):
             ("proxy_header", {"Proxy-Connection": "keep-alive"}),
             ("encoded_body", {"Content-Encoding": "gzip"}),
             ("content_type_refused", {"Content-Type": "text/plain"}),
-            ("header_value_refused", {"Accept": "a\r\n folded"}),
+            *(("accept_refused", {"Accept": value}) for value in (
+                "text/event-stream", "*/*", "application/json, text/event-stream",
+                "application/json;q=1", "Application/JSON")),
             ("header_value_refused", {"Accept": "a\tb"}),
             ("header_value_refused", {"Accept": "x" * 2000}),
             ("header_value_refused", {"Accept": "caf\xe9"}),
@@ -538,10 +675,16 @@ class RequestPolicyTests(BrokerCase):
             self.denied_before_dial(vendor, [(r, dict(headers=h)) for r, h in cases])
 
     def test_bodies(self):
+        def raw(field):
+            """A valid body, except for one field that json.dumps() would not write."""
+            return lambda vendor: body_for(vendor)[:-1] + b", " + field + b"}"
+
         cases = [
             ("body_not_strict_json", body) for body in (
-                b"", b"[]", b"1", b"{", b'{"a":1,"a":2}', b'{"a":NaN}', b'{"a":Infinity}',
-                b'{"a":-Infinity}', b"\xff", b'{"a":' + b"[" * 30000 + b"]" * 30000 + b"}")
+                b"", b"[]", b"1", b"{", b"\xff",
+                *map(raw, (b'"a":1,"a":2', b'"a":NaN', b'"a":Infinity', b'"a":-Infinity',
+                           b'"a":1e999', b'"a":-1e999', b'"a":[{"b":[1e400]}]',
+                           b'"a":' + b"[" * 30000 + b"]" * 30000)))
         ] + [
             ("web_tool_declared", {"tools": [{"type": "web_search_20250305"}]}),
             ("web_tool_declared", {"tools": [{"type": "web_fetch_20250910"}]}),
@@ -550,51 +693,274 @@ class RequestPolicyTests(BrokerCase):
             ("remote_resource_declared", {"mcp_servers": [{"url": "https://x.invalid"}]}),
             ("remote_resource_declared", {"input": [{"file_id": "x"}]}),
             ("remote_resource_declared", {"container": "x"}),
-            ("remote_state_declared", {"previous_response_id": "x"}),
-            ("remote_state_declared", {"conversation": "x"}),
-            ("remote_state_declared", {"background": True}),
-            ("remote_state_declared", {"prompt": {"id": "x"}}),
             ("streaming_not_supported", {"stream": True}),
             ("streaming_not_supported", {"stream": 1}),
-        ] + [("output_limit_invalid", {name: value}) for value in
-             (0, -1, True, 1.5, "10", None, [1]) for name in live_broker.OUTPUT_LIMITS]
+            ("streaming_not_supported", {"stream": 0}),
+            ("streaming_not_supported", {"stream": None}),
+            *(("remote_state_declared", {name: value}) for name in (
+                "background", "conversation", "previous_response_id", "prompt")
+              for value in ("x", {"id": "x"}, True, False, 0, "", None, [])),
+            *(("unknown_field", {name: None}) for name in (
+                "metadata", "service_tier", "include", "truncation", "user", "Model", "")),
+            *(("model_not_allowed", {"model": value}) for value in (
+                "unlisted", "", None, 1, ["claude-haiku-5-5"], DROP)),
+        ]
         for vendor in HOSTS:
-            self.denied_before_dial(vendor, [(r, dict(body=b)) for r, b in cases])
+            name = broker_requests.OUTPUT_LIMIT[vendor]
+            other = "max_tokens" if vendor == "codex" else "max_output_tokens"
+            own = [("output_limit_invalid", {name: value}) for value in
+                   (0, -1, True, 1.5, 5.0, "10", None, [1])]
+            own += [("output_limit_missing_or_ambiguous", change) for change in (
+                {name: DROP}, {other: 16}, {other: None}, {name: DROP, other: 16})]
+            own += [("model_not_allowed", {"model": BODIES[v]["model"]})
+                    for v in HOSTS if v != vendor]
+            if vendor == "codex":
+                own += [("store_not_false", {"store": value})
+                        for value in (True, None, 0, "", "false", DROP)]
+            else:
+                own += [("unknown_field", {"store": False})]
+            self.denied_before_dial(vendor, [
+                (reason, dict(body=body(vendor) if callable(body) else body))
+                for reason, body in cases + own])
 
-    def raw(self, broker, data):
-        with common.dial(broker.endpoint) as sock:
-            sock.sendall(data)
-            reply = b""
-            while chunk := sock.recv(4096):
-                reply += chunk
-        return reply
+    SCHEMA = {"type": "object", "properties": {"url": {"type": "string"},
+                                               "$ref": {"$ref": "#/$defs/a"}}}
+
+    def test_rich_but_local_bodies_pass(self):
+        image = {"url": "https://x.invalid/a", "file": "a.png"}
+        accepted = {
+            "claude": [
+                {"system": "x", "temperature": 0, "top_p": 0.5, "top_k": 5, "stream": False,
+                 "stop_sequences": ["a"]},
+                {"system": [{"type": "text", "text": "x"}],
+                 "tools": [{"name": "read", "description": "d", "input_schema": self.SCHEMA},
+                           {"type": "custom", "name": "b", "input_schema": {}}],
+                 "tool_choice": {"type": "tool", "name": "read",
+                                 "disable_parallel_tool_use": True},
+                 "messages": [
+                     {"role": "user", "content": [{"type": "text", "text": "a"}]},
+                     {"role": "assistant", "content": [
+                         {"type": "tool_use", "id": "1", "name": "read", "input": image}]},
+                     {"role": "user", "content": [
+                         {"type": "tool_result", "tool_use_id": "1", "is_error": False,
+                          "content": [{"type": "text", "text": "https://x.invalid"}]},
+                         {"type": "tool_result", "tool_use_id": "1", "content": "x"}]}]},
+                {"tools": [], "tool_choice": {"type": "none"}},
+            ],
+            "codex": [
+                {"instructions": "x", "temperature": 1.5, "top_p": 1, "stream": False,
+                 "reasoning": {"effort": "low", "summary": "auto"},
+                 "text": {"verbosity": "low", "format": {
+                     "type": "json_schema", "name": "a", "schema": self.SCHEMA, "strict": True}}},
+                {"tools": [{"type": "function", "name": "read", "parameters": self.SCHEMA,
+                            "strict": False, "description": "d"}],
+                 "tool_choice": {"type": "function", "name": "read"},
+                 "input": [
+                     {"role": "developer", "content": "a"},
+                     {"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": "a"}]},
+                     {"role": "assistant", "content": [{"type": "output_text", "text": "a"}]},
+                     {"type": "function_call", "call_id": "1", "name": "read",
+                      "arguments": json.dumps(image)},
+                     {"type": "function_call_output", "call_id": "1", "output": "a"},
+                     {"type": "function_call_output", "call_id": "1",
+                      "output": [{"type": "input_text", "text": "a"}]}]},
+                {"tool_choice": "none"},
+            ],
+        }
+        for vendor, changes in accepted.items():
+            upstream = self.upstream(vendor=vendor)
+            broker = self.broker(upstream, vendor)
+            for change in changes:
+                with self.subTest(vendor=vendor, change=change):
+                    self.assertEqual(self.call(broker, change)[0], 200)
+                    # What was checked is what was sent, byte for byte.
+                    self.assertEqual(upstream.requests[-1][2], body_for(vendor, **change))
+
+    def test_content_that_is_not_inline_text_is_refused(self):
+        url = {"type": "url", "url": "https://x.invalid/a"}
+        data = {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+        text = {"type": "text", "text": "a"}
+        blocks = {
+            "claude": [
+                {"type": "image", "source": data}, {"type": "document", "source": data},
+                {"type": "document", "source": {"type": "text", "data": "a"}},
+                {"type": "search_result", "source": "https://x.invalid", "content": [text]},
+                {"type": "thinking", "thinking": "a", "signature": "a"},
+                {**text, "cache_control": {"type": "ephemeral"}}, {**text, "citations": None},
+                {"type": "text"}, {"type": "text", "text": 1}, {"type": "unknown", "text": "a"},
+                {"type": ["text"], "text": "a"}, {"text": "a"}, {}, "a", None, [text],
+                {"type": "tool_use", "id": "1", "name": "a", "input": {}},
+                {"type": "tool_result", "tool_use_id": "1",
+                 "content": [{"type": "image", "source": data}]},
+                {"type": "tool_result", "tool_use_id": "1", "content": [text], "url": "x"},
+                {"type": "tool_result", "tool_use_id": "1", "content": {"type": "text"}},
+                {"type": "tool_result", "tool_use_id": "1", "is_error": 1},
+            ],
+            "codex": [
+                {"type": "input_image", "image_url": "https://x.invalid/a"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                {"type": "refusal", "refusal": "a"}, {"type": "text", "text": "a"},
+                {"type": "input_text", "text": "a", "image_url": None},
+                {"type": "input_text"}, {}, "a", None,
+            ],
+        }
+        items = [
+            {"type": "item_reference", "id": "a"}, {"id": "a"}, {"type": None, "id": "a"},
+            {"role": "user", "content": "a", "id": "a"}, {"role": "tool", "content": "a"},
+            {"type": "message", "role": "user"}, {"type": "input_text", "text": "a"},
+            {"type": "input_image", "image_url": "https://x.invalid/a"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "a"},
+            {"type": "function_call", "call_id": "1", "name": "a", "arguments": {}},
+            {"type": "function_call", "id": "a", "call_id": "1", "name": "a", "arguments": ""},
+            {"type": "function_call_output", "call_id": "1", "output": [
+                {"type": "input_image", "image_url": "https://x.invalid/a"}]},
+            {"type": "local_shell_call_output", "id": "1", "output": "a"},
+            {"type": "custom_tool_call_output", "call_id": "1", "output": "a"}, "a", None, [],
+        ]
+        reason = "content_not_allowed"
+        cases = [(reason, {"messages": [{"role": "user", "content": value}]})
+                 for value in ([], None, 1, {}, *([text, block] for block in blocks["claude"]))]
+        cases += [(reason, {"messages": value}) for value in (
+            [], {}, "a", None, DROP, [None], [{"role": "user"}],
+            [{"role": "system", "content": "a"}], [{"role": "user", "content": "a", "id": "a"}],
+            [{"role": "assistant", "content": [{"type": "tool_result", "tool_use_id": "1"}]}],
+            [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "1", "name": "a", "input": "a"}]}])]
+        cases += [(reason, {"system": value}) for value in (
+            None, [], 1, [{"type": "image", "source": data}])]
+        cases += [("server_tool_declared", {"messages": [{"role": "user", "content": [
+            {"type": "image", "source": url}]}]})]
+        self.denied_before_dial("claude", [(r, dict(body=b)) for r, b in cases])
+        cases = [(reason, {"input": [{"role": "user", "content": [block]}]})
+                 for block in blocks["codex"]]
+        cases += [(reason, {"input": [item]}) for item in items]
+        cases += [(reason, {"input": value}) for value in ([], {}, None, 1, DROP)]
+        cases += [("server_tool_declared", {"input": [{"type": "input_file", **file}]})
+                  for file in ({"file_id": "a"}, {"file_url": "https://x.invalid"})]
+        self.denied_before_dial("codex", [(r, dict(body=b)) for r, b in cases])
+
+    def test_only_local_tools_and_plain_settings_pass(self):
+        remote = {"type": "object", "properties": {"a": [{"$ref": "https://x.invalid/a"}]}}
+        claude = {"name": "a", "input_schema": {}}
+        codex = {"type": "function", "name": "a"}
+        named = {"tools": [claude]}
+        self.denied_before_dial("claude", [(r, dict(body=b)) for r, b in (
+            *(("tool_not_local", {"tools": value}) for value in (
+                None, {}, "a", [None], [{}], [{**claude, "type": "unknown"}],
+                [{**claude, "type": "function"}], [{**claude, "type": "bash_20250124"}],
+                [{**claude, "type": None}], [{"name": "a"}], [{"input_schema": {}}],
+                [{**claude, "name": "a b"}], [{**claude, "name": ""}], [claude, claude],
+                [{**claude, "description": 1}], [{**claude, "url": "https://x.invalid"}],
+                [{**claude, "cache_control": {"type": "ephemeral"}}])),
+            *(("schema_invalid", {"tools": [{"name": "a", "input_schema": value}]})
+              for value in (None, [], "a", remote, {"$dynamicRef": "other.json"})),
+            *(("tool_choice_not_allowed", {**named, "tool_choice": value}) for value in (
+                None, "auto", {}, {"type": "any", "name": "a"}, {"type": "tool"},
+                {"type": "tool", "name": "b"}, {"type": "auto", "x": 1}, {"type": ["auto"]},
+                {"type": "auto", "disable_parallel_tool_use": 1})),
+            ("tool_choice_not_allowed", {"tool_choice": {"type": "tool", "name": "a"}}),
+            *(("field_invalid", {name: value}) for name, value in (
+                ("temperature", 1.1), ("temperature", -1), ("temperature", True),
+                ("temperature", "1"), ("top_p", 2), ("top_p", None), ("top_k", 0),
+                ("top_k", 1.5), ("stop_sequences", "a"), ("stop_sequences", [1]))),
+        )])
+        self.denied_before_dial("codex", [(r, dict(body=b)) for r, b in (
+            *(("tool_not_local", {"tools": value}) for value in (
+                None, [{"type": "unknown"}], [{"type": "local_shell"}], [{"type": "custom"}],
+                [{**codex, "type": "custom"}], [{"name": "a"}], [{**codex, "strict": None}],
+                [{**codex, "name": None}], [{**codex, "server_label": "a"}])),
+            *(("schema_invalid", {"tools": [{**codex, "parameters": value}]})
+              for value in (None, remote)),
+            *(("tool_choice_not_allowed", {"tools": [codex], "tool_choice": value})
+              for value in (None, "any", {"type": "function"}, {"type": "function", "name": "b"},
+                            {"type": "custom", "name": "a"},
+                            {"type": "allowed_tools", "mode": "auto", "tools": [codex]})),
+            *(("field_invalid", {name: value}) for name, value in (
+                ("instructions", None), ("instructions", ["a"]), ("temperature", 2.1),
+                ("reasoning", None), ("reasoning", {"effort": "unknown"}),
+                ("reasoning", {"effort": ["low"]}), ("reasoning", {"generate_summary": "auto"}),
+                ("text", "a"), ("text", {"format": None}), ("text", {"verbosity": "max"}),
+                ("text", {"format": {"type": "grammar"}}),
+                ("text", {"format": {"type": "json_schema", "name": "a"}}))),
+            ("schema_invalid", {"text": {"format": {
+                "type": "json_schema", "name": "a", "schema": remote}}}),
+        )])
+
+    def test_the_caller_can_name_the_models(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream, allowed_models=["pilot-model"])
+        self.assertEqual(self.call(broker, {"model": "pilot-model"})[0], 200)
+        self.refused(broker, 403, "policy", "model_not_allowed")
+        self.assertEqual(broker.ledger.entries()[0]["fields"]["allowed_models"], ["pilot-model"])
+        for models in ("pilot-model", [], [""], ["a b"], [None], [b"a"], {"a": 1}, 1):
+            self.assertEqual(codes_of(self.broker, upstream, allowed_models=models),
+                             ["allowed_models_invalid"])
 
     def test_ambiguous_framing_and_broken_headers(self):
         upstream = self.upstream()
         broker = self.broker(upstream)
         start = b"POST /v1/messages HTTP/1.1\r\n"
         host = b"Host: api.anthropic.com\r\n"
-        for lines, reason in (
-            (host + b"Content-Length: 2\r\nContent-Length: 2\r\n", b"bad_body_framing"),
-            (host + b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n", b"bad_body_framing"),
-            (host + b"Transfer-Encoding: gzip, chunked\r\n", b"bad_body_framing"),
-            (host + b"Content-Length: +2\r\n", b"bad_body_framing"),
-            (host + b"Content-Length: " + b"9" * 5000 + b"\r\n", b"bad_body_framing"),
-            (host + b"Content-Length: 99999999999\r\n", b"bad_body_framing"),
-            (host + host + b"Content-Length: 2\r\n", b"bad_authority"),
-            (b"Content-Length: 2\r\n", b"bad_authority"),
-            (host + b"Content-Length: 2\r\nno colon\r\n", b"malformed_headers"),
-            (host + b"Content-Length: 2\r\nCookie : a=b\r\n", b"malformed_headers"),
-            (host + b"Content-Length: 2\r\nAccept: a\r\nAccept: b\r\n", b"header_value_refused"),
+        length = b"Content-Length: 2\r\n"
+        chunked = b"Transfer-Encoding: chunked\r\n"
+        framing = [(b"bad_body_framing", host + lines) for lines in (
+            b"", length + length, b"Content-Length: 2\r\nContent-Length: 3\r\n",
+            length + chunked, chunked + length, chunked, b"Transfer-Encoding: gzip, chunked\r\n",
+            b"Transfer-Encoding: identity\r\n" + length, b"Transfer-Encoding:\r\n" + length,
+            *(b"Content-Length: " + value + b"\r\n" for value in (
+                b"", b"+2", b"-2", b"2,2", b"2, 2", b"0x2", b"2 2", b"2.0", b"\xb2",
+                b"9" * 5000)))]
+        headers = [(b"malformed_headers", host + lines + length) for lines in (
+            b"no colon\r\n", b"Cookie : a=b\r\n", b": a\r\n", b"X: a\r\n folded\r\n",
+            b"X: a\r\n\tfolded\r\n", b" X: a\r\n", b"X: a\x00b\r\n", b"X\x00: a\r\n",
+            b"X: a\nY: b\r\n", b"X: a\rb\r\n", b"X: a\x0bb\r\n", b"X: \x7f\r\n",
+            b"X: a\r\r\n", b"X: 1\r\n" * 101)]
+        for reason, lines in (
+            *framing, *headers,
+            (b"request_too_large", host + b"Content-Length: 99999999999\r\n"),
+            (b"bad_authority", host + host + length), (b"bad_authority", length),
+            (b"header_value_refused", host + length + b"Accept: a\r\nAccept: b\r\n"),
+            (b"headers_too_large", host + length + b"X: " + b"x" * 40000 + b"\r\n"),
+            (b"expect_refused", host + length + b"Expect: anything\r\n"),
         ):
             with self.subTest(lines=lines[:80]):
                 reply = self.raw(broker, start + lines + b"\r\n{}")
-                self.assertIn(b" 403 ", reply.split(b"\r\n")[0])
-                self.assertIn(reason, reply)
-        reply = self.raw(broker, b"POST worker chosen words HTTP/1.1\r\n\r\n")
-        self.assertIn(b"malformed_request", reply)
-        self.assertNotIn(b"worker", reply)
+                self.assertRegex(reply, rb"\AHTTP/1\.1 4[0-9][0-9] ")
+                self.assertIn(b'"' + reason + b'"', reply)
+        for line in (b"POST worker chosen words HTTP/1.1", b"POST /v1/messages", b"POST",
+                     b"POST  /v1/messages HTTP/1.1", b"POST /v1/messages HTTP/1.0",
+                     b"POST /v1/messages HTTP/2.0", b"POST /v1/messages http/1.1",
+                     b"POST\t/v1/messages HTTP/1.1", b" POST /v1/messages HTTP/1.1",
+                     b"POST /v1/mess\x00ages HTTP/1.1", b"POST /v1/messages HTTP/1.1\r",
+                     b"POST /v1/messages HTTP/1.1 ", b"POST /v1/worker\xff HTTP/1.1",
+                     b"\r\nPOST /v1/messages HTTP/1.1"):
+            with self.subTest(line=line):
+                reply = self.raw(broker, line + b"\r\n" + host + length + b"\r\n{}")
+                self.assertIn(b"malformed_request", reply)
+                self.assertNotIn(b"worker", reply)
+        # Line ends without CR never complete a head, and neither does an early close.
+        for data in (b"POST /v1/messages HTTP/1.1\n" + host + b"\n{}", start, start + host):
+            self.assertIn(b"malformed_headers", self.raw(broker, data, end=True))
+        self.assertIn(b"bad_body_framing",
+                      self.raw(broker, start + host + length + b"\r\n{", end=True))
         self.assertEqual(upstream.dials, 0)
+        self.assertEqual(self.call(broker)[0], 200)
+
+    def test_two_messages_on_one_connection_make_one_call(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+        body = body_for("claude")
+        message = self.head(broker, length=len(body)) + body
+        self.assertEqual(self.raw(broker, message * 2).count(b"HTTP/1.1"), 1)
+        self.assertEqual((upstream.dials, len(upstream.requests)), (1, 1))
+
+    def test_a_connection_without_a_request_leaves_no_trace(self):
+        broker = self.broker(self.upstream())
+        common.dial(broker.endpoint).close()
+        self.assertEqual(self.raw(broker, b"", end=True), b"")
+        self.assertEqual((self.events(broker), self.counts(broker)["reasons"]), ([], {}))
 
     def test_only_listed_headers_go_upstream(self):
         sent = {
@@ -605,8 +971,8 @@ class RequestPolicyTests(BrokerCase):
             "X-Forwarded-For": "192.0.2.1", "Forwarded": "for=192.0.2.1", "Via": "x",
             "User-Agent": "worker", "X-Custom": "1", "Accept-Encoding": "gzip",
         }
-        body = b'{ "max_tokens": 5 }'
         for vendor in HOSTS:
+            body = b" " + body_for(vendor) + b" "
             upstream = self.upstream(vendor=vendor)
             self.assertEqual(self.call(self.broker(upstream, vendor), body, headers=sent)[0], 200)
             expected = {
@@ -630,25 +996,48 @@ class ProxyEnvironmentTests(BrokerCase):
 
     def test_every_variable_stops_the_start(self):
         target = ("127.0.0.1", 9)
-        for name in (*self.NAMES, "Https_Proxy", "ftp_proxy"):
+        for name in (*self.NAMES, "Https_Proxy", "ftp_proxy", "OTHER_PROXY"):
             with self.subTest(name=name):
                 self.assertEqual(
                     codes_of(self.broker, local_tls_upstream=target, environment={name: "x"}),
                     ["proxy_env_refused"])
                 with mock.patch.dict(os.environ, {name: "x"}):
-                    self.assertEqual(
-                        codes_of(self.broker, local_tls_upstream=target, environment=None),
-                        ["proxy_env_refused"])
+                    # A mapping from the caller does not replace the real environment.
+                    for environment in (None, {}, {name: ""}):
+                        self.assertEqual(
+                            codes_of(self.broker, local_tls_upstream=target,
+                                     environment=environment),
+                            ["proxy_env_refused"])
 
-    def test_empty_variables_are_fine_and_later_ones_stop_the_dial(self):
+    def test_empty_variables_are_fine_and_later_ones_stop_the_call(self):
         environment = dict.fromkeys(self.NAMES, "")
         upstream = self.upstream()
         broker = self.broker(upstream, environment=environment)
         self.assertEqual(self.call(broker)[0], 200)
-        environment["https_proxy"] = "http://127.0.0.1:9"
-        self.refused(broker, 403, "policy", "proxy_env_refused")
-        self.assertEqual(upstream.dials, 1)
-        self.assertIsNone(broker.snapshot()["budget"]["latched"])
+        for target in (environment, os.environ):
+            with mock.patch.dict(target, {"https_proxy": "http://127.0.0.1:9"}):
+                self.refused(broker, 403, "policy", "proxy_env_refused")
+        seen = self.counts(broker)
+        self.assertEqual((upstream.dials, seen["dial_attempts"], seen["admitted"],
+                          seen["denied"], seen["cancelled"]), (1, 1, 1, 2, 0))
+        self.assertIsNone(seen["budget"]["latched"])
+
+    def test_a_variable_set_after_the_reservation_stops_the_dial(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+        reserve = broker.budget.reserve
+
+        def change(*arguments):
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9"
+            return reserve(*arguments)
+
+        with mock.patch.object(broker.budget, "reserve", change):
+            self.refused(broker, 403, "policy", "proxy_env_refused")
+        del os.environ["HTTPS_PROXY"]
+        seen = self.counts(broker)
+        self.assertEqual((upstream.dials, seen["dial_attempts"], seen["cancelled"]), (0, 0, 1))
+        self.assertEqual(self.events(broker), [("broker_allow", 1, None),
+                                               ("broker_cancel", 1, "proxy_env_refused")])
 
 
 # --------------------------------------------------------------------------
@@ -666,6 +1055,7 @@ class SecretTests(BrokerCase):
         for data in (key, key + b"\n"):
             path = self.write("key-" + secrets.token_hex(4), data)
             secret = BrokerSecret.load(path, box_paths=("/usr", "/nonexistent"))
+            self.assertIs(type(secret), BrokerSecret)
             self.assertEqual(secret.header("claude"), b"x-api-key: " + key + b"\r\n")
             self.assertEqual(secret.header("codex"), b"Authorization: Bearer " + key + b"\r\n")
             self.assertNotIn(self.key, "%r %s" % (secret, secret))
@@ -681,7 +1071,7 @@ class SecretTests(BrokerCase):
 
     def test_files_others_could_reach_are_refused(self):
         key = self.key.encode()
-        for mode in (0o640, 0o604, 0o620, 0o601, 0o660, 0o777):
+        for mode in (0o640, 0o604, 0o620, 0o601, 0o660, 0o777, 0o700, 0o400):
             self.assertEqual(self.load(key, mode), ["broker_secret_not_private"])
         path = self.write("key", key)
         link = os.path.join(self.folder, "link")
@@ -695,7 +1085,7 @@ class SecretTests(BrokerCase):
         for granted in (self.folder, path, os.path.dirname(self.folder), "/"):
             self.assertEqual(codes_of(BrokerSecret.load, path, box_paths=("/usr", granted)),
                              ["broker_secret_visible_in_box"])
-        for mode in (0o750, 0o705, 0o755):
+        for mode in (0o750, 0o705, 0o755, 0o500, 0o1700):
             os.chmod(self.folder, mode)
             self.assertEqual(codes_of(BrokerSecret.load, path), ["broker_secret_not_private"])
         os.chmod(self.folder, 0o700)
@@ -705,25 +1095,140 @@ class SecretTests(BrokerCase):
         self.assertEqual(codes_of(BrokerSecret.load, folder_link + "/key"),
                          ["broker_secret_unreadable"])
 
-    def test_the_broker_takes_only_a_loaded_secret(self):
+    def layout(self):
+        """Two folders with a private key directory each, and a link that names one."""
+        for name in ("out", "box"):
+            os.makedirs(os.path.join(self.folder, name, "private"), mode=0o700)
+            self.write(name + "/private/key", self.key.encode())
+        link = os.path.join(self.folder, "link")
+        os.symlink(os.path.join(self.folder, "out"), link)
+        return [os.path.join(self.folder, name) for name in ("out", "box")] + [link]
+
+    def test_no_directory_on_the_way_may_be_a_link(self):
+        outside, box, link = self.layout()
+        self.assertEqual(codes_of(BrokerSecret.load, outside + "/private/key", [box]), [])
+        self.assertEqual(codes_of(BrokerSecret.load, link + "/private/key", [box]),
+                         ["broker_secret_unreadable"])
+        self.assertEqual(codes_of(BrokerSecret.load, link + "/../out/private/key", [box]), [])
+
+    def test_a_directory_that_is_exchanged_during_the_load_changes_nothing(self):
+        outside, box, _ = self.layout()
+        opened = os.open
+
+        def exchange(path, *arguments, **options):
+            handle = opened(path, *arguments, **options)
+            if path == "out":
+                os.rename(outside, outside + "-moved")
+                os.symlink(box, outside)
+            return handle
+
+        with mock.patch.object(live_broker.os, "open", exchange):
+            # The pinned directory is read, and then its path no longer matches.
+            self.assertEqual(codes_of(BrokerSecret.load, outside + "/private/key", [box]),
+                             ["broker_secret_unreadable"])
+
+    def test_a_second_name_of_the_file_is_refused(self):
+        outside, box, _ = self.layout()
+        path, alias = outside + "/private/key", box + "/alias"
+        os.link(path, alias)
+        for grants in ((), [box]):
+            self.assertEqual(codes_of(BrokerSecret.load, path, grants),
+                             ["broker_secret_multiply_linked"])
+        self.assertEqual(codes_of(BrokerSecret.load, path, [alias]),
+                         ["broker_secret_visible_in_box"])
+        os.unlink(alias)
+        read = common.read_descriptor
+
+        def link_while_reading(*arguments):
+            os.link(path, alias)
+            return read(*arguments)
+
+        with mock.patch.object(common, "read_descriptor", link_while_reading):
+            self.assertEqual(codes_of(BrokerSecret.load, path, [box]),
+                             ["broker_secret_multiply_linked"])
+
+    def test_grants_are_compared_by_identity_and_include_the_system_paths(self):
+        outside, box, link = self.layout()
+        path = outside + "/private/key"
+        for grants in ([link], [link + "/private"], [box, self.folder], [box + "/../out"]):
+            self.assertEqual(codes_of(BrokerSecret.load, path, grants),
+                             ["broker_secret_visible_in_box"])
+        with mock.patch.object(netbox, "SYSTEM_READ_ONLY", ("/usr", outside)):
+            self.assertEqual(codes_of(BrokerSecret.load, path), ["broker_secret_visible_in_box"])
+        # What a bind mount would do: another path for the same directory.
+        with live_broker._TrustedFile(path) as file:
+            file.path = "/mounted-elsewhere/key"
+            for grant, visible in ((outside, True), (path, True), (box, False)):
+                self.assertIs(file.is_visible_through([grant]), visible)
+        self.assertEqual(codes_of(BrokerSecret.load, path, box), ["box_paths_invalid"])
+
+    def test_directories_above_may_not_be_writable_by_others(self):
+        outside, _, _ = self.layout()
+        path = outside + "/private/key"
+        for mode in (0o770, 0o707, 0o777, 0o1777):
+            os.chmod(outside, mode)
+            # Sticky helps only when root owns the directory.
+            self.assertEqual(codes_of(BrokerSecret.load, path),
+                             ["broker_secret_path_writable_by_others"])
+        inner = os.path.dirname(path)
+        self.assertEqual(codes_of(BrokerSecret.load, path, trusted_root=inner), [])
+        os.chmod(outside, 0o755)
+        self.assertEqual(codes_of(BrokerSecret.load, path), [])
+        sticky = tempfile.mkdtemp(prefix="tlbroker-", dir="/tmp")
+        self.addCleanup(os.rmdir, sticky)
+        path = os.path.join(sticky, "key")
+        with open(path, "xb") as handle:
+            self.addCleanup(os.unlink, path)
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(self.key.encode())
+        self.assertEqual(codes_of(BrokerSecret.load, path), [])
+
+    def test_a_trusted_root_limits_where_the_file_may_be(self):
+        outside, box, link = self.layout()
+        path = outside + "/private/key"
+        handle = os.open(outside, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, handle)
+        for root in (outside, handle, self.folder, "/"):
+            self.assertEqual(codes_of(BrokerSecret.load, path, trusted_root=root), [])
+        for root in (box, path, link, outside + "/priv"):
+            self.assertEqual(codes_of(BrokerSecret.load, path, trusted_root=root),
+                             ["broker_secret_unreadable"])
         self.assertEqual(
-            codes_of(LiveBroker, "claude", self.key, CAPS, TRUSTED.ca, self.new_ledger(),
-                     local_tls_upstream=("127.0.0.1", 9), environment={}),
-            ["broker_secret_missing"])
+            codes_of(BrokerSecret.load, box + "/private/key", trusted_root=handle),
+            ["broker_secret_unreadable"])
+
+    def test_the_broker_takes_only_a_loaded_secret(self):
+        self.assertEqual(codes_of(BrokerSecret, self.key.encode()),
+                         ["broker_secret_not_loaded_from_file"])
+        for secret in (self.key, self.key.encode(), None, type("Fake", (BrokerSecret,), {})):
+            self.assertEqual(
+                codes_of(LiveBroker, "claude", secret, CAPS, TRUSTED.ca, self.new_ledger(),
+                         local_tls_upstream=("127.0.0.1", 9)),
+                ["broker_secret_missing"])
 
     def test_error_replies_are_replaced(self):
         def reply(status):
             return status, {"X-Echo": self.key}, b"echo " + self.key.encode()
 
-        upstream = self.upstream()
-        broker = self.broker(upstream)
-        for status in (400, 401, 429, 500, 503, 529):
-            upstream.reply = reply(status)
-            self.assertEqual(
-                self.call(broker, body={"messages": "worker-text"}),
-                (status, {"error": {"type": "upstream_error", "status": status}}))
-        self.assertEqual((upstream.dials, len(upstream.requests)), (6, 6))
-        self.assert_ledger_is_clean(broker, "worker-text", "echo ")
+        for status in (201, 202, 204, 400, 401, 429, 500, 503, 529):
+            with self.subTest(status=status):
+                upstream = self.upstream(reply(status))
+                broker = self.broker(upstream)
+                self.assertEqual(
+                    self.call(broker, {"system": "worker-text"}),
+                    (max(status, 502) if status < 400 else status,
+                     {"error": {"type": "upstream_error", "status": status}}))
+                # Nobody has verified that such an answer is free, so it ends the session.
+                upstream.reply = ok()
+                self.refused(broker, 403, "budget", "budget_latched")
+                seen = self.counts(broker)
+                self.assertEqual(seen["budget"]["latched"], "upstream_non_200")
+                self.assertEqual((upstream.dials, seen["admitted"], seen["upstream_errors"],
+                                  seen["denied"], seen["delivered_writes"]), (1, 1, 1, 1, 0))
+                self.assertEqual(seen["reasons"], {"upstream_non_200": 1, "budget_latched": 1})
+                entries = self.assert_ledger_is_clean(broker, "worker-text", "echo ")
+                self.assertEqual((entries[2]["kind"], entries[2]["fields"]["status"]),
+                                 ("broker_upstream_error", status))
 
     def test_an_echoed_key_is_never_delivered(self):
         escaped = "".join("\\u%04x" % ord(c) for c in self.key)
@@ -745,7 +1250,8 @@ class SecretTests(BrokerCase):
         status, headers, data = ok()
         broker = self.broker(self.upstream((status, {"X-Echo": self.key, "Set-Cookie": "a"}, data)))
         _, seen, _ = common.http_call(
-            broker.endpoint, "POST", "/v1/messages", {"Host": HOSTS["claude"]}, b"{}")
+            broker.endpoint, "POST", "/v1/messages", {"Host": HOSTS["claude"]},
+            body_for("claude"))
         self.assertEqual(set(seen) - {"Server", "Date"},
                          {"Content-Type", "Content-Length", "Connection"})
 
@@ -754,24 +1260,26 @@ class SecretTests(BrokerCase):
 import sys
 sys.path[:0] = [sys.argv[1]]
 import common, live_broker as b
-caps = b.BudgetCaps(5, 9, 9, 9, 99, 99, 9, 9)
+caps = b.BudgetCaps(5, 999, 99, 999, 999, 99, 9, 9)
 ledger = common.Ledger(sys.argv[3])
-broker = b.LiveBroker("claude", b.BrokerSecret(sys.argv[4].encode()), caps, sys.argv[2],
-                      ledger, local_tls_upstream=("127.0.0.1", 9), environment={})
+broker = b.LiveBroker("claude", b.BrokerSecret.load(sys.argv[4]), caps, sys.argv[2],
+                      ledger, local_tls_upstream=("127.0.0.1", 9))
 ledger.close()
 for _ in range(2):
     print(common.http_call(broker.endpoint, "POST", "/v1/messages",
-                           {"Host": "api.anthropic.com"}, b"{}")[::2])
-print(broker.snapshot()["upstream_dials"], broker.snapshot()["budget"]["latched"])
+                           {"Host": "api.anthropic.com"}, sys.argv[5].encode())[::2])
+broker.close()
+print(broker.snapshot()["dial_attempts"], broker.snapshot()["budget"]["latched"])
 '''
         done = subprocess.run(
             [sys.executable, "-B", "-I", "-c", code, common.HARNESS_DIR, TRUSTED.ca,
-             os.path.join(self.folder, "x.ledger"), self.key],
+             os.path.join(self.folder, "x.ledger"), self.write("key", self.key.encode()),
+             body_for("claude").decode()],
             capture_output=True, timeout=30, check=True)
         lines = done.stdout.decode().splitlines()
         self.assertEqual(lines[:2], ["(500, b'{\"error\":{\"type\":\"broker_error\"}}')"] * 2)
         # A call that cannot be written down is not made.
-        self.assertEqual(lines[2], "0 internal_error")
+        self.assertEqual(lines[2], "0 audit_write_failed")
         self.assertEqual(done.stderr, b"")
 
 
@@ -788,27 +1296,38 @@ class RedirectTests(BrokerCase):
                 upstream = self.upstream((status, {
                     "Location": "https://127.0.0.1:%d/v1/messages" % target.address[1]}, b""))
                 broker = self.broker(upstream)
-                self.refused(broker, 403, "policy", "redirect")
-                self.assertEqual((upstream.dials, broker.snapshot()["upstream_dials"]), (1, 1))
-                last = broker.ledger.entries()[-1]
-                self.assertEqual((last["kind"], last["fields"]["reason"]),
-                                 ("broker_deny", "redirect"))
+                self.refused(broker, 403, "policy", "redirect_refused")
+                self.refused(broker, 403, "budget", "budget_latched")
+                seen = self.counts(broker)
+                self.assertEqual((upstream.dials, seen["dial_attempts"], seen["upstream_errors"],
+                                  seen["budget"]["latched"]), (1, 1, 1, "redirect_refused"))
+                self.assertEqual(self.events(broker), [
+                    ("broker_allow", 1, None), ("broker_upstream_error", 1, "redirect_refused"),
+                    ("broker_deny", 2, "budget_latched")])
         self.assertEqual((target.dials, target.requests), (0, []))
 
 
 class CapTests(BrokerCase):
     def test_caps_are_validated_and_frozen(self):
         for name in [f.name for f in dataclasses.fields(BudgetCaps)]:
-            for value in (0, -1, True, None, "1", float("nan"), float("inf")):
+            for value in (0, -1, True, None, "1", float("nan"), float("inf"), 10**320, -10**320,
+                          2**80, 2**31):
                 if (name, value) == ("max_retries", 0) and value is not False:
                     continue
                 with self.subTest(name=name, value=value):
                     self.assertEqual(codes_of(caps, **{name: value}), ["cap_invalid:" + name])
+        self.assertEqual(caps(max_wall_seconds=86400, max_total_tokens=2**31 - 1).max_calls, 50)
         for name in ("max_calls", "max_total_tokens"):
             self.assertEqual(codes_of(caps, **{name: 1.5}), ["cap_invalid:" + name])
         self.assertEqual(codes_of(caps, max_retries=1), ["cap_invalid:max_retries"])
         with self.assertRaises(dataclasses.FrozenInstanceError):
             CAPS.max_calls = 1
+        ticket = live_broker.Budget(CAPS).reserve(1, 1)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            ticket.output_tokens = 9
+        for value in (CAPS, ticket):
+            with self.assertRaises(TypeError):
+                vars(value)
         self.assertEqual(
             codes_of(self.broker, local_tls_upstream=("127.0.0.1", 9), limits={}),
             ["caps_missing"])
@@ -838,37 +1357,102 @@ class CapTests(BrokerCase):
         self.assertEqual(sorted(status for status, _ in results), [200] * 3 + [403] * 13)
         self.assertEqual((upstream.dials, len(upstream.requests)), (3, 3))
         self.refused(broker, 403, "budget", "max_calls_reached")
-        self.assertEqual(broker.snapshot()["budget"], {
+        seen = self.counts(broker)
+        self.assertEqual((seen["admitted"], seen["denied"], seen["delivered_writes"]), (3, 14, 3))
+        self.assertEqual(seen["budget"], {
             "calls": 3, "in_flight": 0, "latched": None,
             "input_tokens": 9, "output_tokens": 6, "total_tokens": 15})
 
     def test_request_bytes(self):
         upstream = self.upstream()
-        broker = self.broker(upstream, limits=caps(max_request_bytes=20))
-        self.assertEqual(self.call(broker, b"{}" + b" " * 18)[0], 200)
-        self.refused(broker, 403, "budget", "request_too_large", body=b"{}" + b" " * 19)
+        body = body_for("claude")
+        broker = self.broker(upstream, limits=caps(max_request_bytes=len(body)))
+        self.assertEqual(self.call(broker)[0], 200)
+        self.refused(broker, 403, "budget", "request_too_large", body=body + b" ")
+        # The size comes first, whatever the body holds.
+        self.refused(broker, 403, "budget", "request_too_large", body=b"x" * 200000)
         self.assertEqual(upstream.dials, 1)
 
-    def test_declared_output_must_fit_the_headroom(self):
-        for name in live_broker.OUTPUT_LIMITS:
-            for change in ({"max_output_tokens": 10}, {"max_total_tokens": 13}):
-                with self.subTest(name=name, change=change):
-                    upstream = self.upstream()
-                    broker = self.broker(upstream, limits=caps(**change))
-                    self.assertEqual(self.call(broker, {name: 8})[0], 200)
-                    self.refused(broker, 403, "budget", "output_limit_over_headroom",
-                                 body={name: 9})
-                    self.assertEqual(self.call(broker, {name: 8})[0], 200)
-                    self.assertEqual(upstream.dials, 2)
+    def test_both_kinds_of_tokens_must_fit_the_headroom(self):
+        for vendor in HOSTS:
+            size, name = len(body_for(vendor)), broker_requests.OUTPUT_LIMIT[vendor]
+            for reason, change in (
+                ("output_over_headroom", {"max_output_tokens": 17}),
+                ("input_over_headroom", {"max_input_tokens": size + 2}),
+                ("total_over_headroom", {"max_total_tokens": size + 16 + 4}),
+            ):
+                with self.subTest(vendor=vendor, reason=reason):
+                    upstream = self.upstream(vendor=vendor)
+                    broker = self.broker(upstream, vendor, caps(**change))
+                    self.assertEqual(self.call(broker)[0], 200)
+                    # Three input and two output tokens were used, so the same call is too much.
+                    self.refused(broker, 403, "budget", reason)
+                    self.assertEqual((upstream.dials, self.counts(broker)["admitted"]), (1, 1))
+        broker = self.broker(self.upstream(), limits=caps(max_output_tokens=20))
+        self.refused(broker, 403, "budget", "output_over_headroom", body={"max_tokens": 21})
+        self.refused(broker, 403, "budget", "output_over_headroom", body={"max_tokens": 10**30})
+        self.assertEqual(self.call(broker, {"max_tokens": 20})[0], 200)
 
-    def test_open_calls_hold_their_declared_output(self):
-        budget = live_broker.Budget(caps(max_output_tokens=10))
-        ticket = budget.reserve(1, 6)
-        with self.assertRaises(live_broker._Refused) as refusal:
-            budget.reserve(1, 5)
-        self.assertEqual(refusal.exception.reason, "output_limit_over_headroom")
+    def test_open_calls_hold_what_they_reserved(self):
+        def refusal(*arguments):
+            with self.assertRaises(live_broker._Refused) as caught:
+                budget.reserve(*arguments)
+            return caught.exception.reason
+
+        budget = live_broker.Budget(caps(max_input_tokens=100, max_output_tokens=10,
+                                         max_total_tokens=105))
+        ticket = budget.reserve(60, 6)
+        self.assertEqual(refusal(41, 1), "input_over_headroom")
+        self.assertEqual(refusal(1, 5), "output_over_headroom")
+        self.assertEqual(refusal(37, 3), "total_over_headroom")
         budget.settle(ticket, {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
-        budget.reserve(1, 9)
+        budget.abandon(budget.reserve(99, 4))
+        budget.reserve(97, 4)
+        # An empty request still counts as one token.
+        self.assertEqual(refusal(0, 4), "total_over_headroom")
+        self.assertEqual((budget.reserve(0, 1).input_tokens, budget.snapshot()["latched"]),
+                         (1, None))
+
+    def test_parallel_reservations_never_pass_a_cap(self):
+        budget = live_broker.Budget(caps(max_input_tokens=100, max_output_tokens=100,
+                                         max_total_tokens=100))
+        tickets, start = [], threading.Barrier(16)
+
+        def reserve():
+            start.wait(10)
+            try:
+                tickets.append(budget.reserve(9, 1))
+            except live_broker._Refused:
+                pass
+
+        threads = [threading.Thread(target=reserve) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(tickets), 10)
+        self.assertEqual(len({ticket.call_id for ticket in tickets}), 10)
+
+    def test_brokers_can_share_one_budget(self):
+        budget = live_broker.Budget(caps(max_calls=3))
+        upstreams = {vendor: self.upstream(vendor=vendor) for vendor in HOSTS}
+        first, second = (self.broker(upstreams[v], v, budget) for v in HOSTS)
+        self.assertEqual((self.call(first)[0], self.call(second)[0]), (200, 200))
+        self.assertEqual(budget.snapshot()["total_tokens"], 10)
+        self.assertEqual([e[1] for b in (first, second) for e in self.events(b)], [1, 1, 2, 2])
+        # Closing one ends that one alone.
+        first.close()
+        self.assertEqual(self.call(second)[0], 200)
+        self.refused(second, 403, "budget", "max_calls_reached")
+        third = self.broker(upstreams["claude"], limits=budget)
+        self.refused(third, 403, "budget", "max_calls_reached")
+        # A latch stops all of them.
+        budget = live_broker.Budget(CAPS)
+        first, second = (self.broker(upstreams[v], v, budget) for v in HOSTS)
+        upstreams["claude"].reply = (500, {}, b"{}")
+        self.assertEqual(self.call(first)[0], 500)
+        self.refused(second, 403, "budget", "budget_latched")
+        self.assertEqual(upstreams["codex"].dials, 2)
 
     def test_response_bytes(self):
         empty = len(ok(text="")[2])
@@ -938,40 +1522,48 @@ class CapTests(BrokerCase):
             ("claude", {**USAGE, "cache_creation_input_tokens": None}, (3, 2, 5)),
             ("codex", USAGE, (3, 2, 5)),
             ("codex", {**USAGE, "total_tokens": 5}, (3, 2, 5)),
-            ("codex", {**USAGE, "total_tokens": 50}, (3, 2, 50)),
         ):
             with self.subTest(vendor=vendor, usage=usage):
                 broker = self.broker(self.upstream(ok(usage), vendor), vendor)
-                self.assertEqual(self.call(broker)[0], 200)
+                field = "system" if vendor == "claude" else "instructions"
+                self.assertEqual(self.call(broker, {field: "x" * 200})[0], 200)
                 budget = broker.snapshot()["budget"]
                 self.assertEqual(expected, tuple(
                     budget[n] for n in ("input_tokens", "output_tokens", "total_tokens")))
 
-    def test_a_reply_over_a_token_cap_is_recorded_and_withheld(self):
-        for vendor, usage, change in (
-            ("claude", {"input_tokens": 11, "output_tokens": 1}, {"max_input_tokens": 10}),
-            ("claude", {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 10},
-             {"max_input_tokens": 10}),
-            ("claude", {"input_tokens": 1, "output_tokens": 11}, {"max_output_tokens": 10}),
-            ("codex", {"input_tokens": 6, "output_tokens": 5}, {"max_total_tokens": 10}),
-            ("codex", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 11},
-             {"max_total_tokens": 10}),
+    def test_usage_above_the_reservation_is_recorded_and_withheld(self):
+        size = len(body_for("claude"))
+        for vendor, usage in (
+            ("claude", {"input_tokens": 1, "output_tokens": 17}),
+            ("claude", {"input_tokens": size + 1, "output_tokens": 1}),
+            ("claude", {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": size}),
+            ("codex", {"input_tokens": 1, "output_tokens": 17, "total_tokens": 18}),
+            ("codex", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 3}),
+            ("codex", {"input_tokens": 10**9, "output_tokens": 10**9}),
         ):
             with self.subTest(vendor=vendor, usage=usage):
                 upstream = self.upstream(ok(usage, text="withheld"), vendor)
-                broker = self.broker(upstream, vendor, caps(**change))
-                self.refused(broker, 403, "budget", "token_cap_exceeded")
+                broker = self.broker(upstream, vendor)
+                self.refused(broker, 502, "upstream_error", "usage_inconsistent")
                 self.refused(broker, 403, "budget", "budget_latched")
                 self.assertEqual(upstream.dials, 1)
+                self.assertEqual(self.counts(broker)["upstream_errors"], 1)
                 entries = self.assert_ledger_is_clean(broker, "withheld")
-                [spent] = [e["fields"] for e in entries if e["kind"] == "broker_usage"]
+                self.assertEqual([e["kind"] for e in entries[1:]], [
+                    "broker_allow", "broker_usage", "broker_upstream_error", "broker_deny"])
+                spent = entries[2]["fields"]
                 self.assertEqual(spent["usage"], live_broker.read_usage(vendor, {"usage": usage}))
-                self.assertEqual((spent["totals"], spent["latched"]),
-                                 (spent["usage"], "token_cap_exceeded"))
+                self.assertEqual((spent["totals"], spent["consistent"], spent["latched"]),
+                                 (spent["usage"], False, "usage_inconsistent"))
+        # Exactly what was reserved is fine.
+        broker = self.broker(self.upstream(ok({"input_tokens": size, "output_tokens": 16})))
+        self.assertEqual(self.call(broker)[0], 200)
 
     def test_a_cap_that_is_reached_exactly_stops_the_next_call(self):
-        for change in ({"max_input_tokens": 3}, {"max_output_tokens": 2}, {"max_total_tokens": 5}):
-            upstream = self.upstream()
+        size = len(body_for("claude"))
+        for change in ({"max_input_tokens": size}, {"max_output_tokens": 16},
+                       {"max_total_tokens": size + 16}):
+            upstream = self.upstream(ok({"input_tokens": size, "output_tokens": 16}))
             broker = self.broker(upstream, limits=caps(**change))
             self.assertEqual(self.call(broker)[0], 200)
             self.refused(broker, 403, "budget", "token_cap_reached")
@@ -1018,15 +1610,8 @@ class CapTests(BrokerCase):
             handler.wfile.flush()
             handler.connection.unwrap()
 
-        def unframed(handler):
-            handler.send_response_only(200)
-            handler.end_headers()
-            handler.wfile.write(ok()[2])
-            handler.close_connection = True
-
         for name, reply in (("close", close), ("truncated", truncated),
-                            ("truncated_cleanly", truncated_cleanly), ("unframed", unframed),
-                            ("accepted", (202, {}, b"{}"))):
+                            ("truncated_cleanly", truncated_cleanly)):
             with self.subTest(name=name):
                 upstream = self.upstream(reply)
                 broker = self.broker(upstream)
@@ -1037,6 +1622,74 @@ class CapTests(BrokerCase):
                 self.refused(broker, 403, "budget", "budget_latched")
                 self.assertEqual(upstream.dials, 1)
 
+    def test_replies_with_bad_framing_are_refused(self):
+        data = ok()[2]
+        size = len(data)
+        line = b"HTTP/1.1 200 OK\r\n"
+        chunked, length = b"Transfer-Encoding: chunked\r\n", b"Content-Length: %d\r\n" % size
+        chunk = b"%x\r\n%s\r\n" % (size, data)
+        good = (line + length + b"\r\n" + data, line + chunked + b"\r\n" + chunk + b"0\r\n\r\n",
+                line + b"transfer-encoding:Chunked\r\n\r\n1\r\n%s\r\n00%X\r\n%s\r\n000\r\n\r\n"
+                % (data[:1], size - 1, data[1:]))
+        body = line + chunked + b"\r\n"
+        bad = {
+            "both framings": line + chunked + length + b"\r\n" + chunk + b"0\r\n\r\n",
+            "both framings, length first": line + length + chunked + b"\r\n" + data,
+            "no framing": line + b"\r\n" + data,
+            "two lengths": line + length + length + b"\r\n" + data,
+            "conflicting lengths": line + length + b"Content-Length: 1\r\n\r\n" + data,
+            "signed length": line + b"Content-Length: +%d\r\n\r\n" % size + data,
+            "length list": line + b"Content-Length: %d, %d\r\n\r\n" % (size, size) + data,
+            "bytes after the body": line + length + b"\r\n" + data + b"x",
+            "other coding": line + b"Transfer-Encoding: gzip, chunked\r\n\r\n" + chunk,
+            "coding twice": line + chunked + chunked + b"\r\n" + chunk + b"0\r\n\r\n",
+            "chunk without line end": body + b"%x\r\n%sXX0\r\n\r\n" % (size, data),
+            "chunk end with LF": body + b"%x\r\n%s\n0\r\n\r\n" % (size, data),
+            "size line with LF": body + b"%x\n%s\r\n0\r\n\r\n" % (size, data),
+            "signed size": body + b"+" + chunk + b"0\r\n\r\n",
+            "size with prefix": body + b"0x" + chunk + b"0\r\n\r\n",
+            "size with space": body + b" " + chunk + b"0\r\n\r\n",
+            "empty size": body + chunk + b"\r\n\r\n",
+            "long size": body + b"0" * 17 + chunk + b"0\r\n\r\n",
+            "extension": body + b"%x;a=b\r\n%s\r\n0\r\n\r\n" % (size, data),
+            "trailer": body + chunk + b"0\r\nX: a\r\n\r\n",
+            "no last chunk": body + chunk,
+            "no end after the last chunk": body + chunk + b"0\r\n",
+            "bytes after the last chunk": body + chunk + b"0\r\n\r\nx",
+            "folded header": line + length + b"X: a\r\n b\r\n\r\n" + data,
+            "NUL in a header": line + length + b"X: \0\r\n\r\n" + data,
+            "bare CR in a header": line + length + b"X: a\rb\r\n\r\n" + data,
+            "bare LF in a header": line + b"X: a\n" + length + b"\r\n" + data,
+            "space before the colon": line + b"Content-Length : %d\r\n\r\n" % size + data,
+            "no colon": line + length + b"X\r\n\r\n" + data,
+            "LF line ends": b"HTTP/1.1 200 OK\nContent-Length: %d\n\n" % size + data,
+            "old version": b"HTTP/1.0 200 OK\r\n" + length + b"\r\n" + data,
+            "no reason space": b"HTTP/1.1 200OK\r\n" + length + b"\r\n" + data,
+            "status 600": b"HTTP/1.1 600 X\r\n" + length + b"\r\n" + data,
+            "not HTTP": b"hello\r\n\r\n",
+            "interim reply": b"HTTP/1.1 103 Early Hints\r\n\r\n" + good[0],
+        }
+
+        def sending(raw):
+            def reply(handler):
+                handler.wfile.write(raw)
+                handler.close_connection = True
+            return reply
+
+        for raw in good:
+            self.assertEqual(self.call(self.broker(self.upstream(sending(raw))))[0], 200)
+        for name, raw in bad.items():
+            with self.subTest(name=name):
+                upstream = self.upstream(sending(raw))
+                broker = self.broker(upstream)
+                self.assertEqual(self.call(broker)[0], 502)
+                seen = self.counts(broker)
+                self.assertIn(seen["budget"]["latched"], ("usage_unknown", "upstream_non_200"))
+                self.assertEqual((seen["budget"]["total_tokens"], seen["upstream_errors"],
+                                  seen["delivered_writes"]), (0, 1, 0))
+                self.refused(broker, 403, "budget", "budget_latched")
+                self.assertEqual(upstream.dials, 1)
+
     def test_an_unreachable_upstream_uses_up_calls(self):
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
@@ -1044,14 +1697,409 @@ class CapTests(BrokerCase):
             for _ in range(2):
                 self.refused(broker, 502, "upstream_error", "upstream_unreachable")
             self.refused(broker, 403, "budget", "max_calls_reached")
-        self.assertEqual(broker.snapshot()["upstream_dials"], 2)
+        seen = self.counts(broker)
+        self.assertEqual((seen["dial_attempts"], seen["upstream_errors"], seen["admitted"],
+                          seen["denied"], seen["budget"]["latched"]), (2, 2, 2, 1, None))
+
+    def test_a_ticket_ends_once(self):
+        budget = live_broker.Budget(CAPS)
+        usage = live_broker.read_usage("claude", {"usage": USAGE})
+        ticket = budget.reserve(3, 2)
+        self.assertEqual(budget.settle(ticket, usage)[1], True)
+        budget.abandon(ticket)
+        with self.assertRaises(RuntimeError):
+            budget.settle(ticket, usage)
+        budget.abandon(budget.reserve(3, 2))
+        self.assertEqual(budget.snapshot(), {**usage, "calls": 2, "in_flight": 0,
+                                             "latched": None})
+        self.assertEqual(set(budget._reserved.values()), {0})
+        # Once bytes may have been sent, an end without usage latches.
+        ticket = budget.reserve(3, 2)
+        budget.begin_send(ticket)
+        budget.abandon(ticket)
+        self.assertEqual(budget.snapshot()["latched"], "usage_unknown")
+
+
+# --------------------------------------------------------------------------
+# Time, order and evidence
+# --------------------------------------------------------------------------
+
+
+class DeadlineTests(BrokerCase):
+    def quick(self, **changes):
+        upstream = self.upstream()
+        return upstream, self.broker(upstream, limits=caps(
+            **{"request_timeout_seconds": 0.4, **changes}))
+
+    def test_a_slow_request_is_cut_off_wherever_it_stops(self):
+        body = body_for("claude")
+        for name, limits, reason in (
+            ("request", {}, b"request_timeout"),
+            ("session", {"max_wall_seconds": 0.4, "request_timeout_seconds": 9},
+             b"wall_clock_exhausted"),
+        ):
+            upstream, broker = self.quick(**limits)
+            head = self.head(broker, length=len(body))
+            data = head + body
+            for cut in (0, 10, len(head) - 1, len(head), len(data) - 1):
+                with self.subTest(name=name, cut=cut), common.dial(broker.endpoint) as sock:
+                    started = time.monotonic()
+                    sock.sendall(data[:cut])
+                    self.assertIn(reason, sock.recv(4096))
+                    self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual((upstream.dials, self.counts(broker)["denied"]), (0, 5))
+
+    def test_a_dripping_worker_does_not_extend_the_deadline(self):
+        for data in (b"X: " + b"x" * 200, None):
+            upstream, broker = self.quick()
+            head = self.head(broker, length=500)
+            with common.dial(broker.endpoint) as sock:
+                started = time.monotonic()
+                sock.sendall(head[:-2] if data else head)
+                sock.settimeout(0.05)
+                reply = b""
+                while not reply and time.monotonic() - started < 5:
+                    sock.sendall(b"x")
+                    try:
+                        reply = sock.recv(4096)
+                    except TimeoutError:
+                        pass
+                self.assertIn(b"request_timeout", reply)
+                self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(upstream.dials, 0)
+
+    def test_an_oversized_body_is_refused_before_it_is_sent(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream, limits=caps(max_request_bytes=2))
+        for length in (3, 99, 20_000_000):
+            with common.dial(broker.endpoint, timeout=1) as sock:
+                sock.sendall(self.head(broker, length=length))
+                self.assertIn(b"request_too_large", sock.recv(4096))
+        self.assertEqual(self.counts(broker)["denied"], 3)
+        self.assertEqual(broker.ledger.entries()[-1]["fields"]["request_bytes"], 20_000_000)
+
+    def test_expect_is_refused_and_never_continued(self):
+        broker = self.broker(self.upstream())
+        for length in (2, 20_000_000):
+            for value in ("100-continue", "100-Continue", "", "x"):
+                with common.dial(broker.endpoint, timeout=1) as sock:
+                    sock.sendall(self.head(broker, "Expect: " + value, length=length))
+                    reply = sock.recv(4096)
+                self.assertTrue(reply.startswith(b"HTTP/1.1 417 "), reply)
+                self.assertIn(b"expect_refused", reply)
+
+    def test_connections_are_bounded(self):
+        with mock.patch.object(live_broker, "MAX_CONNECTIONS", 3):
+            upstream = self.upstream()
+            broker = self.broker(upstream)
+            idle = [common.dial(broker.endpoint) for _ in range(3)]
+            for sock in idle:
+                self.addCleanup(sock.close)
+            deadline = time.monotonic() + 5
+            while len(broker._connections) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            for _ in range(4):
+                with common.dial(broker.endpoint, timeout=2) as sock:
+                    reply = sock.recv(4096)
+                self.assertTrue(reply.startswith(b"HTTP/1.1 503 "), reply)
+                self.assertEqual(json.loads(reply.partition(b"\r\n\r\n")[2]),
+                                 {"error": {"type": "policy", "reason": "too_many_connections"}})
+            for sock in idle:
+                sock.close()
+            self.assertEqual(self.counts(broker)["reasons"], {"too_many_connections": 4})
+            self.assertEqual(self.events(broker), [
+                ("broker_deny", n, "too_many_connections") for n in range(1, 5)])
+            self.assertEqual(self.call(broker)[0], 200)
+
+    def slow_ledger(self, broker, kind, seconds):
+        append = broker.ledger.append
+
+        def slow(name, **fields):
+            if name == kind:
+                time.sleep(seconds)
+            return append(name, **fields)
+
+        return mock.patch.object(broker.ledger, "append", slow)
+
+    def test_time_spent_on_the_ledger_counts(self):
+        upstream, broker = self.quick(request_timeout_seconds=0.2)
+        with self.slow_ledger(broker, "broker_allow", 0.3):
+            self.refused(broker, 408, "budget", "request_timeout")
+        seen = self.counts(broker)
+        # The deadline passed before the dial, so there was none.
+        self.assertEqual((upstream.dials, seen["dial_attempts"], seen["cancelled"]), (0, 0, 1))
+        self.assertIsNone(seen["budget"]["latched"])
+
+    def test_a_late_reply_is_paid_for_and_withheld(self):
+        for limits, status, reason in (
+            ({}, 408, "request_timeout"),
+            ({"max_wall_seconds": 0.4, "request_timeout_seconds": 9}, 403,
+             "wall_clock_exhausted"),
+        ):
+            with self.subTest(reason=reason):
+                upstream, broker = self.quick(**limits)
+                with self.slow_ledger(broker, "broker_usage", 0.5):
+                    self.refused(broker, status, "budget", reason)
+                seen = self.counts(broker)
+                self.assertEqual((seen["withheld"], seen["delivered_writes"], seen["denied"],
+                                  seen["budget"]["total_tokens"]), (1, 0, 0, 5))
+                self.assertEqual(self.events(broker), [
+                    ("broker_allow", 1, None), ("broker_usage", 1, None),
+                    ("broker_withheld", 1, reason)])
+
+    def test_a_worker_that_does_not_read_is_dropped_at_the_deadline(self):
+        upstream = self.upstream(ok(text="x" * 8_000_000))
+        broker = self.broker(upstream, limits=caps(
+            max_response_bytes=9_000_000, request_timeout_seconds=1.5))
+        body = body_for("claude")
+        with common.dial(broker.endpoint) as sock:
+            sock.sendall(self.head(broker, length=len(body)) + body)
+            self.assertEqual(sock.recv(8), b"HTTP/1.1")
+            started = time.monotonic()
+            seen = self.counts(broker)
+            self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual((seen["delivered_writes"], seen["worker_write_errors"]), (0, 1))
+        self.assertEqual(self.events(broker)[-1],
+                         ("broker_write_error", 1, "worker_write_failed"))
+
+
+class OrderTests(BrokerCase):
+    def held(self, broker, name, act):
+        """Start one call, stop it in front of a broker method, act, and let it go on."""
+        reached, resume, results = threading.Event(), threading.Event(), []
+        original = getattr(broker, name)
+
+        def wait(*arguments):
+            if not reached.is_set():
+                reached.set()
+                resume.wait(10)
+            return original(*arguments)
+
+        with mock.patch.object(broker, name, wait):
+            worker = threading.Thread(target=lambda: results.append(self.call(broker)))
+            worker.start()
+            self.assertTrue(reached.wait(10))
+            act()
+            resume.set()
+            worker.join(10)
+        return results[0]
+
+    def cancelled(self, reason):
+        return 403, {"error": {"type": "budget", "reason": reason}}
+
+    def test_a_latch_cancels_a_call_that_has_not_dialled(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+
+        def second():
+            upstream.reply = (200, {}, b"{}")
+            self.refused(broker, 502, "upstream_error", "usage_missing_or_invalid")
+
+        self.assertEqual(self.held(broker, "_connect", second), self.cancelled("budget_latched"))
+        seen = self.counts(broker)
+        self.assertEqual((upstream.dials, len(upstream.requests), seen["dial_attempts"],
+                          seen["cancelled"], seen["budget"]["in_flight"]), (1, 1, 1, 1, 0))
+        self.assertEqual(seen["budget"]["latched"], "usage_missing_or_invalid")
+        self.assertEqual(self.events(broker)[-1], ("broker_cancel", 1, "budget_latched"))
+
+    def test_a_latch_during_the_handshake_stops_the_request(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+        connect = broker._connect
+
+        def latch_after(ticket):
+            tls = connect(ticket)
+            broker.budget.latch("usage_unknown")
+            return tls
+
+        with mock.patch.object(broker, "_connect", latch_after):
+            self.assertEqual(self.call(broker), self.cancelled("budget_latched"))
+        seen = self.counts(broker)
+        self.assertEqual((upstream.dials, upstream.requests, seen["cancelled"],
+                          seen["dial_attempts"]), (1, [], 1, 1))
+
+    def test_close_cancels_what_was_not_sent(self):
+        upstream = self.upstream()
+        for shared in (False, True):
+            broker = self.broker(upstream, limits=live_broker.Budget(CAPS) if shared else CAPS)
+            closing = threading.Thread(target=broker.close)
+
+            def close():
+                closing.start()
+                deadline = time.monotonic() + 5
+                while not broker.budget._closed and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+            self.assertEqual(self.held(broker, "_connect", close),
+                             self.cancelled("broker_closed"))
+            closing.join(10)
+            self.assertEqual((upstream.dials, broker.snapshot()["cancelled"]), (0, 1))
+            self.assertEqual(broker.snapshot()["budget"]["latched"],
+                             None if shared else "broker_closed")
+
+    def test_close_waits_for_calls_that_were_sent(self):
+        received, gate = threading.Event(), threading.Event()
+
+        def slow(handler):
+            received.set()
+            gate.wait(10)
+            handler.reply(*ok()[::2])
+
+        broker = self.broker(self.upstream(slow))
+        idle = common.dial(broker.endpoint)
+        self.addCleanup(idle.close)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(self.call(broker)))
+        worker.start()
+        self.assertTrue(received.wait(10))
+        closing = threading.Thread(target=broker.close)
+        closing.start()
+        closing.join(0.3)
+        self.assertTrue(closing.is_alive())
+        gate.set()
+        closing.join(10)
+        self.assertFalse(closing.is_alive())
+        # Settled and written down before close() returned, and not delivered any more.
+        budget = broker.snapshot()["budget"]
+        self.assertEqual((budget["total_tokens"], budget["in_flight"], budget["latched"]),
+                         (5, 0, "broker_closed"))
+        self.assertEqual([kind for kind, _, _ in self.events(broker)],
+                         ["broker_allow", "broker_usage", "broker_withheld"])
+        worker.join(10)
+        self.assertEqual(results, [self.cancelled("broker_closed")])
 
     def test_a_latch_also_withholds_calls_that_are_still_open(self):
-        budget = live_broker.Budget(CAPS)
-        first, second = budget.reserve(1), budget.reserve(1)
-        budget.abandon(first, "usage_unknown")
-        totals, latched = budget.settle(second, live_broker.read_usage("claude", {"usage": USAGE}))
-        self.assertEqual((totals["total_tokens"], latched), (5, "usage_unknown"))
+        broker = self.broker(self.upstream())
+        self.assertEqual(
+            self.held(broker, "_settle", lambda: broker.budget.latch("usage_unknown")),
+            self.cancelled("budget_latched"))
+        seen = self.counts(broker)
+        self.assertEqual((seen["withheld"], seen["budget"]["total_tokens"]), (1, 5))
+
+
+class EvidenceTests(BrokerCase):
+    FAILED = 500, {"error": {"type": "broker_error"}}
+
+    def test_a_missing_entry_stops_every_later_call(self):
+        # The stage, the reply that leads to it, the request, and what was spent.
+        for kind, reply, request, dials, spent in (
+            ("broker_allow", ok(), {}, 0, 0),
+            ("broker_usage", ok(), {}, 1, 5),
+            ("broker_deny", ok(), {"method": "GET"}, 0, 0),
+            ("broker_upstream_error", (500, {}, b"{}"), {}, 1, 0),
+            ("broker_upstream_error", ok({"input_tokens": 1, "output_tokens": 17}), {}, 1, 18),
+        ):
+            for error in (OSError, HarnessRefusal("ledger_short_write"), RuntimeError):
+                with self.subTest(kind=kind, error=error):
+                    upstream = self.upstream(reply)
+                    broker = self.broker(upstream)
+                    with self.fail_ledger(broker, kind, error=error):
+                        self.assertEqual(self.call(broker, **request), self.FAILED)
+                    seen = self.counts(broker)
+                    budget = seen["budget"]
+                    self.assertIsNotNone(budget["latched"])
+                    if reply[0] == 200 and spent != 18:
+                        self.assertEqual(budget["latched"], "audit_write_failed")
+                    self.assertEqual((budget["in_flight"], budget["total_tokens"]), (0, spent))
+                    self.assertEqual(set(broker.budget._reserved.values()), {0})
+                    self.assertEqual(seen["reasons"]["audit_write_failed"], 1)
+                    self.assertEqual((seen["internal_errors"], seen["delivered_writes"]), (1, 0))
+                    upstream.reply = ok()
+                    self.refused(broker, 403, "budget", "budget_latched")
+                    self.assertEqual(upstream.dials, dials)
+
+    def test_a_missing_entry_about_an_unsent_call_stops_every_later_call(self):
+        upstream = self.upstream(plain=True)
+        broker = self.broker(upstream)
+        with self.fail_ledger(broker, "broker_upstream_error"):
+            self.assertEqual(self.call(broker), self.FAILED)
+        self.assertEqual(self.counts(broker)["budget"]["latched"], "audit_write_failed")
+        self.refused(broker, 403, "budget", "budget_latched")
+
+    def test_real_write_and_sync_failures(self):
+        write = os.write
+        for name, broken in (
+            ("write", mock.patch.object(common.os, "write", side_effect=OSError)),
+            ("short", mock.patch.object(common.os, "write",
+                                        lambda fd, data: write(fd, data[:10]))),
+            ("sync", mock.patch.object(common.os, "fsync", side_effect=OSError)),
+        ):
+            with self.subTest(name=name):
+                upstream = self.upstream()
+                broker = self.broker(upstream)
+                with broken:
+                    self.assertEqual(self.call(broker), self.FAILED)
+                # Nobody knows what the file holds now, so it takes no more entries.
+                self.assertEqual(self.call(broker), self.FAILED)
+                self.assertEqual(self.counts(broker)["budget"]["latched"], "audit_write_failed")
+                self.assertEqual(upstream.dials, 0)
+                self.assertEqual(codes_of(broker.ledger.append, "x"),
+                                 ["ledger_write_failed_before"])
+
+    def test_a_broker_that_cannot_record_its_start_does_not_start(self):
+        ledger = self.new_ledger()
+        ledger.close()
+        self.assertEqual(
+            codes_of(LiveBroker, "claude", load_secret(self.folder, self.key.encode()), CAPS,
+                     TRUSTED.ca, ledger, local_tls_upstream=("127.0.0.1", 9)),
+            ["audit_write_failed"])
+
+    def test_an_internal_error_ends_the_session(self):
+        broker = self.broker(self.upstream())
+        with mock.patch.object(broker, "_check_body", side_effect=KeyError(self.key)):
+            self.assertEqual(self.call(broker), self.FAILED)
+        self.assertEqual(self.counts(broker)["budget"]["latched"], "internal_error")
+        self.assertEqual(self.events(broker), [("broker_internal_error", 1, "internal_error")])
+        self.assert_ledger_is_clean(broker)
+
+    def test_parallel_totals_are_recorded_in_order(self):
+        broker = self.broker(self.upstream())
+        threads = [threading.Thread(target=self.call, args=(broker,)) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        entries = self.assert_ledger_is_clean(broker)
+        spent = [e["fields"] for e in entries if e["kind"] == "broker_usage"]
+        self.assertEqual([e["totals"]["total_tokens"] for e in spent],
+                         list(range(5, 65, 5)))
+        self.assertEqual(sorted(e["call_id"] for e in spent), list(range(1, 13)))
+        allowed = [e["fields"] for e in entries if e["kind"] == "broker_allow"]
+        self.assertEqual({e["call_id"] for e in allowed}, {e["call_id"] for e in spent})
+        size = len(body_for("claude"))
+        self.assertEqual({(e["reserved_input_tokens"], e["reserved_output_tokens"])
+                          for e in allowed}, {(size, 16)})
+
+    def test_a_reply_that_cannot_be_written_is_not_delivered(self):
+        broker = self.broker(self.upstream())
+        with mock.patch.object(common.QuietHandler, "reply", side_effect=BrokenPipeError):
+            self.assertEqual(self.raw(broker, self.head(broker, length=2) + b"{}"), b"")
+            body = body_for("claude")
+            self.assertEqual(self.raw(broker, self.head(broker, length=len(body)) + body), b"")
+            seen = self.counts(broker)
+        self.assertEqual((seen["denied"], seen["admitted"], seen["delivered_writes"],
+                          seen["worker_write_errors"], seen["dial_attempts"]), (1, 1, 0, 2, 1))
+        self.assertEqual(seen["budget"]["total_tokens"], 5)
+        self.assertEqual([kind for kind, _, _ in self.events(broker)], [
+            "broker_deny", "broker_write_error", "broker_allow", "broker_usage",
+            "broker_write_error"])
+
+    def test_every_admitted_call_has_one_outcome(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+        for options in ({}, {"method": "GET"}, {"body": b"["}, {}, {"headers": {"Expect": "x"}}):
+            self.call(broker, **options)
+        upstream.reply = (503, {}, b"")
+        self.call(broker)
+        self.call(broker)
+        seen = self.counts(broker)
+        reasons = seen.pop("reasons")
+        seen.pop("budget")
+        self.assertEqual(seen, {
+            "admitted": 3, "denied": 4, "dial_attempts": 3, "cancelled": 0,
+            "upstream_errors": 1, "withheld": 0, "delivered_writes": 2,
+            "worker_write_errors": 0, "internal_errors": 0})
+        self.assertEqual(sum(reasons.values()), 5)
 
 
 # --------------------------------------------------------------------------
@@ -1066,7 +2114,7 @@ out = {"environment": dict(os.environ), "calls": [], "paths": {}, "files": 0}
 def call(method, target, **headers):
     link = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     headers = {"Host": "api.anthropic.com", "x-api-key": "TL_FAKE_ONLY_LOCAL_TEST_KEY", **headers}
-    link.request(method, target, b'{"max_tokens":5}', headers)
+    link.request(method, target, os.environ["REQUEST_BODY"].encode(), headers)
     reply = link.getresponse()
     out["calls"].append([reply.status, dict(reply.getheaders()), reply.read().decode()])
     link.close()
@@ -1118,7 +2166,8 @@ class BoxedBrokerTests(BrokerCase):
                             local_tls_upstream=upstream.address)
         self.addCleanup(broker.close)
         environment = dict(preflight.worker_environment(trial),
-                           UPSTREAM_PORT=str(upstream.address[1]))
+                           UPSTREAM_PORT=str(upstream.address[1]),
+                           REQUEST_BODY=body_for("claude").decode())
         hidden = [secret_path, trial.control, ledger.path, broker.endpoint[1],
                   "/proc/%d/environ" % os.getpid(), "/proc/%d/mem" % os.getpid()]
         result = netbox.run_boxed(
@@ -1132,6 +2181,7 @@ class BoxedBrokerTests(BrokerCase):
 
         # The mock provider accepted the injected key, and the worker got its reply.
         self.assertEqual([call[0] for call in seen["calls"]], [200, 403, 403])
+        self.assertTrue(broker.wait_idle(10))
         self.assertEqual(json.loads(seen["calls"][0][2]), {"text": "verified", "usage": USAGE})
         self.assertEqual((upstream.dials, len(upstream.requests)), (1, 1))
         self.assertIn(("x-api-key", self.key), upstream.requests[0][1])
@@ -1151,6 +2201,27 @@ class BoxedBrokerTests(BrokerCase):
         kinds = [entry["kind"] for entry in ledger.entries()]
         self.assertEqual(kinds, ["broker_start", "broker_allow", "broker_usage",
                                  "broker_deny", "broker_deny"])
+
+    def test_a_key_the_box_could_read_under_another_name_is_refused(self):
+        trial = fixture_gen.Trial("broker")
+        self.addCleanup(trial.close)
+        path = os.path.join(trial.control, "upstream.key")
+        with open(path, "xb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(self.key.encode())
+        grants = trial.read_only + trial.read_write
+        os.link(path, trial.path("work/alias"))
+        code = "import hashlib; print(hashlib.sha256(open('alias', 'rb').read()).hexdigest())"
+        result = netbox.run_boxed(
+            [netbox.PYTHON, "-B", "-I", "-S", "-c", code], preflight.worker_environment(trial),
+            trial.path("work"), MODE, netbox.UNGATED,
+            read_only=trial.read_only, read_write=trial.read_write)
+        # The box really can read it, so the load has to fail.
+        self.assertEqual(result.stdout.decode().strip(), common.digest(self.key.encode()))
+        self.assertEqual(codes_of(BrokerSecret.load, path, grants),
+                         ["broker_secret_multiply_linked"])
+        os.unlink(trial.path("work/alias"))
+        self.assertEqual(codes_of(BrokerSecret.load, path, grants), [])
 
     @staticmethod
     def files_with(root, needle):

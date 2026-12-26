@@ -4,7 +4,8 @@
 The broker runs outside the box. A boxed worker reaches it over a bridged Unix socket and
 speaks plain HTTP to it. The broker checks the request, reserves budget, and only then opens
 a verified TLS connection, adds the credential and sends one request. It never retries,
-follows a redirect or uses a proxy.
+follows a redirect or uses a proxy. broker_http.py holds the framing rules and
+broker_requests.py the rules for a request body.
 
 LIVE_MODE_UNLOCKED is a constant in this file on purpose. No environment variable, flag,
 file or authorization changes it. While it is False the only address this module dials is
@@ -13,9 +14,7 @@ any other address, so changing the constant alone does not open live mode either
 """
 
 import dataclasses
-import http.client
 import io
-import math
 import os
 import re
 import socket
@@ -24,13 +23,15 @@ import stat
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import allowlist_proxy as gateway  # noqa: E402
+import broker_http  # noqa: E402
+import broker_requests  # noqa: E402
 import common  # noqa: E402
+import netbox  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
 
 # Opening live mode is a reviewed source change here and in require_loopback_target().
@@ -38,21 +39,31 @@ LIVE_MODE_UNLOCKED = False
 
 LOOPBACK = "127.0.0.1"
 # Public roots are years old. A test CA is made minutes before use, so while live mode is
-# locked a loopback port that relays to a provider still fails certificate checks.
+# locked a loopback port that relays to a provider fails the check of a context made here.
 TEST_CA_MAX_AGE = 7 * 86400
+# Forward-secret AEAD suites for TLS 1.2. Every TLS 1.3 suite is one already.
+TLS12_CIPHERS = (
+    "ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-CHACHA20-POLY1305", "ECDHE-RSA-CHACHA20-POLY1305",
+)
 
 FORWARD_HEADERS = {
     "claude": ("content-type", "accept", "anthropic-version", "anthropic-beta"),
     "codex": ("content-type", "accept"),
 }
-# Stored state on the provider's side can add tools, input or output nobody checked here.
-REMOTE_STATE = ("background", "conversation", "previous_response_id", "prompt")
-OUTPUT_LIMITS = ("max_tokens", "max_output_tokens")
 
 PROXY_VARIABLES = {
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
 }
+
+# Open worker connections per broker, each with one thread. More are turned away.
+MAX_CONNECTIONS = 32
+# How long, and for how many bytes, a refused worker may go on sending before the close.
+LINGER_SECONDS, LINGER_BYTES = 0.5, 1024 * 1024
+
+MAX_CALLS, MAX_TOKENS, MAX_SECONDS = 1_000_000, 2**31 - 1, 86400
 
 _CREDENTIAL_NAME = re.compile(r"api[-_]?key|auth|token|secret|credential|password|cookie")
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]{1,1024}")
@@ -62,25 +73,28 @@ _SECRET = re.compile(rb"[A-Za-z0-9._~+/=-]{16,512}")
 # Status line, headers and chunk framing, on top of the body limit.
 _FRAMING_ALLOWANCE = 64 * 1024
 
+# Where a request ended, and the ledger entry that says so.
+_LEDGER_KINDS = {
+    "denied": "broker_deny", "cancelled": "broker_cancel",
+    "upstream_errors": "broker_upstream_error", "withheld": "broker_withheld",
+}
+
 
 class _Refused(Exception):
-    """An answer other than the upstream reply. Holds fixed strings only."""
+    """An answer other than the upstream reply. Holds fixed strings only.
 
-    def __init__(self, status, kind, reason):
+    outcome is the counter it belongs to. answer replaces the usual error object.
+    """
+
+    def __init__(self, status, kind, reason, outcome="denied", answer=None):
         super().__init__(reason)
         self.status, self.kind, self.reason = status, kind, reason
+        self.outcome = outcome
+        self.answer = answer or {"type": kind, "reason": reason}
 
 
-class _Fault(Exception):
-    """The upstream call failed. sent tells whether the request may have been processed."""
-
-    def __init__(self, reason, sent):
-        super().__init__(reason)
-        self.reason, self.sent = reason, sent
-
-
-class _ResponseTooLarge(Exception):
-    pass
+class _AuditFailed(Exception):
+    """A ledger entry could not be written. The budget is latched already."""
 
 
 # --------------------------------------------------------------------------
@@ -110,25 +124,115 @@ def require_no_proxy_environment(environment):
             raise HarnessRefusal("proxy_env_refused")
 
 
-def tls_context(ca_file):
+# --------------------------------------------------------------------------
+# Trusted files
+# --------------------------------------------------------------------------
+
+
+class _TrustedFile:
+    """A file opened one component at a time, so no link anywhere in its path is followed.
+
+    trusted_root is a directory, as a path or an open descriptor. The path has to lie below
+    it. From there down (from / without one) each directory must belong to root or this user,
+    and nobody else may write to it. A sticky directory of root such as /tmp is fine.
+
+    OSError, TypeError or ValueError mean that the path cannot be opened that way.
+    """
+
+    def __init__(self, path, trusted_root=None):
+        self.path = "/" + os.path.abspath(path).lstrip("/")
+        # O_PATH, because some directories can be searched but not listed.
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        root = "/"
+        if type(trusted_root) is int:
+            here = os.open(".", flags, dir_fd=trusted_root)
+            root = base = _path_of(here)
+        else:
+            here, base = os.open("/", flags), "/"
+            if trusted_root is not None:
+                root = "/" + os.path.abspath(trusted_root).lstrip("/")
+        # Device and inode of every directory on the way, and of the file.
+        self.identities = set()
+        self.exposed = False
+        self.handle = None
+        try:
+            if self.path == root or not _is_within(self.path, root):
+                raise ValueError("not below the trusted root")
+            *folders, leaf = os.path.relpath(self.path, base).split("/")
+            self._visit(here, base, root)
+            for part in folders:
+                inner = os.open(part, flags, dir_fd=here)
+                os.close(here)
+                here, base = inner, os.path.join(base, part)
+                self._visit(here, base, root)
+            self.folder = os.fstat(here)
+            self.handle = os.open(
+                leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=here)
+        finally:
+            os.close(here)
+        self.info = os.fstat(self.handle)
+        self.identities.add((self.info.st_dev, self.info.st_ino))
+
+    def _visit(self, handle, path, root):
+        info = os.fstat(handle)
+        self.identities.add((info.st_dev, info.st_ino))
+        if _is_within(path, root):
+            sticky = info.st_mode & stat.S_ISVTX and info.st_uid == 0
+            writable = stat.S_IMODE(info.st_mode) & 0o022 and not sticky
+            self.exposed |= bool(writable or info.st_uid not in (0, os.getuid()))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.handle)
+
+    def is_visible_through(self, grants):
+        """Whether one of these paths is the file or a directory above it, by any name."""
+        for grant in map(os.path.realpath, grants):
+            if _is_within(self.path, grant):
+                return True
+            try:
+                info = os.stat(grant)
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) in self.identities:
+                return True
+        return False
+
+    def read(self, limit):
+        """The content, if the open file is a regular one and still has the path asked for."""
+        data = common.read_descriptor(self.handle, limit)
+        if _path_of(self.handle) != self.path:
+            raise OSError("moved")
+        return data
+
+
+def _is_within(path, folder):
+    return os.path.commonpath((path, folder)) == folder
+
+
+def _path_of(handle):
+    return os.readlink("/proc/self/fd/%d" % handle)
+
+
+def tls_context(ca_file, trusted_root=None):
     """A client context that trusts only the certificates in one regular file."""
     try:
-        handle = os.open(
-            ca_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with _TrustedFile(ca_file, trusted_root) as file:
+            if (
+                stat.S_IMODE(file.info.st_mode) & 0o022 or file.exposed
+                or file.info.st_uid not in (0, os.getuid())
+            ):
+                raise HarnessRefusal("ca_bundle_writable_by_others")
+            data = file.read(4 * 1024 * 1024)
     except (OSError, TypeError, ValueError):
         raise HarnessRefusal("ca_bundle_unreadable") from None
-    try:
-        if stat.S_IMODE(os.fstat(handle).st_mode) & 0o022:
-            raise HarnessRefusal("ca_bundle_writable_by_others")
-        data = common.read_descriptor(handle, 4 * 1024 * 1024)
-    except OSError:
-        raise HarnessRefusal("ca_bundle_unreadable") from None
-    finally:
-        os.close(handle)
     if not data.strip():
         raise HarnessRefusal("ca_bundle_empty")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.set_ciphers(":".join(TLS12_CIPHERS))
     context.verify_mode = ssl.CERT_REQUIRED
     context.check_hostname = True
     context.hostname_checks_common_name = False
@@ -149,53 +253,51 @@ def tls_context(ca_file):
     return context
 
 
+# Known to load() only, so that a key cannot skip the checks of its file by accident.
+_LOADED = object()
+
+
 class BrokerSecret:
     """The upstream key. It leaves this object only as the header of an outbound request."""
 
     __slots__ = ("_value",)
 
-    def __init__(self, value):
+    def __init__(self, value, provenance=None):
+        if provenance is not _LOADED:
+            raise HarnessRefusal("broker_secret_not_loaded_from_file")
         if type(value) is not bytes or not _SECRET.fullmatch(value):
             raise HarnessRefusal("broker_secret_malformed")
         self._value = value
 
     @classmethod
-    def load(cls, path, box_paths=()):
+    def load(cls, path, box_paths=(), trusted_root=None):
         """Read a 0600 file in a 0700 directory. One final newline is tolerated.
 
-        box_paths are the paths a box was given. A key below one of them is refused.
+        box_paths are all paths a box was or will be given. A key that is visible through one
+        of them, or through what every box can read, is refused. So is a file with a second
+        name, because that name could be in a box. For trusted_root see _TrustedFile.
         """
-        path = os.path.abspath(path)
-        folder = os.path.dirname(path)
-        real = os.path.realpath(path)
-        for granted in map(os.path.realpath, box_paths):
-            if os.path.commonpath((real, granted)) == granted:
-                raise HarnessRefusal("broker_secret_visible_in_box")
+        if isinstance(box_paths, (str, bytes)):
+            # It would be read as a list of one-letter paths.
+            raise HarnessRefusal("box_paths_invalid")
         try:
-            parent = common.open_directory(folder)
-            try:
-                cls._require_private(parent)
-                handle = os.open(
-                    os.path.basename(path),
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                    dir_fd=parent,
-                )
-            finally:
-                os.close(parent)
-            try:
-                cls._require_private(handle)
-                data = common.read_descriptor(handle, 4096)
-            finally:
-                os.close(handle)
-        except OSError:
+            with _TrustedFile(path, trusted_root) as file:
+                if file.is_visible_through((*box_paths, *netbox.SYSTEM_READ_ONLY)):
+                    raise HarnessRefusal("broker_secret_visible_in_box")
+                if not stat.S_ISREG(file.info.st_mode):
+                    raise HarnessRefusal("not_a_regular_file")
+                for info, mode in ((file.folder, 0o700), (file.info, 0o600)):
+                    if stat.S_IMODE(info.st_mode) != mode or info.st_uid != os.getuid():
+                        raise HarnessRefusal("broker_secret_not_private")
+                if file.exposed:
+                    raise HarnessRefusal("broker_secret_path_writable_by_others")
+                data = file.read(4096)
+                # Last, so that a name added while the file was read counts as well.
+                if os.fstat(file.handle).st_nlink != 1:
+                    raise HarnessRefusal("broker_secret_multiply_linked")
+        except (OSError, TypeError, ValueError):
             raise HarnessRefusal("broker_secret_unreadable") from None
-        return cls(data.removesuffix(b"\n"))
-
-    @staticmethod
-    def _require_private(handle):
-        info = os.fstat(handle)
-        if stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.getuid():
-            raise HarnessRefusal("broker_secret_not_private")
+        return cls(data.removesuffix(b"\n"), _LOADED)
 
     def header(self, vendor):
         if vendor == "claude":
@@ -217,7 +319,7 @@ class BrokerSecret:
 # --------------------------------------------------------------------------
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class BudgetCaps:
     max_calls: int
     max_input_tokens: int
@@ -231,83 +333,166 @@ class BudgetCaps:
 
     def __post_init__(self):
         for field in dataclasses.fields(self):
-            value = getattr(self, field.name)
-            if field.name == "max_retries":
-                valid = type(value) is int and value == 0
-            elif field.name.endswith("_seconds"):
-                valid = type(value) in (int, float) and math.isfinite(value) \
-                    and 0 < value <= 86400
-            else:
-                valid = type(value) is int and value > 0
-            if not valid:
-                raise HarnessRefusal("cap_invalid:" + field.name)
+            name, value = field.name, getattr(self, field.name)
+            low, high, types = 1, MAX_TOKENS, (int,)
+            if name == "max_retries":
+                low = high = 0
+            elif name == "max_calls":
+                high = MAX_CALLS
+            elif name.endswith("_bytes"):
+                high = common.MAX_BODY
+            elif name.endswith("_seconds"):
+                low, high, types = 0, MAX_SECONDS, (int, float)
+            # Comparing needs no conversion, so a huge int cannot overflow. NaN fails too.
+            valid = type(value) in types and low <= value <= high
+            if not valid or (name.endswith("_seconds") and not value):
+                raise HarnessRefusal("cap_invalid:" + name)
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class Ticket:
-    """One reserved call: its deadline and the output tokens set aside for it."""
+    """One reserved call: its deadline and the most tokens it may turn out to have used."""
+    call_id: int
+    broker: int
     deadline: float
+    input_tokens: int
     output_tokens: int
 
 
 class Budget:
-    """All accounting under one lock. The first latch reason wins and is never cleared."""
+    """All accounting under one lock. The first latch reason wins and is never cleared.
+
+    Brokers that share a cap get the same instance. A call goes from reserved to sent to
+    ended, and latch(), close_broker() and these steps exclude each other.
+    """
 
     def __init__(self, caps):
         if type(caps) is not BudgetCaps:
             raise HarnessRefusal("caps_missing")
         self.caps = caps
+        # Held while a settled call is written down, so running totals are recorded in order.
+        self.settlement = threading.Lock()
         self._lock = threading.Lock()
         self._ends = time.monotonic() + caps.max_wall_seconds
         self._latched = None
-        self._calls = self._in_flight = self._reserved = 0
+        self._call_ids = self._brokers = self._calls = 0
+        self._closed = set()
+        # call_id to whether request bytes may have been sent.
+        self._open = {}
         self._used = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        self._reserved = dict(self._used)
 
-    def reserve(self, request_bytes, output_limit=None):
-        """Take a call slot, which is never given back, or refuse with a fixed reason."""
-        caps, now = self.caps, time.monotonic()
+    def add_broker(self):
         with self._lock:
-            left = min(caps.max_output_tokens - self._used["output_tokens"],
-                       caps.max_total_tokens - self._used["total_tokens"])
-            if self._latched:
-                reason = "budget_latched"
-            elif now >= self._ends:
-                reason = "wall_clock_exhausted"
-            elif self._calls >= caps.max_calls:
+            self._brokers += 1
+            return self._brokers
+
+    def close_broker(self, broker, latch=None):
+        """No call of this broker starts after this. latch stops all others as well."""
+        with self._lock:
+            self._closed.add(broker)
+            self._latched = self._latched or latch
+
+    def next_call_id(self):
+        with self._lock:
+            self._call_ids += 1
+            return self._call_ids
+
+    def deadline(self, accepted):
+        return min(self._ends, accepted + self.caps.request_timeout_seconds)
+
+    def late(self):
+        """The refusal of a request whose deadline has passed."""
+        if time.monotonic() >= self._ends:
+            return _Refused(403, "budget", "wall_clock_exhausted")
+        return _Refused(408, "budget", "request_timeout")
+
+    def _require_open(self, broker, deadline):
+        if broker in self._closed:
+            raise _Refused(403, "budget", "broker_closed")
+        if self._latched:
+            raise _Refused(403, "budget", "budget_latched")
+        if time.monotonic() >= deadline:
+            raise self.late()
+
+    def reserve(self, request_bytes, output_limit, call_id=None, broker=0, deadline=None):
+        """Take a call slot, which is never given back, or refuse with a fixed reason.
+
+        A token covers at least one byte of text, so the size of the request is an upper
+        bound for the input it holds. The provider can add a few tokens of its own.
+        """
+        caps = self.caps
+        spend = {"input_tokens": max(1, request_bytes), "output_tokens": output_limit}
+        spend["total_tokens"] = sum(spend.values())
+        if deadline is None:
+            deadline = self.deadline(time.monotonic())
+        if call_id is None:
+            call_id = self.next_call_id()
+        with self._lock:
+            self._require_open(broker, deadline)
+            reason = None
+            if self._calls >= caps.max_calls:
                 reason = "max_calls_reached"
             elif request_bytes > caps.max_request_bytes:
                 reason = "request_too_large"
-            elif left <= 0 or self._used["input_tokens"] >= caps.max_input_tokens:
+            elif any(used >= getattr(caps, "max_" + name) for name, used in self._used.items()):
                 reason = "token_cap_reached"
-            elif (output_limit or 1) > left - self._reserved:
-                reason = "output_limit_over_headroom"
             else:
-                self._calls += 1
-                self._in_flight += 1
-                self._reserved += output_limit or 0
-                return Ticket(min(self._ends, now + caps.request_timeout_seconds),
-                              output_limit or 0)
-        raise _Refused(403, "budget", reason)
+                for name, count in spend.items():
+                    held = self._used[name] + self._reserved[name]
+                    if held + count > getattr(caps, "max_" + name):
+                        reason = name.replace("tokens", "over_headroom")
+                        break
+            if reason:
+                raise _Refused(403, "budget", reason)
+            self._calls += 1
+            self._open[call_id] = False
+            for name, count in spend.items():
+                self._reserved[name] += count
+        return Ticket(call_id, broker, deadline, spend["input_tokens"], output_limit)
+
+    def begin_send(self, ticket, dial_only=False):
+        """Refuse a call that must not start any more. Afterwards it counts as sent.
+
+        With dial_only the caller connects but sends no request bytes yet.
+        """
+        with self._lock:
+            self._require_open(ticket.broker, ticket.deadline)
+            if not dial_only:
+                self._open[ticket.call_id] = True
+
+    def require_deliverable(self, ticket):
+        with self._lock:
+            self._require_open(ticket.broker, ticket.deadline)
 
     def settle(self, ticket, usage):
-        """Add the reported usage. Returns the running totals and the latch reason, if any."""
-        caps = self.caps
+        """Add the reported usage. Returns the running totals and whether it is plausible.
+
+        More than was reserved means that a bound does not hold, so nothing may follow.
+        """
+        spent = usage["input_tokens"] + usage["output_tokens"]
+        consistent = (
+            usage["input_tokens"] <= ticket.input_tokens
+            and usage["output_tokens"] <= ticket.output_tokens
+            and usage["total_tokens"] == spent
+        )
         with self._lock:
-            self._end(ticket)
+            if self._end(ticket) is None:
+                raise RuntimeError("ticket ended twice")
             for name, count in usage.items():
                 self._used[name] += count
-            if (
-                self._used["input_tokens"] > caps.max_input_tokens
-                or self._used["output_tokens"] > caps.max_output_tokens
-                or self._used["total_tokens"] > caps.max_total_tokens
-            ):
-                self._latched = self._latched or "token_cap_exceeded"
-            return dict(self._used), self._latched
+            if not consistent:
+                self._latched = self._latched or "usage_inconsistent"
+            return dict(self._used), consistent
 
     def abandon(self, ticket, latch=None):
-        """End a call that reported no usage. latch blocks every later call."""
+        """End a call that reported no usage, unless it has ended. latch blocks later calls.
+
+        Nobody knows what a call that was sent has cost, so that always latches.
+        """
         with self._lock:
-            self._end(ticket)
+            if self._end(ticket):
+                latch = latch or "usage_unknown"
             self._latched = self._latched or latch
 
     def latch(self, reason):
@@ -315,12 +500,17 @@ class Budget:
             self._latched = self._latched or reason
 
     def _end(self, ticket):
-        self._in_flight -= 1
-        self._reserved -= ticket.output_tokens
+        """Whether the call was sent. None when it has already ended."""
+        sent = self._open.pop(ticket.call_id, None)
+        if sent is not None:
+            self._reserved["input_tokens"] -= ticket.input_tokens
+            self._reserved["output_tokens"] -= ticket.output_tokens
+            self._reserved["total_tokens"] -= ticket.input_tokens + ticket.output_tokens
+        return sent
 
     def snapshot(self):
         with self._lock:
-            return dict(self._used, calls=self._calls, in_flight=self._in_flight,
+            return dict(self._used, calls=self._calls, in_flight=len(self._open),
                         latched=self._latched)
 
 
@@ -352,38 +542,96 @@ def read_usage(vendor, reply):
 
 
 # --------------------------------------------------------------------------
-# Broker
+# Worker connections
 # --------------------------------------------------------------------------
 
 
-def _left(deadline):
-    left = deadline - time.monotonic()
-    if left <= 0:
+class _Admission:
+    """Server mixin: a bounded number of connections, each stamped with its accept time."""
+
+    broker = None
+
+    def process_request(self, request, _address):
+        accepted = time.monotonic()
+        if self.broker._enter(request):
+            try:
+                # socketserver hands the second argument to the handler as its client address.
+                threading.Thread(target=self.process_request_thread, args=(request, accepted),
+                                 daemon=True).start()
+                return
+            except RuntimeError:
+                self.broker._leave(request)
+        self.broker._turn_away(request, accepted)
+        self.shutdown_request(request)
+
+    def process_request_thread(self, request, accepted):
+        try:
+            super().process_request_thread(request, accepted)
+        finally:
+            self.broker._leave(request)
+
+    def handle_error(self, _request, _address):
+        # The base class would print the exception.
+        return
+
+
+def _write(connection, data, deadline, may_be_late):
+    """Send a whole reply before the deadline.
+
+    A short fixed error may still go out after it, if that needs no waiting.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 and not may_be_late:
         raise TimeoutError
-    return left
+    connection.settimeout(max(remaining, 0))
+    connection.sendall(data)
 
 
-class _BoundedReader(io.RawIOBase):
-    """Reads a TLS socket until a deadline or a byte limit, however slowly data arrives."""
+class _Connection(common.QuietHandler):
+    """One worker connection with one request. Only the reply format is the base class's."""
 
-    def __init__(self, tls, deadline, limit):
-        super().__init__()
-        self._tls, self._deadline, self._limit = tls, deadline, limit
+    broker = None
 
-    def readable(self):
-        return True
+    def setup(self):
+        self.connection = self.request
+        self.accepted = self.client_address
+        self.deadline = self.broker.budget.deadline(self.accepted)
+        self.stream = broker_http.Stream(self.connection, self.deadline, broker_http.MAX_HEAD)
+        self.wfile = io.BytesIO()
+        self.command, self.requestline, self.request_version = None, "", "HTTP/1.1"
+        # Set when the whole request was read.
+        self.complete = False
 
-    def readinto(self, buffer):
-        if self._limit <= 0:
-            raise _ResponseTooLarge
-        self._tls.settimeout(_left(self._deadline))
-        size = self._tls.recv_into(memoryview(buffer)[:self._limit])
-        self._limit -= size
-        return size
+    def handle(self):
+        if self.stream.started():
+            self.broker._handle(self)
 
-    def makefile(self, _mode):
-        """What http.client asks a socket for."""
-        return io.BufferedReader(self)
+    def deliver(self, status, reply, may_be_late):
+        """Format a reply, which only collects it in wfile, and send it in one piece."""
+        self.reply(status, reply, close=True)
+        _write(self.connection, self.wfile.getvalue(), self.deadline, may_be_late)
+
+    def finish(self):
+        """Close in a way that lets a worker that is still sending read its answer."""
+        if self.complete:
+            return
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = min(self.deadline, time.monotonic() + LINGER_SECONDS)
+            unread = LINGER_BYTES
+            while unread > 0:
+                self.connection.settimeout(broker_http.left(deadline))
+                size = len(self.connection.recv(65536))
+                if not size:
+                    break
+                unread -= size
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Broker
+# --------------------------------------------------------------------------
 
 
 def _fault_reason(error):
@@ -394,16 +642,24 @@ def _fault_reason(error):
         return "upstream_timeout"
     if isinstance(error, ssl.SSLError):
         return "tls_failure"
-    if isinstance(error, (http.client.HTTPException, ValueError)):
+    if isinstance(error, broker_http.TooLarge):
+        return "response_too_large"
+    if isinstance(error, ValueError):
         return "upstream_bad_response"
     return "upstream_unreachable"
 
 
 class LiveBroker:
-    """Serve one live ceiling to one worker, against a loopback HTTPS server only."""
+    """Serve one live ceiling to one worker, against a loopback HTTPS server only.
+
+    caps is a BudgetCaps, or a Budget that several brokers share. Without unix_path the
+    worker side listens on a loopback TCP port, which is for tests with fake keys only.
+    environment is checked in addition to the one of this process, never instead of it.
+    """
 
     def __init__(self, vendor, secret, caps, ca_file, ledger, unix_path=None,
-                 local_tls_upstream=None, broker_authorization=None, environment=None):
+                 local_tls_upstream=None, broker_authorization=None, environment=None,
+                 allowed_models=None):
         # First, so a locked broker reads no file and opens no socket. A matching
         # authorization is necessary for live mode but does not unlock it.
         self._upstream = require_loopback_target(local_tls_upstream)
@@ -414,42 +670,65 @@ class LiveBroker:
         if broker_authorization not in (None, self.policy.sha256()):
             raise HarnessRefusal("broker_authorization_mismatch")
         self._route = self.policy.routes[0]
-        self._environment = os.environ if environment is None else environment
-        require_no_proxy_environment(self._environment)
+        self._environment = {} if environment is None else environment
+        self._require_clean_environment()
         if type(secret) is not BrokerSecret:
             raise HarnessRefusal("broker_secret_missing")
         self._secret = secret
-        self.budget = Budget(caps)
+        try:
+            self._models = broker_requests.approved_models(vendor, allowed_models)
+        except ValueError:
+            raise HarnessRefusal("allowed_models_invalid") from None
+        self._shares_budget = type(caps) is Budget
+        self.budget = caps if self._shares_budget else Budget(caps)
         self._context = tls_context(ca_file)
         self.ledger = ledger
-        self._lock = threading.Lock()
-        self.counters = {"allowed": 0, "denied": 0, "failed": 0, "upstream_dials": 0,
-                         "delivered": 0}
+        # Every request adds one to exactly one of denied, admitted and, if it fails before
+        # either, internal_errors. Every admitted one then ends in one of cancelled (nothing
+        # was sent), upstream_errors, withheld (complete, but not to be delivered),
+        # delivered_writes, worker_write_errors or internal_errors. worker_write_errors also
+        # counts error replies that could not be written.
+        self.counters = dict.fromkeys((
+            "denied", "admitted", "dial_attempts", "cancelled", "upstream_errors", "withheld",
+            "delivered_writes", "worker_write_errors", "internal_errors"), 0)
         self.reasons = {}
-        ledger.append("broker_start", policy_sha256=self.policy.sha256(),
-                      caps=dataclasses.asdict(caps), live_mode_unlocked=LIVE_MODE_UNLOCKED)
-        broker = self
-
-        class Handler(common.QuietHandler):
-            def _handle(self):
-                broker._handle(self)
-
-            def __getattr__(self, name):
-                # Every method gets the same policy answer, also unknown ones.
-                if name.startswith("do_"):
-                    return self._handle
-                raise AttributeError(name)
-
-            def send_error(self, code, message=None, explain=None):
-                # The base class would quote the request.
-                broker._malformed(self)
-
-        self._service = common.Service(Handler, unix_path)
+        self._lock = threading.Condition()
+        self._connections = set()
+        self._broker = self.budget.add_broker()
+        try:
+            self._record("broker_start", {}, policy_sha256=self.policy.sha256(),
+                         caps=dataclasses.asdict(self.budget.caps),
+                         shared_budget=self._shares_budget, allowed_models=self._models,
+                         live_mode_unlocked=LIVE_MODE_UNLOCKED)
+        except _AuditFailed:
+            raise HarnessRefusal("audit_write_failed") from None
+        self._service = common.Service(
+            type("Handler", (_Connection,), {"broker": self}), unix_path,
+            type("Admission", (_Admission,), {"broker": self}))
         self.endpoint = self._service.endpoint
 
     def close(self):
-        self.budget.latch("broker_closed")
+        """Start no more calls, let the ones that were sent settle, then return.
+
+        On a shared budget the other brokers go on.
+        """
+        self.budget.close_broker(
+            self._broker, None if self._shares_budget else "broker_closed")
         self._service.close()
+        with self._lock:
+            for connection in self._connections:
+                try:
+                    # Whoever is still reading a request gets no more of it.
+                    connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+        if not self.wait_idle(self.budget.caps.request_timeout_seconds + 5):
+            self.budget.latch("shutdown_incomplete")
+
+    def wait_idle(self, timeout):
+        """Wait until every connection is finished. The counters are final only then."""
+        with self._lock:
+            return self._lock.wait_for(lambda: not self._connections, timeout)
 
     def snapshot(self):
         with self._lock:
@@ -462,235 +741,294 @@ class LiveBroker:
             if reason:
                 self.reasons[reason] = self.reasons.get(reason, 0) + 1
 
+    def _record(self, kind, facts, **more):
+        """Write one ledger entry. After a gap in the evidence no call may follow."""
+        try:
+            self.ledger.append(kind, **{**facts, **more})
+        except Exception:  # noqa: BLE001 - whatever it was, the entry is missing
+            self.budget.latch("audit_write_failed")
+            raise _AuditFailed from None
+
+    def _require_clean_environment(self):
+        require_no_proxy_environment(os.environ)
+        require_no_proxy_environment(self._environment)
+
     # ---- worker side ----
 
-    def _malformed(self, request):
-        self._answer(request, {}, lambda: self._refuse(400, "policy", "malformed_request"))
+    def _enter(self, connection):
+        with self._lock:
+            if len(self._connections) >= MAX_CONNECTIONS:
+                return False
+            self._connections.add(connection)
+            return True
 
-    def _handle(self, request):
-        facts = {}
-        self._answer(request, facts, lambda: self._serve(request, facts))
+    def _leave(self, connection):
+        with self._lock:
+            self._connections.discard(connection)
+            self._lock.notify_all()
+
+    def _turn_away(self, connection, accepted):
+        """Answer a connection there is no thread for. Never waits for the worker."""
+        facts = {"call_id": self.budget.next_call_id()}
+        _, status, answer = self._outcome(facts, self._refuse_busy)
+        body = common.canonical(answer).encode()
+        head = "HTTP/1.1 %d Refused\r\nContent-Type: application/json\r\n" \
+            "Content-Length: %d\r\nConnection: close\r\n\r\n" % (status, len(body))
+        self._send(facts, status, lambda: _write(
+            connection, head.encode("ascii") + body, accepted, may_be_late=True))
 
     @staticmethod
-    def _refuse(status, kind, reason):
+    def _refuse_busy():
+        raise _Refused(503, "policy", "too_many_connections")
+
+    @staticmethod
+    def _refuse(reason, status=403, kind="policy"):
         raise _Refused(status, kind, reason)
 
-    def _answer(self, request, facts, work):
-        """Send the result of work, or a fixed error. Nothing here quotes an exception."""
+    def _handle(self, connection):
+        facts = {"call_id": self.budget.next_call_id()}
+        success, status, reply = self._outcome(facts, lambda: self._serve(connection, facts))
+        self._send(facts, status,
+                   lambda: connection.deliver(status, reply, may_be_late=not success), success)
+
+    def _outcome(self, facts, work):
+        """Run work and return (success, status, reply). No reply quotes an exception."""
         try:
             try:
-                status, reply = work()
+                return True, 200, work()
             except _Refused as refusal:
-                upstream = refusal.kind == "upstream_error"
-                self._count("failed" if upstream else "denied", refusal.reason)
-                self.ledger.append("broker_upstream_error" if upstream else "broker_deny",
-                                   **dict(facts, reason=refusal.reason))
-                status = refusal.status
-                reply = {"error": {"type": refusal.kind, "reason": refusal.reason}}
+                self._count(refusal.outcome, refusal.reason)
+                self._record(_LEDGER_KINDS[refusal.outcome], facts, reason=refusal.reason)
+                return False, refusal.status, {"error": refusal.answer}
+        except _AuditFailed:
+            self._count("internal_errors", "audit_write_failed")
         except Exception:  # noqa: BLE001 - its text could hold request data
-            self._count("failed", "internal_error")
-            status, reply = 500, {"error": {"type": "broker_error"}}
-        try:
-            request.reply(status, reply, close=True)
-        except OSError:
-            pass
+            self.budget.latch("internal_error")
+            self._count("internal_errors", "internal_error")
+            try:
+                self._record("broker_internal_error", facts, reason="internal_error")
+            except _AuditFailed:
+                pass
+        return False, 500, {"error": {"type": "broker_error"}}
 
-    def _serve(self, request, facts):
-        headers = {}
-        for name, value in request.headers.items():
-            headers.setdefault(name.lower(), []).append(value.strip())
-        method, route = request.command, self._route
-        # request.path has leading slashes merged, the request line does not.
-        words = request.requestline.split()
-        authority, scheme, path, query = self._target(
-            method, words[1] if len(words) > 1 else "", headers)
+    def _send(self, facts, status, write, success=False):
+        """Write a reply. Success means that the kernel took it, not that it was read."""
         try:
-            body = None if method == "CONNECT" else request.read_body()
+            write()
+        except OSError:
+            self._count("worker_write_errors", "worker_write_failed")
+            try:
+                self._record("broker_write_error", facts, reply_status=status,
+                             reason="worker_write_failed")
+            except _AuditFailed:
+                pass
+        else:
+            if success:
+                self._count("delivered_writes")
+
+    def _serve(self, connection, facts):
+        """Check one request and make the call. Returns the body of a 200 reply."""
+        stream = connection.stream
+        try:
+            method, target, headers = broker_http.read_request(stream)
+        except TimeoutError:
+            raise self.budget.late() from None
+        except broker_http.TooLarge:
+            self._refuse("headers_too_large", 431)
+        except broker_http.BadRequestLine:
+            self._refuse("malformed_request", 400)
         except (OSError, ValueError):
-            body = None
+            self._refuse("malformed_headers", 400)
+        connection.command = method
+        forward = self._check_head(method, target, headers, facts)
+        try:
+            size = broker_http.body_length(headers)
+        except ValueError:
+            self._refuse("bad_body_framing")
+        facts["request_bytes"] = size
+        if size > self.budget.caps.max_request_bytes:
+            # Before any of it is read. The length is only what the worker declared.
+            self._refuse("request_too_large", kind="budget")
+        try:
+            body = stream.body(size)
+        except TimeoutError:
+            raise self.budget.late() from None
+        except (OSError, ValueError):
+            self._refuse("bad_body_framing")
+        connection.complete = not stream.pending
+        limit = self._check_body(body)
+        try:
+            # Again before the dial. Here a refusal costs no call.
+            require_loopback_target(self._upstream)
+            self._require_clean_environment()
+        except HarnessRefusal as refusal:
+            self._refuse(refusal.codes[0])
+        ticket = self.budget.reserve(
+            size, limit, facts["call_id"], self._broker, connection.deadline)
+        return self._call(ticket, facts, forward, body)
+
+    def _check_head(self, method, target, headers, facts):
+        """Apply the policy to everything but the body. Returns the headers to forward."""
+        route = self._route
+        hosts = headers.get("host", [])
+        authority = gateway.split_authority(hosts[0], route.port) if len(hosts) == 1 else None
+        path, _, query = target.partition("?")
         # The worker chooses these strings, so only expected ones are written down.
         facts.update(
             method=method if method in ("GET", "POST", "CONNECT") else "other",
             host=route.host if authority == (route.host, route.port) else "other",
             path=path if path == route.path else "other",
-            request_bytes=len(body or b""),
         )
-        verdict = gateway.decide(
-            self.policy, method, scheme, authority, path, query, headers, body)
+        if "expect" in headers:
+            # Never answered with 100 Continue, so no body is invited before it is checked.
+            self._refuse("expect_refused", 417)
+        if method != "CONNECT" and not target.startswith("/"):
+            self._refuse("target_form_refused")
+        # The worker's hop is a Unix socket, so the origin form stands for https.
+        verdict = gateway.decide_head(
+            self.policy, method, "https", authority, path, query, headers)
         if not verdict.allowed:
-            self._refuse(403, "policy", verdict.reason)
-        forward = self._forward_headers(request, headers)
-        parsed = common.strict_json(body)
-        limit = self._check_body(parsed)
-        ticket = self.budget.reserve(len(body), limit)
-        return self._call(ticket, facts, forward, body)
+            self._refuse(verdict.reason)
+        if target != route.path:
+            self._refuse("query_not_allowed")
+        if hosts[0] not in (route.host, "%s:%d" % (route.host, route.port)):
+            self._refuse("host_not_literal")
+        return self._forward_headers(headers)
 
-    @staticmethod
-    def _target(method, target, headers):
-        """Split a request target. The worker's hop is a Unix socket, so origin form is https."""
-        if method == "CONNECT":
-            return gateway.split_authority(target, None), "https", "", ""
-        if target.startswith("/"):
-            hosts = headers.get("host", [])
-            path, _, query = target.partition("?")
-            authority = gateway.split_authority(hosts[0], 443) if len(hosts) == 1 else None
-            return authority, "https", path, query
-        try:
-            parts = urlsplit(target)
-        except ValueError:
-            return None, "", "", ""
-        if "#" in target:
-            return None, "", "", ""
-        default = 443 if parts.scheme == "https" else 80
-        return (gateway.split_authority(parts.netloc, default), parts.scheme, parts.path,
-                parts.query)
-
-    def _forward_headers(self, request, headers):
-        """The few headers that go upstream. Refuses what decide() leaves to the caller."""
-        if request.headers.defects or request.headers.get_payload():
-            self._refuse(403, "policy", "malformed_headers")
+    def _forward_headers(self, headers):
+        """The few headers that go upstream. Refuses what the gateway leaves to the caller."""
         for name in headers:
             if name.startswith("proxy-"):
-                self._refuse(403, "policy", "proxy_header")
+                self._refuse("proxy_header")
             if name not in ("authorization", "x-api-key") and _CREDENTIAL_NAME.search(name):
-                self._refuse(403, "policy", "credential_header")
+                self._refuse("credential_header")
         forward = {"content-type": "application/json"}
         for name in FORWARD_HEADERS[self.vendor]:
             values = headers.get(name)
             if values is None:
                 continue
             if len(values) != 1 or not _HEADER_VALUE.fullmatch(values[0]):
-                self._refuse(403, "policy", "header_value_refused")
+                self._refuse("header_value_refused")
             forward[name] = values[0]
         if not _JSON_TYPE.fullmatch(forward["content-type"]):
-            self._refuse(403, "policy", "content_type_refused")
+            self._refuse("content_type_refused")
+        if forward.get("accept", "application/json") != "application/json":
+            self._refuse("accept_refused")
         return forward
 
-    def _check_body(self, parsed):
-        """Return the declared output limit, or None when the request names none."""
-        if parsed.get("stream", False) is not False:
-            # Usage is read from one JSON reply, so a stream could not be accounted for.
-            self._refuse(403, "policy", "streaming_not_supported")
-        if any(parsed.get(name) for name in REMOTE_STATE):
-            self._refuse(403, "policy", "remote_state_declared")
-        limits = [parsed[name] for name in OUTPUT_LIMITS if name in parsed]
-        if any(type(value) is not int or value <= 0 for value in limits):
-            self._refuse(403, "policy", "output_limit_invalid")
-        return max(limits, default=None)
+    def _check_body(self, body):
+        """Parse the body once and check it. Returns the declared output limit."""
+        try:
+            parsed = common.strict_json(body)
+        except ValueError:
+            self._refuse("body_not_strict_json")
+        verdict = gateway.decide_body(parsed)
+        if not verdict.allowed:
+            self._refuse(verdict.reason)
+        try:
+            return broker_requests.check(self.vendor, parsed, self._models)
+        except broker_requests.NotAllowed as refusal:
+            self._refuse(refusal.reason)
 
     # ---- upstream side ----
 
     def _call(self, ticket, facts, forward, body):
         """One upstream call for one ticket. Every way out ends the ticket exactly once."""
-        ended = False
-
-        def abandon(latch=None):
-            nonlocal ended
-            ended = True
-            self.budget.abandon(ticket, latch)
-
         try:
-            self.ledger.append("broker_allow", **facts)
-            self._count("allowed")
+            self._count("admitted")
+            self._record("broker_allow", facts, reserved_input_tokens=ticket.input_tokens,
+                         reserved_output_tokens=ticket.output_tokens)
             try:
-                status, data = self._exchange(ticket.deadline, forward, body)
-            except _ResponseTooLarge:
-                abandon("response_too_large")
-                self._refuse(502, "upstream_error", "response_too_large")
-            except _Fault as fault:
-                # The provider may have done the work, and nobody knows what it cost.
-                abandon("usage_unknown" if fault.sent else None)
-                self._refuse(502, "upstream_error", fault.reason)
-            except _Refused:
-                # Refused right before the dial, so nothing was sent.
-                abandon()
+                status, data = self._exchange(ticket, forward, body)
+            except _Refused as refusal:
+                # From begin_send(), so the worker's request never went out.
+                refusal.outcome = "cancelled"
                 raise
-            if 300 <= status < 400:
-                abandon()
-                self._refuse(403, "policy", "redirect")
+            except HarnessRefusal as refusal:
+                raise _Refused(403, "policy", refusal.codes[0], "cancelled") from None
+            except (OSError, ValueError, broker_http.TooLarge) as error:
+                reason = _fault_reason(error)
+                self.budget.abandon(
+                    ticket, "response_too_large" if reason == "response_too_large" else None)
+                raise self._upstream_error(reason) from None
             if status != 200:
-                # An error is not billed. Any other success is work without a usage report.
-                abandon("usage_unknown" if status < 300 else None)
-                self.ledger.append("broker_upstream_error", **dict(facts, status=status))
-                return (status if 400 <= status < 600 else 502,
-                        {"error": {"type": "upstream_error", "status": status}})
+                # Whether an error or a redirect is billed was never verified.
+                facts["status"] = status
+                if 300 <= status < 400:
+                    self.budget.abandon(ticket, "redirect_refused")
+                    raise _Refused(403, "policy", "redirect_refused", "upstream_errors")
+                self.budget.abandon(ticket, "upstream_non_200")
+                raise _Refused(
+                    status if status >= 400 else 502, "upstream_error", "upstream_non_200",
+                    "upstream_errors", {"type": "upstream_error", "status": status})
+            self._settle(ticket, facts, data)
             try:
-                echoed = self._secret.appears_in(data)
-                reply = common.strict_json(data)
-                # Again without the JSON escapes that could hide it.
-                echoed = echoed or self._secret.appears_in(common.canonical(reply).encode())
-                usage = read_usage(self.vendor, reply)
-            except (ValueError, RecursionError):
-                usage = None
-            if echoed:
-                abandon("upstream_secret_echo")
-                self._refuse(502, "upstream_error", "upstream_secret_echo")
-            if usage is None:
-                abandon("usage_missing_or_invalid")
-                self._refuse(502, "upstream_error", "usage_missing_or_invalid")
-            ended = True
-            totals, latched = self.budget.settle(ticket, usage)
-            self.ledger.append("broker_usage", **dict(
-                facts, usage=usage, totals=totals, latched=latched))
-            if latched:
-                self._refuse(403, "budget", latched)
-            self._count("delivered")
-            return 200, data
+                self.budget.require_deliverable(ticket)
+            except _Refused as refusal:
+                refusal.outcome = "withheld"
+                raise
+            return data
         finally:
-            if not ended:
-                abandon("internal_error")
+            # Does nothing when the ticket has ended.
+            self.budget.abandon(ticket)
 
-    def _connect(self, deadline):
+    @staticmethod
+    def _upstream_error(reason):
+        return _Refused(502, "upstream_error", reason, "upstream_errors")
+
+    def _settle(self, ticket, facts, data):
+        """Judge the body of a 200 reply and record what it cost, also when it is late."""
+        usage = None
+        echoed = self._secret.appears_in(data)
+        try:
+            reply = common.strict_json(data)
+            # Again without the JSON escapes that could hide it.
+            echoed = echoed or self._secret.appears_in(common.canonical(reply).encode())
+            usage = read_usage(self.vendor, reply)
+        except (ValueError, RecursionError):
+            pass
+        reason = "upstream_secret_echo" if echoed else "usage_missing_or_invalid"
+        if echoed or usage is None:
+            self.budget.abandon(ticket, reason)
+            raise self._upstream_error(reason)
+        with self.budget.settlement:
+            totals, consistent = self.budget.settle(ticket, usage)
+            self._record("broker_usage", facts, usage=usage, totals=totals,
+                         consistent=consistent, latched=self.budget.snapshot()["latched"])
+        if not consistent:
+            raise self._upstream_error("usage_inconsistent")
+
+    def _connect(self, ticket):
         # Both again right before the dial, because either could have changed since.
         address = require_loopback_target(self._upstream)
-        require_no_proxy_environment(self._environment)
-        self._count("upstream_dials")
-        raw = socket.create_connection(address, timeout=_left(deadline))
+        self._require_clean_environment()
+        self.budget.begin_send(ticket, dial_only=True)
+        timeout = broker_http.left(ticket.deadline)
+        self._count("dial_attempts")
+        raw = socket.create_connection(address, timeout=timeout)
         try:
-            raw.settimeout(_left(deadline))
+            raw.settimeout(broker_http.left(ticket.deadline))
             return self._context.wrap_socket(
                 raw, server_hostname=self._route.host, suppress_ragged_eofs=False)
         except BaseException:
             raw.close()
             raise
 
-    def _exchange(self, deadline, forward, body):
+    def _exchange(self, ticket, forward, body):
         """Send one request. Returns the status, and the body of a 200 reply."""
-        sent = False
-        try:
-            with self._connect(deadline) as tls:
-                head = ["%s %s HTTP/1.1" % (self._route.method, self._route.path),
-                        "Host: " + self._route.host,
-                        "Content-Length: %d" % len(body),
-                        "Accept-Encoding: identity", "Connection: close"]
-                head += ["%s: %s" % item for item in forward.items()]
-                message = memoryview(b"".join((
-                    "\r\n".join(head).encode("ascii"), b"\r\n",
-                    self._secret.header(self.vendor), b"\r\n", body)))
-                sent = True
-                while message:
-                    tls.settimeout(_left(deadline))
-                    message = message[tls.send(message[:65536]):]
-                return self._read_reply(tls, deadline)
-        except HarnessRefusal as refusal:
-            raise _Refused(403, "policy", refusal.codes[0]) from None
-        except (OSError, http.client.HTTPException, ValueError) as error:
-            raise _Fault(_fault_reason(error), sent) from None
-
-    def _read_reply(self, tls, deadline):
-        limit = self.budget.caps.max_response_bytes
-        with http.client.HTTPResponse(
-            _BoundedReader(tls, deadline, limit + _FRAMING_ALLOWANCE), method="POST"
-        ) as response:
-            response.begin()
-            if response.status != 200:
-                # Never read, so no provider text can reach the worker or a log.
-                return response.status, b""
-            if (response.length or 0) > limit:
-                raise _ResponseTooLarge
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise _ResponseTooLarge
-            if response.length:
-                raise http.client.IncompleteRead(b"")
-            return 200, data
+        with self._connect(ticket) as tls:
+            head = ["%s %s HTTP/1.1" % (self._route.method, self._route.path),
+                    "Host: " + self._route.host,
+                    "Content-Length: %d" % len(body),
+                    "Accept-Encoding: identity", "Connection: close"]
+            head += ["%s: %s" % item for item in forward.items()]
+            message = memoryview(b"".join((
+                "\r\n".join(head).encode("ascii"), b"\r\n",
+                self._secret.header(self.vendor), b"\r\n", body)))
+            self.budget.begin_send(ticket)
+            while message:
+                tls.settimeout(broker_http.left(ticket.deadline))
+                message = message[tls.send(message[:65536]):]
+            limit = self.budget.caps.max_response_bytes
+            stream = broker_http.Stream(tls, ticket.deadline, limit + _FRAMING_ALLOWANCE)
+            return broker_http.read_response(stream, limit)
