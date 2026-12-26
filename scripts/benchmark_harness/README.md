@@ -260,22 +260,56 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
   of root. The file must have exactly one name. Unlike the key it may be readable by all, and its
   directory needs no particular mode.
 * **Time.** One deadline runs from the accepted connection to the last byte of the answer. A body
-  that is declared too large is refused before it is read. At most 32 connections are open at once.
+  that is declared too large is refused before it is read. A broker has at most 32 active worker
+  handlers. A connection beyond that is accepted for a moment, answered with 503 and closed.
 * **Caps.** Every request must declare its output limit. That limit, and the size of the body in bytes
   as a bound for its input tokens, are reserved under one lock and have to fit all three token caps.
-  Several brokers can share one `Budget`. Closing one of them does not stop the others.
+  Several brokers can share one `Budget`. A clean close of one does not stop the others.
 * **Errors.** Redirects are not followed and nothing is retried. The worker sees fixed error
   objects, never text from the provider.
 
 Everything that leaves the cost of a sent call in doubt blocks all later calls: any status other than
 200, missing or odd `usage`, more tokens than were reserved, a reply that is broken, too large or not
-complete in time, and one that holds the key. So does a ledger entry that could not be written. A latch or `close()` also
-cancels calls that have not been sent and withholds replies that have not been delivered. `close()`
-waits until the calls that were sent are settled.
+complete in time, and one that holds the key. So does a ledger entry that could not be written.
 
-Each request has a `call_id` in the ledger. `snapshot()` counts it once as `denied` or `admitted`, and
-an admitted one again by how it ended. `delivered_writes` means that the kernel took the whole reply,
-not that the worker read it. The counters are final once `wait_idle()` returns.
+A latch or `close()` takes effect at three points, each decided under the lock of the budget:
+
+1. **Before the dial.** The call is cancelled. After it, a connection may still be opened.
+2. **Before the request is sent.** The call is cancelled, and no byte of the request goes out. This
+   authorizes the send, it is not the send itself. A latch that comes later does not stop the request.
+   It is sent and settled, and its reply is withheld.
+3. **At the first write to the worker**, when the reply is formatted. The reply is withheld and the
+   worker gets a 403. The check and the first write, of at most 16 KiB, are one step that never waits
+   for the worker. Once those bytes are with the kernel the reply is committed: a later latch or
+   `close()` does not take it back, and the rest follows until the deadline.
+
+`close()` returns when every handler has settled its call and written its last ledger entry, the ones
+that turn a connection away included. If that takes longer than its timeout, by default five seconds
+more than a request may take, it raises `shutdown_incomplete`, sets that flag in `snapshot()` and
+latches the budget, also a shared one. **The ledger must stay open then**, until a repeated `close()`
+returns. After a clean close the other brokers on a shared budget go on.
+
+Each request has a `call_id` in the ledger. `snapshot()` counts it in `requests` and in exactly one of
+these outcomes, which are final once `wait_idle()` returns `True`. A connection that sends nothing is
+not a request.
+
+| Outcome | Meaning |
+|---|---|
+| `denied` | Refused before a call was reserved |
+| `cancelled` | Reserved, but no byte of the request was sent |
+| `upstream_errors` | The provider's side failed, or its reply was refused |
+| `withheld` | Settled, but the kernel did not take the whole reply: a latch, a close, the deadline or a broken worker connection. In the last two cases a part may be out |
+| `delivered_writes` | The kernel took the whole reply. The worker may not have read it |
+| `internal_errors` | The broker failed, or could not record the reservation or the settlement |
+
+`admitted` counts the requests that reserved a call. None of them ends as `denied`, and every other
+outcome belongs to them, except for an internal error that came before the reservation. The other
+counters are not outcomes and overlap with them. `worker_write_errors` counts answers of any kind that
+could not be written, and `audit_failures` every ledger entry that failed. `audit_failed` is true from
+the first one on, also when the budget was latched for another reason before. On a shared budget
+`snapshot()["budget"]` has the failures of all brokers. A request keeps its outcome when the entry
+about it fails, but the worker then gets a 500. `reasons` counts the reasons of outcomes and of these
+faults together.
 
 Limits:
 
