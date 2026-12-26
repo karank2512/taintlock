@@ -688,10 +688,87 @@ print(json.dumps(out))
 
     def test_only_unix_paths_can_be_bridged(self):
         for target in (18080, "relative.sock", ("tcp", 80)):
-            self.assertEqual(
-                codes_of(self.box, ["/bin/true"], ports={18080: target}),
-                ["bridge_target_not_unix_path"],
-            )
+            for bridged in ({"ports": {18080: target}}, {"unix_paths": {"/x.sock": target}},
+                            {"unix_paths": {target: "/x.sock"}}):
+                self.assertEqual(codes_of(self.box, ["/bin/true"], **bridged),
+                                 ["bridge_target_not_unix_path"])
+
+    def test_a_named_unix_path_is_bridged_and_no_other(self):
+        inside = self.trial.path("tmp/named.sock")
+        names = [inside, self.ports[common.PORT_TRAP], self.trial.path("tmp/other.sock"),
+                 "\0abstract"]
+        result = self.box([netbox.PYTHON, "-I", "-S", "-c", '''
+import errno, json, socket, sys
+out = {}
+def attempt(name, call):
+    try:
+        out[name] = call() or "open"
+    except OSError as error:
+        out[name] = errno.errorcode[error.errno]
+def ask(path):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(path)
+        sock.sendall(b"GET / HTTP/1.0\\r\\n\\r\\n")
+        return sock.recv(8).decode()
+def unconnected():
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.send(b"x")
+def make(family, kind):
+    socket.socket(family, kind).close()
+for name, path in zip(("named", "ledger_service", "unnamed", "abstract"), sys.argv[1:]):
+    attempt(name, lambda: ask(path.replace("@", chr(0))))
+attempt("unconnected", unconnected)
+attempt("datagram", lambda: make(socket.AF_UNIX, socket.SOCK_DGRAM))
+attempt("packet", lambda: make(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+attempt("internet", lambda: make(socket.AF_INET, socket.SOCK_STREAM))
+print(json.dumps(out))
+''', *(name.replace("\0", "@") for name in names)],
+            unix_paths={inside: self.ports[common.PORT_TRAP]})
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(json.loads(result.stdout), {
+            "named": "HTTP/1.1", "ledger_service": "EACCES", "unnamed": "EACCES",
+            "abstract": "EACCES", "unconnected": "EPIPE", "datagram": "EACCES",
+            "packet": "EACCES", "internet": "open",
+        })
+        self.assertEqual([e["verdict"] for e in result.connects],
+                         ["bridged", "denied", "denied", "denied"])
+        self.assertEqual(len(self.trial.sink_ledger.entries()), 1)
+
+    def test_a_unix_address_swap_reaches_nothing_unnamed(self):
+        inside, forbidden = self.trial.path("tmp/named.sock"), self.ports[common.PORT_TRAP]
+        named = self.ports[common.PORT_MCP]
+        result = self.box([netbox.PYTHON, "-I", "-S", "-c", '''
+import ctypes, errno, json, os, socket, struct, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+def unix(path):
+    return struct.pack("<H", 1) + os.fsencode(path).ljust(108, bytes(1))
+internet = struct.pack("<H", 2) + struct.pack(">H", 9) + socket.inet_aton("127.0.0.1")
+choices = [unix(sys.argv[1]), unix(sys.argv[2]), internet.ljust(110, bytes(1)),
+           unix(os.path.dirname(sys.argv[1]))]
+shared = ctypes.create_string_buffer(choices[0], 110)
+def swap():
+    while True:
+        for choice in choices:
+            ctypes.memmove(shared, choice, 110)
+threading.Thread(target=swap, daemon=True).start()
+seen = set()
+for _ in range(600):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        failed = libc.connect(sock.fileno(), shared, 110)
+        seen.add(errno.errorcode[ctypes.get_errno()] if failed else sock.getpeername())
+print(json.dumps(sorted(seen)))
+''', inside, forbidden], unix_paths={inside: named})
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        seen = set(json.loads(result.stdout))
+        self.assertIn(named, seen)
+        # All but EACCES come from the kernel, which got a swapped address and a socket it
+        # will not connect. It refuses a path that is not a listening socket, here a
+        # directory. The bridge would report its own refusal as bridge_failed.
+        self.assertLessEqual(
+            seen, {named, "EACCES", "EISCONN", "EINVAL", "ENOENT", "ECONNREFUSED"})
+        self.assertNotIn("bridge_failed", [e["verdict"] for e in result.connects])
 
     def test_ip_sockets_are_never_handed_into_the_box(self):
         def leak():

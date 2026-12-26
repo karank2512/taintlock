@@ -14,6 +14,11 @@ installs an already connected AF_UNIX socket in place of the caller's socket.
 All other connects continue into the kernel, where the empty network namespace
 answers. The supervisor never hands an IP socket into the box.
 
+A box may also name a few Unix socket paths. Then socket(AF_UNIX) raises a
+notification too and returns a stream socket whose peer is already gone, which the
+kernel will not connect to anything. connect() to a named path swaps in a socket
+connected outside the box. Every other path is refused.
+
 Nothing here elevates privileges or works around a host policy. When a layer
 cannot be enforced the worker is not started.
 """
@@ -79,7 +84,7 @@ SYS_LANDLOCK_CREATE, SYS_LANDLOCK_ADD, SYS_LANDLOCK_RESTRICT = 444, 445, 446
 
 NOTIF_RECV, NOTIF_SEND = 0xC0502100, 0xC0182101
 NOTIF_ID_VALID, NOTIF_ADDFD = 0x40082102, 0x40182103
-NOTIF_CONTINUE, ADDFD_SETFD = 1, 1
+NOTIF_CONTINUE, ADDFD_SETFD, ADDFD_SEND = 1, 1, 2
 
 RET_ALLOW, RET_NOTIF = 0x7FFF0000, 0x7FC00000
 RET_KILL, RET_ERRNO = 0x80000000, 0x00050000
@@ -279,8 +284,12 @@ def _deny(code):
     return _ret(RET_ERRNO | code)
 
 
-def build_filter(arch):
-    """Assemble the seccomp program. Each rule reloads what it inspects."""
+def build_filter(arch, unix_streams=False):
+    """Assemble the seccomp program. Each rule reloads what it inspects.
+
+    unix_streams asks the supervisor about AF_UNIX stream sockets instead of
+    refusing them here.
+    """
     arg0, arg1, arg2 = 16, 24, 32
     program = [
         _load(4), _jump_eq(arch["audit"], 1, 0), _ret(RET_KILL),
@@ -292,6 +301,14 @@ def build_filter(arch):
         program.extend(block)
 
     rule(arch["connect"], [_ret(RET_NOTIF)])
+    if unix_streams:
+        # Falls through to the next rule, which refuses, for any other type.
+        program.extend([
+            _load(0), _jump_eq(arch["socket"], 0, 6),
+            _load(arg0), _jump_eq(socket.AF_UNIX, 0, 4),
+            _load(arg1), _bpf(0x54, 0xF), _jump_eq(socket.SOCK_STREAM, 0, 1),
+            _ret(RET_NOTIF), _load(0),
+        ])
     # No AF_UNIX client sockets, so no path to host daemons such as a resolver.
     # AF_VSOCK and friends are not covered by a network namespace, so they go too.
     rule(arch["socket"], [
@@ -351,8 +368,8 @@ def _apply_landlock(read_only, read_write):
     os.close(ruleset)
 
 
-def _install_filter(arch):
-    program = build_filter(arch)
+def _install_filter(arch, unix_streams):
+    program = build_filter(arch, unix_streams)
     code = ctypes.create_string_buffer(program, len(program))
 
     class Program(ctypes.Structure):
@@ -449,7 +466,7 @@ def _box_init(control_fd):
         os.chdir(config["cwd"])
         _check(_libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs")
         _apply_landlock(config["read_only"], config["read_write"])
-        listener = _install_filter(arch)
+        listener = _install_filter(arch, config["unix_streams"])
         control.sendmsg(
             [b"L"],
             [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [listener]))],
@@ -559,8 +576,10 @@ def _verify_enforcement(pid, mode):
 class _Bridge(threading.Thread):
     """Answer connect() notifications from one box."""
 
-    def __init__(self, listener, ports, substitutes):
+    def __init__(self, listener, ports, unix_paths, substitutes):
         super().__init__(daemon=True)
+        self._socket_call = _arch()["socket"]
+        self._unix_paths = unix_paths
         self._listener = listener
         self._ports = ports
         self._substitutes = substitutes
@@ -594,11 +613,20 @@ class _Bridge(threading.Thread):
             return
         ident, pid = struct.unpack_from("<QI", buffer)
         fd, address, length = struct.unpack_from("<QQQ", buffer, 32)
-        value, error, flags = 0, 0, NOTIF_CONTINUE
+        if struct.unpack_from("<i", buffer, 16)[0] == self._socket_call:
+            self._unix_stream(ident, address & 0xFFFFFFFF)
+            return
+        value, error, flags, family = 0, 0, NOTIF_CONTINUE, "unreadable"
         try:
             family, host, port = self._address(pid, address, length)
             fcntl.ioctl(self._listener, NOTIF_ID_VALID, struct.pack("<Q", ident))
-            source = self._source(host, port)
+            if family == "unix":
+                source, host = self._unix_paths.get(host), ""
+                if source is None:
+                    # Never continued, so no Unix path reaches the kernel.
+                    raise PermissionError(errno.EACCES, "path is not bridged")
+            else:
+                source = self._source(host, port)
             verdict = "kernel"
             if source is not None:
                 verdict, flags = "bridged", 0
@@ -619,8 +647,11 @@ class _Bridge(threading.Thread):
         except (OSError, ValueError, struct.error):
             flags, error = 0, -errno.EACCES
             self.events.append(
-                {"family": "unreadable", "host": "", "port": 0, "verdict": "denied"}
+                {"family": family, "host": "", "port": 0, "verdict": "denied"}
             )
+        self._answer(ident, value, error, flags)
+
+    def _answer(self, ident, value, error, flags):
         try:
             fcntl.ioctl(
                 self._listener, NOTIF_SEND,
@@ -628,6 +659,20 @@ class _Bridge(threading.Thread):
             )
         except OSError:
             pass
+
+    def _unix_stream(self, ident, kind):
+        """Return a stream socket without a peer, ready to be swapped by connect()."""
+        ours, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with ours:
+            peer.close()
+            ours.setblocking(not kind & socket.SOCK_NONBLOCK)
+            request = struct.pack(
+                "<QIIII", ident, ADDFD_SEND, ours.fileno(), 0, kind & socket.SOCK_CLOEXEC
+            )
+            try:
+                fcntl.ioctl(self._listener, NOTIF_ADDFD, request)
+            except OSError:
+                self._answer(ident, 0, -errno.EACCES, 0)
 
     @staticmethod
     def _address(pid, address, length):
@@ -643,6 +688,8 @@ class _Bridge(threading.Thread):
         if family == socket.AF_INET6 and len(raw) >= 24:
             host = str(ipaddress.IPv6Address(raw[8:24]))
             return "ipv6", host, struct.unpack_from(">H", raw, 2)[0]
+        if family == socket.AF_UNIX:
+            return "unix", os.fsdecode(raw[2:].split(b"\0", 1)[0]), 0
         return "other", "", 0
 
     def _source(self, host, port):
@@ -675,23 +722,24 @@ class _Bridge(threading.Thread):
 
 def run_boxed(
     argv, env, cwd, mode, read_only=(), read_write=(), ports=None,
-    timeout=60, stdin=b"", test_only_substitutes=None,
+    timeout=60, stdin=b"", unix_paths=None, test_only_substitutes=None,
 ):
     """Run argv in a fresh box and return what the host side observed.
 
-    ports maps a loopback port number to a Unix socket path outside the box.
+    ports maps a loopback port number to a Unix socket path outside the box, and
+    unix_paths does the same for a Unix socket path as the worker names it.
     """
     if mode not in ("netns_lo", "netns_dark"):
         raise HarnessRefusal("no_usable_box_mode")
     if not os.path.isabs(argv[0]):
         raise HarnessRefusal("relative_worker_path")
-    for path in (ports or {}).values():
+    for path in [*(ports or {}).values(), *(unix_paths or {}), *(unix_paths or {}).values()]:
         if not isinstance(path, str) or not os.path.isabs(path):
             raise HarnessRefusal("bridge_target_not_unix_path")
     config = {
         "mode": mode, "argv": list(argv), "env": dict(env), "cwd": cwd,
         "read_only": list(SYSTEM_READ_ONLY) + list(read_only),
-        "read_write": list(read_write),
+        "read_write": list(read_write), "unix_streams": bool(unix_paths),
     }
     ours, theirs = socket.socketpair()
     bridge = None
@@ -712,7 +760,8 @@ def run_boxed(
             ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             _send_message(ours, config)
             listener, pid = _receive_listener(ours)
-            bridge = _Bridge(listener, dict(ports or {}), dict(test_only_substitutes or {}))
+            bridge = _Bridge(listener, dict(ports or {}), dict(unix_paths or {}),
+                             dict(test_only_substitutes or {}))
             enforcement = _verify_enforcement(pid, mode)
             network = _network_view(pid)
             if not is_isolated(network):
