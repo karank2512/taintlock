@@ -13,6 +13,7 @@ use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
 };
 use crate::error::{Result, TaintLockError};
+use crate::hook_adapter::{self, HookAdapterArgs};
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
 use crate::lockfile::Lockfile;
@@ -59,6 +60,9 @@ pub enum Commands {
     Wrap(WrapArgs),
     /// Wrap or roll back an MCP config JSON file so servers run through taintlock mcp-proxy.
     McpWrap(McpWrapArgs),
+    /// Report one vendor hook event to the supervisor. Run by the vendor CLI, not by hand.
+    /// Exits 0 with no output if the event was recorded, and 2 with a reason if it was not.
+    HookAdapter(HookAdapterArgs),
     /// Wrap an MCP stdio server with SHA-256 tools/list pinning and shared taint tracking.
     McpProxy(McpProxyArgs),
     /// Generate a strict starter taintlock.yaml policy file.
@@ -532,6 +536,9 @@ pub struct ValidateArgs {
 }
 
 pub fn run_from_env() -> Result<u8> {
+    if let Some(code) = hook_adapter::intercept(env::args_os()) {
+        return Ok(code);
+    }
     if let Some(result) = run_demo_receiver() {
         return result;
     }
@@ -548,6 +555,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             Ok(0)
         }
         Commands::Wrap(args) => handle_wrap(args),
+        Commands::HookAdapter(args) => Ok(hook_adapter::run(&args)),
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
         Commands::Init(args) => handle_init(args).map(|()| 0),
