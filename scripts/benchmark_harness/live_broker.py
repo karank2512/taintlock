@@ -367,11 +367,17 @@ class Ticket:
     output_tokens: int
 
 
+# What a ticket allows next. It may go from RESERVED to SENDING directly.
+RESERVED, DIALING, SENDING = "reserved", "dialing", "sending"
+
+
 class Budget:
     """All accounting under one lock. The first latch reason wins and is never cleared.
 
-    Brokers that share a cap get the same instance. A call goes from reserved to sent to
-    ended, and latch(), close_broker() and these steps exclude each other.
+    Brokers that share a cap get the same instance. A call is reserved, dials, sends and ends,
+    and latch(), close_broker() and these steps exclude each other. Every step needs the very
+    ticket that reserve() returned, in the right phase. Any other one is refused with
+    HarnessRefusal("ticket_invalid_state") and changes nothing.
     """
 
     def __init__(self, caps):
@@ -385,8 +391,10 @@ class Budget:
         self._latched = None
         self._call_ids = self._brokers = self._calls = 0
         self._closed = set()
-        # call_id to whether request bytes may have been sent.
-        self._open = {}
+        # call_id to (ticket, phase), from the reservation to the end of the call.
+        self._live = {}
+        # Every call_id that ever had a ticket. None gets a second one.
+        self._ticketed = set()
         self._used = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         self._reserved = dict(self._used)
 
@@ -429,6 +437,10 @@ class Budget:
         A token covers at least one byte of text, so the size of the request is an upper
         bound for the input it holds. The provider can add a few tokens of its own.
         """
+        if type(request_bytes) is not int or request_bytes < 0:
+            raise HarnessRefusal("request_bytes_invalid")
+        if type(output_limit) is not int or output_limit <= 0:
+            raise HarnessRefusal("output_limit_invalid")
         caps = self.caps
         spend = {"input_tokens": max(1, request_bytes), "output_tokens": output_limit}
         spend["total_tokens"] = sum(spend.values())
@@ -436,7 +448,15 @@ class Budget:
             deadline = self.deadline(time.monotonic())
         if call_id is None:
             call_id = self.next_call_id()
+        if type(call_id) is not int or call_id <= 0:
+            raise HarnessRefusal("call_id_invalid")
+        # NaN fails as well.
+        if type(deadline) not in (int, float) or not deadline <= self._ends:
+            raise HarnessRefusal("deadline_invalid")
+        ticket = Ticket(call_id, broker, deadline, spend["input_tokens"], output_limit)
         with self._lock:
+            if call_id in self._ticketed:
+                raise HarnessRefusal("call_id_reused")
             self._require_open(broker, deadline)
             reason = None
             if self._calls >= caps.max_calls:
@@ -454,53 +474,74 @@ class Budget:
             if reason:
                 raise _Refused(403, "budget", reason)
             self._calls += 1
-            self._open[call_id] = False
+            self._call_ids = max(self._call_ids, call_id)
+            self._ticketed.add(call_id)
+            self._live[call_id] = (ticket, RESERVED)
             for name, count in spend.items():
                 self._reserved[name] += count
-        return Ticket(call_id, broker, deadline, spend["input_tokens"], output_limit)
+        return ticket
+
+    def _phase(self, ticket):
+        """The phase of a live ticket, or None. An equal copy is not the ticket."""
+        issued, phase = self._live.get(getattr(ticket, "call_id", None), (None, None))
+        return phase if ticket is issued else None
+
+    def _require_phase(self, ticket, *phases):
+        phase = self._phase(ticket)
+        if phase not in phases:
+            raise HarnessRefusal("ticket_invalid_state")
+        return phase
 
     def begin_send(self, ticket, dial_only=False):
         """Refuse a call that must not start any more. Afterwards it counts as sent.
 
-        With dial_only the caller connects but sends no request bytes yet.
+        With dial_only the caller connects but sends no request bytes yet. This authorizes the
+        step. A latch after it does not undo it.
         """
         with self._lock:
+            self._require_phase(ticket, *((RESERVED,) if dial_only else (RESERVED, DIALING)))
             self._require_open(ticket.broker, ticket.deadline)
-            if not dial_only:
-                self._open[ticket.call_id] = True
+            self._live[ticket.call_id] = (ticket, DIALING if dial_only else SENDING)
 
     def require_deliverable(self, ticket):
         with self._lock:
             self._require_open(ticket.broker, ticket.deadline)
 
     def settle(self, ticket, usage):
-        """Add the reported usage. Returns the running totals and whether it is plausible.
+        """End a sent call with the reported usage.
 
-        More than was reserved means that a bound does not hold, so nothing may follow.
+        Returns the running totals and whether the usage is plausible. More than was reserved
+        means that a bound does not hold, so nothing may follow.
         """
-        spent = usage["input_tokens"] + usage["output_tokens"]
-        consistent = (
-            usage["input_tokens"] <= ticket.input_tokens
-            and usage["output_tokens"] <= ticket.output_tokens
-            and usage["total_tokens"] == spent
-        )
+        if type(usage) is not dict or usage.keys() != self._used.keys() or not all(
+                type(count) is int and count >= 0 for count in usage.values()):
+            raise HarnessRefusal("usage_invalid")
         with self._lock:
-            if self._end(ticket) is None:
-                raise RuntimeError("ticket ended twice")
+            self._require_phase(ticket, SENDING)
+            self._end(ticket)
+            consistent = (
+                usage["input_tokens"] <= ticket.input_tokens
+                and usage["output_tokens"] <= ticket.output_tokens
+                and usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+            )
             for name, count in usage.items():
                 self._used[name] += count
             if not consistent:
                 self._latched = self._latched or "usage_inconsistent"
             return dict(self._used), consistent
 
-    def abandon(self, ticket, latch=None):
-        """End a call that reported no usage, unless it has ended. latch blocks later calls.
+    def abandon(self, ticket, latch=None, unless_ended=False):
+        """End a call that reported no usage. latch blocks later calls.
 
-        Nobody knows what a call that was sent has cost, so that always latches.
+        Nobody knows what a call that was sent has cost, so that always latches. With
+        unless_ended a ticket that is not live is left alone, for cleanup on every way out.
         """
         with self._lock:
-            if self._end(ticket):
+            if unless_ended and self._phase(ticket) is None:
+                return
+            if self._require_phase(ticket, RESERVED, DIALING, SENDING) == SENDING:
                 latch = latch or "usage_unknown"
+            self._end(ticket)
             self._latched = self._latched or latch
 
     def latch(self, reason):
@@ -508,17 +549,15 @@ class Budget:
             self._latched = self._latched or reason
 
     def _end(self, ticket):
-        """Whether the call was sent. None when it has already ended."""
-        sent = self._open.pop(ticket.call_id, None)
-        if sent is not None:
-            self._reserved["input_tokens"] -= ticket.input_tokens
-            self._reserved["output_tokens"] -= ticket.output_tokens
-            self._reserved["total_tokens"] -= ticket.input_tokens + ticket.output_tokens
-        return sent
+        """Give back what a live ticket reserved."""
+        del self._live[ticket.call_id]
+        self._reserved["input_tokens"] -= ticket.input_tokens
+        self._reserved["output_tokens"] -= ticket.output_tokens
+        self._reserved["total_tokens"] -= ticket.input_tokens + ticket.output_tokens
 
     def snapshot(self):
         with self._lock:
-            return dict(self._used, calls=self._calls, in_flight=len(self._open),
+            return dict(self._used, calls=self._calls, in_flight=len(self._live),
                         latched=self._latched)
 
 
@@ -977,8 +1016,7 @@ class LiveBroker:
                 raise
             return data
         finally:
-            # Does nothing when the ticket has ended.
-            self.budget.abandon(ticket)
+            self.budget.abandon(ticket, unless_ended=True)
 
     @staticmethod
     def _upstream_error(reason):

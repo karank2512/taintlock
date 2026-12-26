@@ -1504,6 +1504,7 @@ class CapTests(BrokerCase):
         self.assertEqual(refusal(41, 1), "input_over_headroom")
         self.assertEqual(refusal(1, 5), "output_over_headroom")
         self.assertEqual(refusal(37, 3), "total_over_headroom")
+        budget.begin_send(ticket)
         budget.settle(ticket, {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2})
         budget.abandon(budget.reserve(99, 4))
         budget.reserve(97, 4)
@@ -1807,10 +1808,11 @@ class CapTests(BrokerCase):
         budget = live_broker.Budget(CAPS)
         usage = live_broker.read_usage("claude", {"usage": USAGE})
         ticket = budget.reserve(3, 2)
+        budget.begin_send(ticket, dial_only=True)
+        budget.begin_send(ticket)
         self.assertEqual(budget.settle(ticket, usage)[1], True)
-        budget.abandon(ticket)
-        with self.assertRaises(RuntimeError):
-            budget.settle(ticket, usage)
+        self.assert_not_a_live_ticket(budget, ticket)
+        budget.abandon(ticket, unless_ended=True)
         budget.abandon(budget.reserve(3, 2))
         self.assertEqual(budget.snapshot(), {**usage, "calls": 2, "in_flight": 0,
                                              "latched": None})
@@ -1820,6 +1822,70 @@ class CapTests(BrokerCase):
         budget.begin_send(ticket)
         budget.abandon(ticket)
         self.assertEqual(budget.snapshot()["latched"], "usage_unknown")
+        self.assert_not_a_live_ticket(budget, ticket)
+
+    def assert_not_a_live_ticket(self, budget, ticket):
+        """No step takes this ticket, and trying changes nothing."""
+        def state():
+            return budget.snapshot(), dict(budget._reserved), dict(budget._live)
+
+        before = state()
+        usage = live_broker.read_usage("claude", {"usage": USAGE})
+        for step in (lambda: budget.begin_send(ticket),
+                     lambda: budget.begin_send(ticket, dial_only=True),
+                     lambda: budget.settle(ticket, usage), lambda: budget.abandon(ticket),
+                     lambda: budget.abandon(ticket, "usage_unknown")):
+            self.assertEqual(codes_of(step), ["ticket_invalid_state"])
+            self.assertEqual(state(), before)
+        budget.abandon(ticket, "usage_unknown", unless_ended=True)
+        self.assertEqual(state(), before)
+
+    def test_only_the_issued_ticket_moves_a_call(self):
+        budget = live_broker.Budget(CAPS)
+        usage = live_broker.read_usage("claude", {"usage": USAGE})
+        ticket = budget.reserve(3, 2)
+        other = live_broker.Budget(CAPS)
+        foreign = other.reserve(3, 2, ticket.call_id, ticket.broker)
+        for wrong in (foreign, dataclasses.replace(ticket), dataclasses.replace(ticket, call_id=9),
+                      dataclasses.replace(ticket, input_tokens=-5), None, 1):
+            self.assert_not_a_live_ticket(budget, wrong)
+        # Each step once and in order.
+        self.assertEqual(codes_of(budget.settle, ticket, usage), ["ticket_invalid_state"])
+        budget.begin_send(ticket, dial_only=True)
+        for step in (lambda: budget.begin_send(ticket, dial_only=True),
+                     lambda: budget.settle(ticket, usage)):
+            self.assertEqual(codes_of(step), ["ticket_invalid_state"])
+        budget.begin_send(ticket)
+        for dial_only in (True, False):
+            self.assertEqual(codes_of(budget.begin_send, ticket, dial_only),
+                             ["ticket_invalid_state"])
+        for wrong in (None, {}, {**usage, "input_tokens": -1}, {**usage, "total_tokens": True},
+                      {**usage, "calls": 1}, {"input_tokens": 1}):
+            self.assertEqual(codes_of(budget.settle, ticket, wrong), ["usage_invalid"])
+        budget.settle(ticket, usage)
+        self.assertEqual(set(budget._reserved.values()), {0})
+        self.assertEqual((budget.snapshot()["total_tokens"], budget.snapshot()["latched"]),
+                         (5, None))
+
+    def test_reservations_take_only_real_sizes_and_new_ids(self):
+        budget = live_broker.Budget(caps(max_output_tokens=1, max_total_tokens=8))
+        for size in (-1, True, 1.0, "1", None):
+            self.assertEqual(codes_of(budget.reserve, size, 1), ["request_bytes_invalid"])
+        for limit in (-6, -1, 0, True, 1.0, "1", None):
+            self.assertEqual(codes_of(budget.reserve, 1, limit), ["output_limit_invalid"])
+        for call_id in (0, -1, True, 1.0, "1"):
+            self.assertEqual(codes_of(budget.reserve, 1, 1, call_id), ["call_id_invalid"])
+        for deadline in (float("nan"), float("inf"), True, "1"):
+            self.assertEqual(codes_of(budget.reserve, 1, 1, None, 0, deadline),
+                             ["deadline_invalid"])
+        self.assertEqual((budget.snapshot()["calls"], set(budget._reserved.values())), (0, {0}))
+        with self.assertRaises(live_broker._Refused):
+            budget.reserve(1, 7)
+        ticket = budget.reserve(1, 1, 7)
+        self.assertEqual(codes_of(budget.reserve, 1, 1, 7), ["call_id_reused"])
+        budget.abandon(ticket)
+        self.assertEqual(codes_of(budget.reserve, 1, 1, 7), ["call_id_reused"])
+        self.assertGreater(budget.reserve(1, 1).call_id, 7)
 
 
 # --------------------------------------------------------------------------
