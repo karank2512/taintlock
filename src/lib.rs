@@ -7,6 +7,7 @@ pub mod error;
 pub mod hook_adapter;
 pub mod hook_guard;
 pub mod hook_policy;
+mod hook_selftest;
 pub mod ipc;
 pub mod local_reader;
 pub mod lockfile;

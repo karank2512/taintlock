@@ -14,7 +14,7 @@ use crate::demo::{
 };
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::{self, HookAdapterArgs};
-use crate::hook_guard::{self, HookGuard, HookGuardOptions, HookManifest};
+use crate::hook_guard::{self, HookGuard, HookGuardOptions, HookLaunch, HookManifest};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
@@ -192,6 +192,11 @@ pub struct RunArgs {
           value_parser = clap::value_parser!(u64).range(100..=600_000))]
     pub hook_start_timeout_ms: u64,
 
+    /// With --require-hooks, start a command that is not the vendor binary pinned in the manifest.
+    /// The hook checks stay the same, but the session is recorded as ineligible for qualification.
+    #[arg(long, requires = "require_hooks", default_value_t = false)]
+    pub hook_arbitrary_command: bool,
+
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -259,6 +264,10 @@ pub enum HookConfigSubcommand {
         /// Absolute path the configuration will be installed at, if not --output-dir.
         #[arg(long)]
         install_path: Option<PathBuf>,
+        /// Vendor CLI to pin by path and digest. `run --require-hooks` starts no other program
+        /// unless --hook-arbitrary-command is given.
+        #[arg(long)]
+        vendor_bin: Option<PathBuf>,
     },
     /// Check the files named in a manifest and the settings around a workspace.
     Verify {
@@ -737,6 +746,11 @@ fn handle_run(args: RunArgs) -> Result<u8> {
         .zip(args.hook_manifest)
         .map(|(vendor, manifest)| HookGuardOptions {
             start_timeout: Duration::from_millis(args.hook_start_timeout_ms),
+            launch: if args.hook_arbitrary_command {
+                HookLaunch::ArbitraryCommand
+            } else {
+                HookLaunch::PinnedVendor
+            },
             ..HookGuardOptions::new(vendor, manifest)
         });
 
@@ -818,6 +832,7 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         require_hooks: guard.is_some().then_some(vendor),
         hook_manifest: args.require_hooks,
         hook_start_timeout_ms: 30_000,
+        hook_arbitrary_command: false,
         command,
     })
 }
@@ -858,13 +873,19 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
             output_dir,
             taintlock_bin,
             install_path,
+            vendor_bin,
         } => {
             let bin = match taintlock_bin {
                 Some(path) => path,
                 None => env::current_exe().map_err(TaintLockError::io_no_path)?,
             };
-            let (manifest_path, manifest) =
-                hook_guard::emit(vendor, &bin, &output_dir, install_path.as_deref())?;
+            let (manifest_path, manifest) = hook_guard::emit(
+                vendor,
+                &bin,
+                &output_dir,
+                install_path.as_deref(),
+                vendor_bin.as_deref(),
+            )?;
             println!(
                 "wrote {} hook configuration for {}\nconfig_sha256: {}\nmanifest: {}",
                 vendor.as_str(),
@@ -872,6 +893,10 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
                 manifest.config_sha256,
                 manifest_path.display()
             );
+            match manifest.vendor_bin {
+                Some(pinned) => println!("vendor binary: {}", pinned.path.display()),
+                None => println!("vendor binary: not pinned; `run --require-hooks` will refuse it"),
+            }
         }
         HookConfigSubcommand::Verify {
             manifest,

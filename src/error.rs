@@ -36,6 +36,11 @@ pub enum TaintLockError {
     Sandbox(String),
     /// Required vendor hooks could not be verified, or the session was invalidated.
     Hook(String),
+    /// The command ran, but some of its tool calls are unaccounted for.
+    HookIncomplete {
+        calls: usize,
+        connections: usize,
+    },
     ChildTimeout,
     OutputSinkFailure,
     RepoScan(String),
@@ -98,6 +103,10 @@ impl fmt::Display for TaintLockError {
             Self::Mcp(msg) => write!(f, "MCP proxy error: {}", msg),
             Self::Sandbox(msg) => write!(f, "sandbox error: {}", msg),
             Self::Hook(msg) => write!(f, "hook enforcement error: {}", msg),
+            Self::HookIncomplete { calls, connections } => write!(
+                f,
+                "hook evidence is incomplete: {calls} admitted tool calls have no completion and {connections} supervisor connections did not finish; the session is not verified"
+            ),
             Self::ChildTimeout => write!(
                 f,
                 "sandbox error: confined child command exceeded execution timeout"
