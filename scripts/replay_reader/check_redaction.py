@@ -117,8 +117,9 @@ WORDS = set(
     f"""{' '.join(RULES)} {' '.join(SETTING)} {' '.join(EVENTS)} {EVALUATOR} {HYPOTHETICAL}
     taintlock.replay unrecognized none header audit_jsonl fixture dev holdout F1 F2 F3 F4 F5 F6 F7 F8
     allow prompt deny local http mcp shell sandbox supervisor
-    mcp_tool mcp_resource local_file trusted untrusted sensitive
+    mcp_tool mcp_resource local_file vendor_hook trusted untrusted sensitive
     tool_policy server_default resource_rule missing_metadata_default host_allowlist host_default
+    conservative_pretool orphan_completion
     matched missing invalid unmatched human admin mcp_proxy_read_copy mcp_proxy_denial_copy
     not_consulted allowed_once cleared_and_allowed not_approved held unknown
     not_recorded pending_record local_receipt_verified unrecognized_event records_missing
@@ -138,7 +139,7 @@ KEYS = set(
     on_untrusted_read llm_hosts trusted_read_hosts mcp_servers {' '.join(SETTING.values())}
     default_source default_sink tools resource_rules source sink order origin resources_read
     status coverage decisions_total decisions_compared matches mismatches mismatch_seqs insufficient_evidence
-    excluded_by_reason duplicate_holds repeated_proposals reads total not_compared
+    excluded_by_reason duplicate_holds repeated_proposals reads total not_compared attempted_via_vendor_hook
     event_ref outcome expected actual consistent_not_exact untrusted_read sensitive_read evidence evidence_total
     after_verdict estimate_label first_divergence first_divergence_by_session counts changes
     unknown_by_reason verdicts recorded_prefix unrecorded_sink_calls changed_settings

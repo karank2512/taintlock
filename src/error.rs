@@ -34,6 +34,8 @@ pub enum TaintLockError {
     Ipc(String),
     Mcp(String),
     Sandbox(String),
+    /// Required vendor hooks could not be verified, or the session was invalidated.
+    Hook(String),
     ChildTimeout,
     OutputSinkFailure,
     RepoScan(String),
@@ -95,6 +97,7 @@ impl fmt::Display for TaintLockError {
             Self::Ipc(msg) => write!(f, "IPC error: {}", msg),
             Self::Mcp(msg) => write!(f, "MCP proxy error: {}", msg),
             Self::Sandbox(msg) => write!(f, "sandbox error: {}", msg),
+            Self::Hook(msg) => write!(f, "hook enforcement error: {}", msg),
             Self::ChildTimeout => write!(
                 f,
                 "sandbox error: confined child command exceeded execution timeout"

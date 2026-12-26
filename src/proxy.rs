@@ -232,6 +232,24 @@ async fn handle_client_connection(stream: TcpStream, state: Arc<ProxyState>) -> 
         return Ok(());
     };
 
+    // Nothing leaves while required hooks have not reported, or after a session was invalidated.
+    // A tunnel that is already open is not cut here; the supervisor stops its process group.
+    if let Some(closure) = state.taint.as_ref().and_then(|t| t.gate_closure()) {
+        state.record_audit(
+            "egress_denied",
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            json!({"method": req.method, "reason": closure.as_str()}),
+        )?;
+        return write_error_response(
+            &mut reader.into_inner(),
+            403,
+            "Forbidden",
+            &format!("taintlock: {}", closure.as_str()),
+        )
+        .await;
+    }
+
     if req.method == "CONNECT" {
         handle_connect(reader, &req.target, state).await
     } else {

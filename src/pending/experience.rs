@@ -8,6 +8,7 @@ use super::provenance::{
     TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
 };
 use super::*;
+use crate::provenance::READ_INTENT_LABEL;
 
 pub(crate) const REVIEW_SCHEMA_VERSION: u64 = 1;
 /// Optional file inside `--dir` naming the retained parts by relative path.
@@ -1042,8 +1043,12 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 22] = [
+    const KNOWN: [&str; 26] = [
         HELD_EVENT_TYPE,
+        "hook_call_conflict",
+        "hook_orphan_completion",
+        "hook_session_invalidated",
+        "hook_tool_denied",
         "egress_denied",
         "http_body_too_large",
         "http_upgrade_denied",
@@ -1164,12 +1169,16 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
             } else {
                 Value::String(safe_source(s))
             };
-            json!({
+            let mut row = json!({
                 "surface": s["surface"], "source": source,
                 "event_type": safe_event(&s["event_type"]),
                 "timestamp": safe_time(&s["timestamp"]), "audit_seq": s["audit_seq"].as_u64(),
                 "label": s["label"].as_str().filter(|l| l.split(", ").all(|x| LABELS.contains(&x))),
-            })
+            });
+            if s["evidence"] == READ_INTENT_LABEL {
+                row["evidence"] = json!(READ_INTENT_LABEL);
+            }
+            row
         })
         .collect()
 }
@@ -1739,8 +1748,13 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
             (n, None) if n > 0 => format!("; repeated {n} time(s)"),
             _ => String::new(),
         };
+        let attempted = if s["evidence"] == READ_INTENT_LABEL {
+            format!("; {READ_INTENT_LABEL}, no evidence that bytes were read")
+        } else {
+            String::new()
+        };
         out.push(format!(
-            "   Observed  {}: {} -> {} ({place}{again})",
+            "   Observed  {}: {} -> {} ({place}{again}{attempted})",
             shown(&s["event_type"]),
             shown(&s["source"]),
             shown(&s["label"])

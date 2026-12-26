@@ -14,6 +14,17 @@ pub const SOURCE_READ_EVENT: &str = "source_read_observed";
 /// Event recorded after bytes were handed to the client. It says nothing about whether a
 /// model used or understood them.
 pub const SOURCE_SUPPLIED_EVENT: &str = "source_supplied_to_client";
+/// Channel of records made from a vendor hook event.
+pub const HOOK_CHANNEL: &str = "vendor_hook";
+/// The tool was about to run. It may still have been denied, failed or read nothing, so this
+/// never shows that bytes were read or reached a client or a model.
+pub const READ_INTENT_STAGE: &str = "read_intent";
+/// How a `read_intent` record is described to a reader.
+pub const READ_INTENT_LABEL: &str = "attempted read via vendor hook";
+/// Every read-capable tool is untrusted before it runs, whatever it is about to read.
+pub const PRETOOL_BASIS: &str = "conservative_pretool";
+/// A completion arrived for a call that no hook announced.
+pub const ORPHAN_BASIS: &str = "orphan_completion";
 /// Key in a `tools/call` result's `_meta` object naming the origin URI of the returned data.
 pub const ORIGIN_META_KEY: &str = "taintlock_origin";
 

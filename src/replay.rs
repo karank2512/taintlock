@@ -18,8 +18,9 @@ use serde_json::{json, Map, Value};
 
 use crate::config::{Config, McpResourceRule, McpServerConfig, TaintSinkClass, TaintSourceClass};
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::classify_mcp_pretool;
 use crate::lockfile::canonical_json_string;
-use crate::provenance::{classify_resource_read, classify_tool_read};
+use crate::provenance::{classify_resource_read, classify_tool_read, READ_INTENT_LABEL};
 use crate::taint::{evaluate_sink_policy, SinkKind, SinkPolicyView, TaintFlags, EVALUATOR_VERSION};
 
 mod import;
@@ -512,6 +513,13 @@ impl Policy<'_> {
         }
         match s.channel {
             Channel::LocalFile => Some(TaintSourceClass::Untrusted),
+            // Built-in tools are marked before they run under every policy.
+            Channel::VendorHook if s.server.is_none() => Some(TaintSourceClass::Untrusted),
+            Channel::VendorHook => {
+                let server = self.server(self.cfg, s.server.as_ref())?;
+                let tool = self.tool(server, s.tool.as_ref())?;
+                Some(classify_mcp_pretool(server, &tool).0.source)
+            }
             Channel::Http => {
                 let lists: [&[String]; 2] = [
                     &self.cfg.egress.llm_hosts,
@@ -854,7 +862,7 @@ pub fn analyze(
         }
     };
 
-    let report = json!({
+    let mut report = json!({
         "report": "taintlock.replay",
         "replay_schema_version": REPLAY_SCHEMA_VERSION,
         "label": LABEL,
@@ -896,6 +904,13 @@ pub fn analyze(
         "comparison": comparison,
         "limitations": LIMITATIONS,
     });
+    let attempted = count(&trace.events, |b| {
+        matches!(b, Body::Source(s)
+            if s.channel == Channel::VendorHook && s.basis != Some(Basis::OrphanCompletion))
+    });
+    if attempted > 0 {
+        report["faithfulness"]["reads"]["attempted_via_vendor_hook"] = json!(attempted);
+    }
     Ok((report, code))
 }
 
@@ -1442,6 +1457,12 @@ fn render_into(out: &mut String, r: &Value) -> std::fmt::Result {
         "   Source classes: {} of {} reads match, {} not compared",
         reads["matches"], reads["total"], reads["not_compared"]
     )?;
+    if let Some(attempted) = reads["attempted_via_vendor_hook"].as_u64() {
+        writeln!(
+            out,
+            "   Hooks: {attempted} of these are an {READ_INTENT_LABEL}; no record shows that bytes were read or reached a client"
+        )?;
+    }
     for m in rows(&reads["mismatches"]) {
         writeln!(
             out,

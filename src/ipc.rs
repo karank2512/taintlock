@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::{HookAck, HookObserver, HookRefusal, HookSessionStart, HookToolCall};
 use crate::taint::{
     constant_time_eq, mint_random_hex_token, ApprovalGate, SinkAction, SinkDecisionRecord,
     SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
@@ -21,8 +22,10 @@ use crate::taint::{
 pub const IPC_SOCK_ENV: &str = "TAINTLOCK_IPC_SOCK";
 /// Environment variable holding the child-scoped IPC session token (cannot clear taint).
 pub const IPC_TOKEN_ENV: &str = "TAINTLOCK_IPC_TOKEN";
+/// Environment variable naming the supervisor session.
+pub const SESSION_ID_ENV: &str = "TAINTLOCK_SESSION_ID";
 
-const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +56,12 @@ pub enum IpcOp {
         #[serde(default)]
         admin_nonce: Option<String>,
     },
+    /// A vendor session started with the hooks in place.
+    ObserveHookSessionStart(HookSessionStart),
+    /// A tool is about to run. Taint is raised and recorded before the answer.
+    ObserveHookRead(HookToolCall),
+    /// A tool finished. Never lowers taint.
+    ObserveHookPostTool(HookToolCall),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +79,9 @@ pub struct IpcResponse {
     /// Present only with status `202` (held as a SIMULATED pending action).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_id: Option<String>,
+    /// Present only in the answer to an accepted hook event, which carries no snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<HookAck>,
 }
 
 impl IpcResponse {
@@ -81,6 +93,22 @@ impl IpcResponse {
             reason: None,
             snapshot: Some(snapshot),
             pending_id: None,
+            hook: None,
+        }
+    }
+
+    fn hook(result: std::result::Result<HookAck, HookRefusal>) -> Self {
+        match result {
+            Ok(ack) => Self {
+                status: 200,
+                allowed: None,
+                action_sha256: None,
+                reason: None,
+                snapshot: None,
+                pending_id: None,
+                hook: Some(ack),
+            },
+            Err(refusal) => Self::err(refusal.status, refusal.reason),
         }
     }
 
@@ -92,6 +120,7 @@ impl IpcResponse {
             reason: Some(reason.into()),
             snapshot: None,
             pending_id: None,
+            hook: None,
         }
     }
 }
@@ -201,6 +230,7 @@ impl IpcState {
             reason: Some(reason),
             snapshot: Some(self.taint.snapshot()),
             pending_id: None,
+            hook: None,
         }
     }
 
@@ -279,6 +309,7 @@ impl IpcState {
             )),
             snapshot: Some(self.taint.snapshot()),
             pending_id: Some(receipt.pending_id),
+            hook: None,
         }
     }
 }
@@ -512,6 +543,7 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                         reason: None,
                         snapshot: Some(state.taint.snapshot()),
                         pending_id: None,
+                        hook: None,
                     }
                 }
                 SinkEnforcementOutcome::Denied {
@@ -538,6 +570,15 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                     })
                 }
             }
+        }
+        IpcOp::ObserveHookSessionStart(start) => {
+            observe_hook(state, move |hooks| hooks.session_start(&start)).await
+        }
+        IpcOp::ObserveHookRead(call) => {
+            observe_hook(state, move |hooks| hooks.pre_tool(&call)).await
+        }
+        IpcOp::ObserveHookPostTool(call) => {
+            observe_hook(state, move |hooks| hooks.post_tool(&call)).await
         }
         IpcOp::ClearTaint { admin_nonce } => {
             let provided = admin_nonce.as_deref().unwrap_or("");
@@ -575,6 +616,23 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             }
         }
     }
+}
+
+/// Handle a hook event off the async workers, because its records are synced to disk.
+async fn observe_hook(
+    state: &Arc<IpcState>,
+    handle: impl FnOnce(HookObserver<'_>) -> std::result::Result<HookAck, HookRefusal> + Send + 'static,
+) -> IpcResponse {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        IpcResponse::hook(handle(HookObserver {
+            engine: &state.taint,
+            audit: state.audit.as_deref(),
+            session_id: &state.session_id,
+        }))
+    })
+    .await
+    .unwrap_or_else(|_| IpcResponse::err(500, "internal hook worker failure"))
 }
 
 /// Client for communicating with the supervisor's Unix domain socket IPC hub.

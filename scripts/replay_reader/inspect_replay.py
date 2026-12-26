@@ -57,7 +57,7 @@ def check_format(bundle):
     need(bundle["evaluator_version"] == EVALUATOR, "an unknown evaluator version")
     check_keys(bundle["trace"], TRACE, "the trace summary")
     check_keys(bundle["faithfulness"], FAITHFULNESS, "the faithfulness result")
-    check_keys(bundle["faithfulness"]["reads"], "total matches not_compared mismatches", "the read summary")
+    check_keys(bundle["faithfulness"]["reads"], "total matches not_compared mismatches", "the read summary", optional=("attempted_via_vendor_hook",))
     status = bundle["comparison"].get("status")
     need(status in ("not_requested", "refused", "compared"), "an unknown comparison status")
     keys = {"not_requested": "status", "refused": "status why", "compared": COMPARISON}[status]
@@ -188,10 +188,10 @@ def by_origin(rules, covering, body):
 def classify(policy, body, aliases_usable):
     """The class the recorded policy gives a read, or None if the export does not settle it."""
     channel = body["channel"]
-    need(channel in ("local_file", "http", "mcp_tool", "mcp_resource"), "an unknown source channel")
+    need(channel in ("local_file", "http", "mcp_tool", "mcp_resource", "vendor_hook"), "an unknown source channel")
     if body["session_policy"] is False:
         return None
-    if channel == "local_file":
+    if channel == "local_file" or (channel == "vendor_hook" and body["server"] is None):
         return "untrusted"
     # Every other class depends on a name, and aliases numbered by another policy name nothing here.
     if not aliases_usable:
@@ -201,14 +201,17 @@ def classify(policy, body, aliases_usable):
             return None
         return "trusted" if body["host"] in policy["llm_hosts"] + policy["trusted_read_hosts"] else "untrusted"
     server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
-    if server is None or (channel == "mcp_tool" and tool is None):
+    if server is None or (channel != "mcp_resource" and tool is None):
         return None
     rules = sorted(server["resource_rules"].values(), key=lambda r: r["order"])
-    covering = [r for r in rules if (tool in r["tools"] if channel == "mcp_tool" else r["resources_read"])]
+    covering = [r for r in rules if (tool in r["tools"] if channel != "mcp_resource" else r["resources_read"])]
     if covering:
-        return by_origin(rules, covering, body)
-    if channel == "mcp_tool" and tool in server["tools"]:
+        # A hook runs before the tool, so no origin is known yet.
+        return "untrusted" if channel == "vendor_hook" else by_origin(rules, covering, body)
+    if channel != "mcp_resource" and tool in server["tools"]:
         return server["tools"][tool]["source"]
+    if channel == "vendor_hook" and server["default_sink"] in ("external_write", "exec"):
+        return "untrusted"
     return server["default_source"]
 
 
@@ -222,6 +225,8 @@ def check_reads(bundle, sessions):
         if body["type"] != "source":
             continue
         out["total"] += 1
+        if body["channel"] == "vendor_hook" and body["basis"] != "orphan_completion":
+            out["attempted_via_vendor_hook"] = out.get("attempted_via_vendor_hook", 0) + 1
         was, now = body["classification"], classify(policy, body, usable)
         same_policy = start is not None and start["event"]["policy_sha256"] == policy["policy_sha256"]
         if not same_policy or was is None or now is None:

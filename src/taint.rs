@@ -2,21 +2,55 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::audit::AuditSurface;
-use crate::config::{Config, TaintSinkAction, UntrustedSinkPolicy};
+use crate::config::{Config, McpServerConfig, TaintSinkAction, UntrustedSinkPolicy};
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::{HookLedger, HookStatus, HookVendor};
 use crate::lockfile::{canonical_json_string, sha256_hex};
 use crate::timeutil::now_utc_rfc3339;
 
 /// Identifier of the pre-human decision rules, recorded at session start so a log names the
 /// evaluator that produced it. Change it whenever `evaluate_sink_policy` changes meaning.
 pub const EVALUATOR_VERSION: &str = "taintlock.eval.v1";
+
+/// Rule named when a sink is refused because the session's gates are closed. It is not an
+/// evaluator rule: no policy produces it and replay does not compare it.
+pub const GATES_CLOSED_RULE: &str = "gates_closed";
+
+/// Why every sink of a session is refused, whatever its taint state or policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateClosure {
+    /// Hooks are required and no session start receipt has arrived yet.
+    AwaitingSessionStart,
+    SessionStartMissing,
+    AuditFailed,
+    OrphanCompletion,
+    HookConfigChanged,
+}
+
+impl GateClosure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingSessionStart => "no hook session start receipt yet",
+            Self::SessionStartMissing => "no hook session start receipt before the deadline",
+            Self::AuditFailed => "an audit record could not be written",
+            Self::OrphanCompletion => "a tool completed without an admitted hook call",
+            Self::HookConfigChanged => "the hook configuration changed during the session",
+        }
+    }
+
+    /// Whether the session is invalidated. Only waiting for the first receipt can end.
+    pub fn is_final(self) -> bool {
+        self != Self::AwaitingSessionStart
+    }
+}
 
 /// Provenance entry recording why a session taint label was raised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +463,7 @@ struct TaintState {
     untrusted_read: bool,
     sensitive_read: bool,
     sources: Vec<TaintEventRecord>,
+    closure: Option<GateClosure>,
 }
 
 /// Thread-safe cross-surface session taint state machine shared across the TLS proxy,
@@ -439,6 +474,9 @@ pub struct TaintEngine {
     llm_hosts: BTreeSet<String>,
     trusted_read_hosts: BTreeSet<String>,
     admin_nonce: Zeroizing<String>,
+    mcp_servers: Vec<McpServerConfig>,
+    policy_sha256: String,
+    hooks: Mutex<HookLedger>,
 }
 
 impl fmt::Debug for TaintEngine {
@@ -459,7 +497,66 @@ impl TaintEngine {
             llm_hosts: cfg.egress.llm_hosts.iter().cloned().collect(),
             trusted_read_hosts: cfg.taint.trusted_read_hosts.iter().cloned().collect(),
             admin_nonce,
+            mcp_servers: cfg.mcp_servers.clone(),
+            policy_sha256: cfg.decision_policy_sha256()?,
+            hooks: Mutex::new(HookLedger::default()),
         })
+    }
+
+    /// Require vendor hooks for this session. Every sink stays refused until the vendor's
+    /// session start receipt arrives.
+    pub fn require_hooks(&self, vendor: HookVendor) {
+        self.hook_ledger().require(vendor);
+        self.lock_state().closure = Some(GateClosure::AwaitingSessionStart);
+    }
+
+    /// Refuse every sink from now on. The first lasting reason is kept, and nothing reopens the
+    /// gates: neither clearing taint nor an approval.
+    pub fn close_gates(&self, reason: GateClosure) {
+        let mut guard = self.lock_state();
+        if !guard.closure.is_some_and(GateClosure::is_final) {
+            guard.closure = Some(reason);
+        }
+    }
+
+    pub fn gate_closure(&self) -> Option<GateClosure> {
+        self.lock_state().closure
+    }
+
+    pub(crate) fn open_after_session_start(&self) {
+        let mut guard = self.lock_state();
+        if guard.closure == Some(GateClosure::AwaitingSessionStart) {
+            guard.closure = None;
+        }
+    }
+
+    pub fn hook_status(&self) -> HookStatus {
+        self.hook_ledger().status()
+    }
+
+    pub(crate) fn hook_ledger(&self) -> MutexGuard<'_, HookLedger> {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn mcp_servers(&self) -> &[McpServerConfig] {
+        &self.mcp_servers
+    }
+
+    pub(crate) fn policy_sha256(&self) -> &str {
+        &self.policy_sha256
+    }
+
+    pub fn is_untrusted(&self) -> bool {
+        self.lock_state().untrusted_read
+    }
+
+    /// Current taint state revision.
+    pub fn revision(&self) -> u64 {
+        self.lock_state().seq
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, TaintState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Supervisor-only admin nonce required to clear taint over IPC.
@@ -477,7 +574,7 @@ impl TaintEngine {
     }
 
     pub fn snapshot(&self) -> TaintSnapshot {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_state();
         TaintSnapshot {
             clean: !guard.untrusted_read && !guard.sensitive_read,
             untrusted_read: guard.untrusted_read,
@@ -540,19 +637,24 @@ impl TaintEngine {
     /// Apply the pure evaluator to the current state. Labels and revision are read under one
     /// lock, so the record names exactly the state the verdict was based on.
     fn decide(&self, action: &SinkAction) -> SinkDecisionRecord {
-        let (flags, taint_state_seq) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (flags, taint_state_seq, closure) = {
+            let guard = self.lock_state();
             (
                 TaintFlags {
                     untrusted_read: guard.untrusted_read,
                     sensitive_read: guard.sensitive_read,
                 },
                 guard.seq,
+                guard.closure,
             )
         };
-        SinkDecisionRecord {
-            sink_kind: action.kind,
-            decision: evaluate_sink_policy(
+        let decision = if closure.is_some() {
+            PolicyDecision {
+                verdict: PreHumanVerdict::Deny,
+                rule_id: GATES_CLOSED_RULE,
+            }
+        } else {
+            evaluate_sink_policy(
                 SinkPolicyView {
                     sink_policy: &self.sink_policy,
                     llm_hosts: &self.llm_hosts,
@@ -560,7 +662,11 @@ impl TaintEngine {
                 flags,
                 action.kind,
                 &action.target,
-            ),
+            )
+        };
+        SinkDecisionRecord {
+            sink_kind: action.kind,
+            decision,
             flags,
             taint_state_seq,
             cleared_state_seq: None,
@@ -569,12 +675,25 @@ impl TaintEngine {
 
     /// Evaluate whether `action` is allowed, requires out-of-band human prompting, or is denied.
     pub fn evaluate_sink(&self, action: &SinkAction) -> SinkEvaluation {
-        Self::to_evaluation(action, &self.decide(action))
+        self.evaluate_sink_recorded(action).1
+    }
+
+    /// `evaluate_sink`, also returning the decision for the audit record.
+    pub fn evaluate_sink_recorded(
+        &self,
+        action: &SinkAction,
+    ) -> (SinkDecisionRecord, SinkEvaluation) {
+        let record = self.decide(action);
+        (record, Self::to_evaluation(action, &record))
     }
 
     fn to_evaluation(action: &SinkAction, record: &SinkDecisionRecord) -> SinkEvaluation {
         let action_sha256 = action.action_sha256();
         let reason = || {
+            if record.decision.rule_id == GATES_CLOSED_RULE {
+                return "the session's gates are closed because its hook evidence is incomplete"
+                    .to_string();
+            }
             format!(
                 "session is tainted with UNTRUSTED_READ; {:?} sink '{} {} {}' is gated",
                 action.kind, action.method, action.target, action.path
@@ -627,7 +746,13 @@ impl TaintEngine {
                 reason,
             } => {
                 let snap = self.snapshot();
-                match gate.request_approval(action, &action_sha256, &snap) {
+                let answer = gate.request_approval(action, &action_sha256, &snap);
+                // The gates may have closed while a person was being asked.
+                let answer = match self.gate_closure() {
+                    Some(_) => ApprovalDecision::Deny,
+                    None => answer,
+                };
+                match answer {
                     ApprovalDecision::AllowOnce => SinkEnforcementOutcome::Allowed {
                         via_approval: true,
                         cleared_taint: false,

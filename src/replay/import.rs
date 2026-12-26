@@ -17,8 +17,15 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 22] = [
+const NON_DECISION_EVENTS: [&str; 29] = [
     "egress_denied",
+    "hook_call_conflict",
+    "hook_orphan_completion",
+    "hook_session_invalidated",
+    "hook_session_start",
+    "hook_session_verified",
+    "hook_tool_completed",
+    "hook_tool_denied",
     "http_body_too_large",
     "http_request_authorized",
     "http_response_head",
@@ -240,7 +247,12 @@ impl Importer {
         }
         let p = links.in_policy;
         let server = text(d, "server");
-        let tool = text(d, "tool_or_method").filter(|_| channel == Channel::McpTool);
+        let tool = match channel {
+            Channel::McpTool => text(d, "tool_or_method"),
+            // A hook names built-in tools too. Only an MCP tool belongs to a policy.
+            Channel::VendorHook => text(d, "tool"),
+            _ => None,
+        };
         let rule = server.and_then(|s| {
             let id = text(d, "policy_rule")?
                 .strip_prefix(&format!("mcp_servers.{s}.resource_rules."))?;

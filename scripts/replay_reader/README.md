@@ -28,7 +28,7 @@ A read is `not_compared` if any of these holds. Otherwise it is a match or a mis
 * Its session has no start, or its start names no policy or another policy than `baseline_policy`.
 * The event has no `classification`, or `session_policy` is `false`: the component that classified
   it used another policy.
-* It is not a `local_file` read, and the header's `alias_policy_sha256` is not `baseline_policy`.
+* It is not a `local_file` read or a built-in tool's `vendor_hook` read, and the header's `alias_policy_sha256` is not `baseline_policy`.
   The aliases then number the names of some other policy.
 * An `http` read has no `host`.
 * An MCP read has no `server` or one that is not in the policy, or a tool read has no `tool`.
@@ -37,7 +37,10 @@ A read is `not_compared` if any of these holds. Otherwise it is a match or a mis
 * It matched a trusted rule but was not recorded as trusted, and another covering rule is
   untrusted. The response may have combined both origins, and only one is recorded.
 
-A `local_file` read is always untrusted. A host or tool that the policy does not name is not
+A `local_file` read is always untrusted, and so is a `vendor_hook` read of a built-in tool. A hook
+read of an MCP tool uses the tool's class, or is untrusted if a resource rule covers the tool or if
+only the server default says that it writes or executes. It is an attempt: the event does not show
+that anything was read. A host or tool that the policy does not name is not
 missing evidence: the host is untrusted and the tool gets the server's default class.
 
 ## What is taken as given

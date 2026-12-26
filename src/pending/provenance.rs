@@ -4,7 +4,8 @@
 //! session-wide, so an observed source is never presented as the cause of a decision.
 use super::*;
 use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
-use crate::provenance::SOURCE_READ_EVENT;
+use crate::provenance::{HOOK_CHANNEL, READ_INTENT_LABEL, READ_INTENT_STAGE, SOURCE_READ_EVENT};
+use crate::taint::GATES_CLOSED_RULE;
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
 /// Bound on the trusted reads, and on the decisions, listed per session. Reads that were not
@@ -42,16 +43,22 @@ pub(super) struct SourceEvent {
     pub label: &'static str,
     /// Whether a `source_read_observed` record says that the read marked the session.
     pub raised_state: Option<bool>,
+    /// A vendor hook announced the read. Nothing shows that it happened or returned anything.
+    pub attempted: bool,
     cleared: bool,
 }
 
 impl SourceEvent {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut row = json!({
             "surface": self.surface, "source": self.source, "event_type": self.event_type,
             "timestamp": self.timestamp, "audit_seq": self.seq, "label": self.label,
             "raised_state": self.raised_state,
-        })
+        });
+        if self.attempted {
+            row["evidence"] = json!(READ_INTENT_LABEL);
+        }
+        row
     }
 }
 
@@ -170,6 +177,8 @@ impl SessionLog {
                     raised_state: r.details["raised_state"]
                         .as_bool()
                         .filter(|_| kind == SOURCE_READ_EVENT),
+                    attempted: r.details["channel"] == HOOK_CHANNEL
+                        && r.details["stage"] == READ_INTENT_STAGE,
                     cleared: false,
                 });
             }
@@ -249,9 +258,10 @@ fn outcome_of(event_type: &str, decision: AuditDecision) -> Option<&'static str>
     })
 }
 
-/// Rule ids the evaluator writes to `policy_rule`.
-pub(super) const RULE_IDS: [&str; 5] = [
+/// Rule ids written to `policy_rule`: the evaluator's, and the one for closed gates.
+pub(super) const RULE_IDS: [&str; 6] = [
     "clean_session_allow",
+    GATES_CLOSED_RULE,
     "tier0_llm_host",
     "tier0_local",
     "untrusted_sink_deny",
@@ -273,6 +283,13 @@ fn recorded_rule(details: &Value) -> Option<Value> {
         (None, Some(id)) if RULE_IDS.contains(&id) => "allow",
         _ => return None,
     };
+    if rule_id == Some(GATES_CLOSED_RULE) {
+        return Some(json!({
+            "trigger": null, "rule": null, "value": verdict, "policy_rule_id": rule_id,
+            "basis": "recorded",
+            "basis_detail": "the session's gates were closed because its hook evidence is incomplete; no policy rule decided this",
+        }));
+    }
     let key = match details["sink_kind"].as_str() {
         Some("external_http_write") => "external_write",
         Some(kind @ ("mcp_external_write" | "mcp_exec" | "shell_network_write")) => kind,

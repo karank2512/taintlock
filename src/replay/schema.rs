@@ -55,7 +55,8 @@ closed_set!(Channel {
     Http,
     McpTool,
     McpResource,
-    LocalFile
+    LocalFile,
+    VendorHook
 });
 closed_set!(Basis {
     ToolPolicy,
@@ -64,6 +65,8 @@ closed_set!(Basis {
     MissingMetadataDefault,
     HostAllowlist,
     HostDefault,
+    ConservativePretool,
+    OrphanCompletion,
 });
 closed_set!(OriginStatus {
     Matched,
