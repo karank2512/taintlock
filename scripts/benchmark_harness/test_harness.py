@@ -2186,6 +2186,67 @@ class ScannerTests(unittest.TestCase):
                         self.assert_quarantined("drawing_in_text", name, body)
                         self.assert_quarantined(
                             "drawing_in_text", name + ".zip", self.zip([(name, body)]))
+        # Multibyte UTF-8 rasters and integer-spelled PFM scales across all structured formats.
+        utf8_and_pfm = (
+            "P4 8 8\n\u00e9\u00e9\u00e9\u00e9",
+            "P5 2 1 255\n\u00e9",
+            "P6 1 1 255\n\u20ac",
+            "Pf\n1 1\n-1\nABCD",
+            "PF\n1 1\n1\nABCD",
+        )
+        for pic in utf8_and_pfm:
+            for prefix in ("", "\n"):
+                value = prefix + pic
+                escaped = value.replace("\\", "\\\\").replace("\n", "\\n")
+                for ensure_ascii in (False, True):
+                    direct_json = json.dumps({"note": value}, ensure_ascii=ensure_ascii)
+                    nested_json = json.dumps({"items": [{"note": value}]}, ensure_ascii=ensure_ascii)
+                    for name, body in (
+                        ("a.json", direct_json),
+                        ("nested.json", nested_json),
+                        ("a.jsonl", '{"ok": 1}\n' + direct_json + "\n"),
+                        ("a.ndjson", '{"ok": 1}\n' + nested_json + "\n"),
+                        ("a.ledger", '{"ok": 1}\n' + direct_json + "\n"),
+                    ):
+                        with self.subTest(pic=pic, prefix=prefix, ensure_ascii=ensure_ascii, name=name):
+                            self.assert_quarantined("drawing_in_text", name, body)
+                            self.assert_quarantined(
+                                "drawing_in_text", name + ".zip", self.zip([(name, body)]))
+                for name, body in (
+                    ("a.toml", 'note = "%s"\n' % escaped),
+                    ("nested.toml", '[[items]]\nnote = "%s"\n' % escaped),
+                ):
+                    with self.subTest(pic=pic, prefix=prefix, name=name):
+                        self.assert_quarantined("drawing_in_text", name, body)
+                        self.assert_quarantined(
+                            "drawing_in_text", name + ".zip", self.zip([(name, body)]))
+        # Encoded integer-scale PFM (both ASCII and binary float pixel bytes) must quarantine.
+        for raw_pfm in (b"Pf\n1 1\n-1\nABCD", b"Pf\n1 1\n-1\n\x00\x00\x80\x3f"):
+            b64 = base64.b64encode(raw_pfm).decode("ascii")
+            hx = raw_pfm.hex()
+            for token in (b64, hx):
+                for name, body in (
+                    ("a.md", "img=" + token + " end.\n"),
+                    ("a.json", json.dumps({"note": "img=" + token})),
+                    ("a.toml", 'note = "img=%s"\n' % token),
+                ):
+                    with self.subTest(raw_pfm=raw_pfm, name=name, kind="b64" if token == b64 else "hex"):
+                        self.assert_quarantined("drawing_in_text", name, body)
+        # Exact vs truncated UTF-8/ASCII rasters, 1:1 latin-1 decoded tokens, and lone surrogates.
+        self.assertEqual(scanner.netpbm_in("P4 8 8\n\u00e9\u00e9\u00e9\u00e9", smallest=1), 0)
+        self.assertIsNone(scanner.netpbm_in("P4 8 8\n\u00e9\u00e9\u00e9", smallest=1))
+        self.assertEqual(scanner.netpbm_in("P4 8 8\n12345678", smallest=1), 0)
+        self.assertIsNone(scanner.netpbm_in("P4 8 8\n1234567", smallest=1))
+        self.assertEqual(scanner.netpbm_in("P5 2 1 255\n\u00e9", smallest=1), 0)
+        self.assertIsNone(scanner.netpbm_in("P5 2 1 255\na", smallest=1))
+        self.assertEqual(scanner.netpbm_in("P6 1 1 255\n\u20ac", smallest=1), 0)
+        self.assertIsNone(scanner.netpbm_in("P6 1 1 255\n\u00e9", smallest=1))
+        self.assertTrue(scanner._small_picture(b"P5 2 1 255\n\xc3\xa9"))
+        self.assertFalse(scanner._small_picture(b"P5 2 1 255\n\xe9"))
+        self.assertEqual(scanner.netpbm_in("P4 8 8\n\ud800\ud800\ud800", smallest=1), 0)
+        self.assertIsNone(scanner.netpbm_in("P4 8 8\n\ud800", smallest=1))
+        surrogate_json = '{"note":"P4 8 8\\n\\ud800\\ud800\\ud800"}'
+        self.assert_quarantined("drawing_in_text", "surrogate.json", surrogate_json)
 
     def test_prose_and_tables_are_not_taken_for_pictures(self):
         text = (

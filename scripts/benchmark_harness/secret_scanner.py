@@ -142,7 +142,7 @@ _DRAWN = {
     "postscript": re.compile(r"%!PS\b"),
     "netpbm": re.compile(
         r"(?m)^[ \t]*(?:P7\s+(?:#[^\n]*\n\s*)*(?:WIDTH|HEIGHT|DEPTH|MAXVAL|TUPLTYPE)\s"
-        r"|P[Ff]\s+[0-9]+\s+[0-9]+\s+-?[0-9]*\.[0-9])"),
+        r"|P[Ff]\s+[1-9][0-9]*\s+[1-9][0-9]*\s+[+-]?(?:[0-9]*\.[0-9]+|[1-9][0-9]*(?:\.[0-9]*)?)(?=\s))"),
     "terminal": re.compile(r"\x1bP|\x90|\x1b_G|\x1b\]1337;"),
 }
 # Between two fields of a picture in text: space, a comment, or the quote marks of a new line.
@@ -212,7 +212,23 @@ def holds_secret(document):
     return False
 
 
-def netpbm_in(text, smallest=4):
+def _raster_bytes_at_least(text, start, needed, utf8_bytes):
+    """Whether `text[start:]` holds at least `needed` raster bytes."""
+    remaining_chars = len(text) - start
+    if remaining_chars <= 0:
+        return False
+    if remaining_chars >= needed:
+        return True
+    if not utf8_bytes or remaining_chars * 4 < needed:
+        return False
+    sample = text[start:start + needed]
+    try:
+        return len(sample.encode("utf-8")) >= needed
+    except UnicodeEncodeError:
+        return len(sample.encode("utf-8", "surrogatepass")) >= needed
+
+
+def netpbm_in(text, smallest=4, utf8_bytes=True):
     """Offset of a Netpbm picture inside a text, or None.
 
     A header that ends its line, or has its first field on a line of its own, needs one valid
@@ -235,10 +251,15 @@ def netpbm_in(text, smallest=4):
         if kind > 3:
             # Raw samples can be any bytes. Without a line of its own, "P4 3 5 items" is prose.
             size = height * ((width + 7) // 8) if kind == 4 else samples * (1 + (most > 255))
-            if own_line and (alone or kind > 4) and len(text) - end > (1 if alone else size):
+            raster_start = end + 1
+            if own_line and (alone or kind > 4) and _raster_bytes_at_least(
+                text, raster_start, 1 if alone else size, utf8_bytes
+            ):
                 return begin
             usual = kind > 4 and most in (255, 65535)
-            if (usual or smallest == 1) and samples >= smallest and len(text) - end > size:
+            if (usual or smallest == 1) and samples >= smallest and _raster_bytes_at_least(
+                text, raster_start, size, utf8_bytes
+            ):
                 return begin
             continue
         pattern = _NETPBM_BIT if kind == 1 else _NETPBM_SAMPLE
@@ -848,7 +869,11 @@ def _short_runs(text):
 def _small_picture(data):
     """Whether decoded bytes begin with a picture that is complete, however small it is."""
     text = data.decode("latin-1").lstrip()
-    return netpbm_in(text, smallest=1) == 0 or _DRAWN["svg"].search(text) is not None
+    return (
+        netpbm_in(text, smallest=1, utf8_bytes=False) == 0
+        or _DRAWN["svg"].search(text) is not None
+        or _DRAWN["netpbm"].match(text) is not None
+    )
 
 
 def _unsafe_name(name):
