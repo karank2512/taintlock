@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
+use crate::audit::{absolute, explain_audit_entry, verify_audit_log, AuditLogger};
 use crate::config::{AuthMode, Config};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
@@ -681,7 +681,9 @@ fn print_preflight(auth_mode: AuthMode) -> Result<()> {
     outcome
 }
 
-fn handle_run(args: RunArgs) -> Result<u8> {
+fn handle_run(mut args: RunArgs) -> Result<u8> {
+    // Fixed once, so that every later check and the log itself mean the same file.
+    args.audit = args.audit.as_deref().map(absolute).transpose()?;
     let cfg = Config::from_file(&args.config)?;
     require_host_prerequisite()?;
     let config_dir = config_parent(&args.config).to_path_buf();
@@ -724,6 +726,7 @@ fn handle_run(args: RunArgs) -> Result<u8> {
                     config_dir.join(p)
                 }
             });
+            let audit_path = absolute(&audit_path)?;
             // The session-start workspace manifest is taken here, before the child spawns.
             // The session temporary root is created under the process temp dir.
             Arc::new(PendingHoldGate::new(

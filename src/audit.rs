@@ -1,6 +1,6 @@
 use nix::fcntl::{flock, FlockArg};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
     io::AsRawFd,
@@ -14,6 +14,7 @@ use crate::error::{Result, TaintLockError};
 use crate::lockfile::{
     canonical_json_string, canonicalize_json_value, sha256_hex, validate_raw_sha256_hex,
 };
+use crate::sandbox::normalize_lexical;
 use crate::timeutil::now_utc_rfc3339;
 
 /// Genesis prev_hash for the first record (seq = 0) of every audit chain.
@@ -89,11 +90,90 @@ pub struct AuditVerificationReport {
     pub head_hash: Option<String>,
 }
 
+/// Device and inode of a file or directory.
+type Identity = (u64, u64);
+
+fn identity(meta: &fs::Metadata) -> Identity {
+    (meta.dev(), meta.ino())
+}
+
+/// The audit log is a regular file with this one name. A second hard link could lie where the
+/// supervised command can write.
+fn is_single_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1
+}
+
+/// The absolute path of `path`, seen from the directory this process was started in. Symlinks and
+/// `..` stay as they are, for the caller to resolve on the file system.
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| TaintLockError::io(path, e))
+}
+
+/// Where the audit log of a guarded session really is: a canonical directory outside every
+/// `writable` one, and the name of a file that is absent or a regular file without another hard
+/// link. Creates nothing. Anything that cannot be resolved for certain is refused.
+pub(crate) fn checked_audit_path(path: &Path, writable: &[&Path]) -> Result<PathBuf> {
+    let refuse = |why: &str| Err(TaintLockError::Hook(why.to_string()));
+    let path = absolute(path)?;
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return refuse("the audit log path names no file");
+    };
+
+    // Only a name that is truly absent may be missing. A dangling symlink or a directory that
+    // cannot be read would hide where the log ends up.
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    while let Err(err) = fs::symlink_metadata(existing) {
+        let (io::ErrorKind::NotFound, Some(name), Some(above)) =
+            (err.kind(), existing.file_name(), existing.parent())
+        else {
+            return refuse("the directory of the audit log cannot be resolved");
+        };
+        missing.push(name);
+        existing = above;
+    }
+    let Ok(base) = fs::canonicalize(existing) else {
+        return refuse("the directory of the audit log cannot be resolved");
+    };
+    if !base.is_dir() {
+        return refuse("the audit log has a parent that is not a directory");
+    }
+
+    let mut inside = false;
+    for grant in writable {
+        // The directory may also be reachable under a second name, such as a bind mount.
+        let same = fs::metadata(grant).ok().map(|meta| identity(&meta));
+        inside |= base.starts_with(grant)
+            || normalize_lexical(&path).starts_with(grant)
+            || base.ancestors().any(|dir| {
+                same.is_some() && fs::metadata(dir).ok().map(|meta| identity(&meta)) == same
+            });
+    }
+    let resolved = missing
+        .iter()
+        .rev()
+        .fold(base, |dir, name| dir.join(name))
+        .join(leaf);
+    if inside || writable.iter().any(|grant| resolved.starts_with(grant)) {
+        return refuse("the audit log is inside the workspace or another directory where the command can change it; choose another path with --audit");
+    }
+    match fs::symlink_metadata(&resolved) {
+        Ok(meta) if is_single_file(&meta) => Ok(resolved),
+        Ok(_) => refuse("the audit log must be a regular file without another hard link; choose another path with --audit"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(resolved),
+        Err(_) => refuse("the audit log cannot be examined"),
+    }
+}
+
 /// Append-only hash-chained JSONL audit logger.
 /// On open, any existing file is fully verified before new records may be appended.
+///
+/// It stays bound to the file and directory it opened: each append first checks that the path still
+/// leads to both, and that the file has no other hard link.
 pub struct AuditLogger {
     path: PathBuf,
-    identity: (u64, u64),
+    identity: Identity,
+    parent: Identity,
     verified_len: u64,
     failed: bool,
     next_seq: u64,
@@ -102,18 +182,22 @@ pub struct AuditLogger {
 
 impl AuditLogger {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| TaintLockError::io(parent, err))?;
-            }
+        let mut path = absolute(path.as_ref())?;
+        if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+            fs::create_dir_all(parent).map_err(|err| TaintLockError::io(parent, err))?;
+            // Without symlinks, so that one which appears later is noticed.
+            path = fs::canonicalize(parent)
+                .map_err(|err| TaintLockError::io(parent, err))?
+                .join(leaf);
         }
 
+        let parent = parent_identity(&path)?;
         let mut file = locked_file(&path, true)?;
         let meta = file.metadata().map_err(|e| TaintLockError::io(&path, e))?;
         let mut logger = Self {
             path,
-            identity: (meta.dev(), meta.ino()),
+            identity: identity(&meta),
+            parent,
             verified_len: 0,
             failed: false,
             next_seq: 0,
@@ -123,11 +207,19 @@ impl AuditLogger {
         Ok(logger)
     }
 
-    fn check_identity(&self) -> Result<()> {
+    /// Whether the path still leads to the opened file, in the same directory and with no other
+    /// hard link.
+    pub(crate) fn check_identity(&self) -> Result<()> {
         let meta =
             fs::symlink_metadata(&self.path).map_err(|e| TaintLockError::io(&self.path, e))?;
-        if !meta.is_file() || (meta.dev(), meta.ino()) != self.identity {
+        if !meta.is_file()
+            || identity(&meta) != self.identity
+            || parent_identity(&self.path)? != self.parent
+        {
             return Err(self.chain_error("audit path changed"));
+        }
+        if !is_single_file(&meta) {
+            return Err(self.chain_error("audit file has another hard link"));
         }
         Ok(())
     }
@@ -143,7 +235,7 @@ impl AuditLogger {
     fn refresh(&mut self, file: &mut File) -> Result<()> {
         self.check_identity()?;
         let meta = file.metadata().map_err(TaintLockError::io_no_path)?;
-        if (meta.dev(), meta.ino()) != self.identity || meta.len() < self.verified_len {
+        if identity(&meta) != self.identity || meta.len() < self.verified_len {
             return Err(self.chain_error("audit file replaced or truncated"));
         }
         if meta.len() > 0 {
@@ -251,6 +343,20 @@ impl AuditLogger {
         self.last_hash = record.entry_hash.clone();
         Ok(record)
     }
+}
+
+/// The directory of `path`, unless that is no longer reached without a symlink.
+fn parent_identity(path: &Path) -> Result<Identity> {
+    let parent = path.parent().unwrap_or(path);
+    fs::canonicalize(parent)
+        .and_then(|real| {
+            if real != parent {
+                return Err(io::Error::other("audit directory changed"));
+            }
+            fs::symlink_metadata(parent)
+        })
+        .map(|meta| identity(&meta))
+        .map_err(|e| TaintLockError::io(parent, e))
 }
 
 // Each operation owns a distinct open file description. Closing it releases

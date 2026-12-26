@@ -539,13 +539,14 @@ fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
 
 /// Resolve symlinks (such as macOS `/var` -> `/private/var`) for both existing paths and
 /// not-yet-created descendants by canonicalizing the deepest existing ancestor.
+/// A relative path is seen from the current directory, also when it does not exist yet.
 pub fn resolve_canonical_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
 
     let mut pending_suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
+    let mut cur = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
             pending_suffix.push(name.to_os_string());
@@ -565,7 +566,7 @@ pub fn resolve_canonical_path(path: &Path) -> PathBuf {
     normalize_lexical(&base)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

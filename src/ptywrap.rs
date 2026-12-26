@@ -10,7 +10,9 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use rustls_pki_types::CertificateDer;
 use serde_json::json;
 
-use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::audit::{
+    absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
+};
 use crate::ca::SessionCa;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
@@ -20,8 +22,7 @@ use crate::hook_selftest::SelfTest;
 use crate::ipc::{IpcServer, IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV};
 use crate::proxy::{ProxyOptions, ProxyServer};
 use crate::sandbox::{
-    checked_workspace, prepare_sandboxed_command, resolve_canonical_path, take_launcher_warning,
-    SandboxSpec,
+    checked_workspace, prepare_sandboxed_command, take_launcher_warning, SandboxSpec,
 };
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
@@ -315,11 +316,12 @@ pub async fn run_supervised(
             options.config_dir.join(p)
         }
     });
-    if hook_guard.is_some() && resolve_canonical_path(&audit_path).starts_with(&workspace) {
-        return Err(TaintLockError::Hook(
-            "the audit log is inside the workspace, where the command can change it; choose another path with --audit".to_string(),
-        ));
-    }
+    // The configuration may name a relative path too. Both are seen from the launch directory.
+    let given_audit_path = absolute(&audit_path)?;
+    let audit_path = match &hook_guard {
+        Some(_) => checked_audit_path(&given_audit_path, &[&workspace])?,
+        None => given_audit_path.clone(),
+    };
 
     let session_guard = SessionDirGuard::create()?;
     let session_root = session_guard.path();
@@ -495,6 +497,18 @@ pub async fn run_supervised(
         return Err(err);
     }
 
+    // The last look before the command starts: the path still resolves to the opened log, outside
+    // what the command can write, and the log gained no other name since it was checked.
+    let still_bound = match &hook_guard {
+        Some(_) => recheck_audit(&audit, &given_audit_path, &[&spec.workspace, &spec.tmpdir]),
+        None => Ok(()),
+    };
+    if let Err(err) = still_bound {
+        proxy.shutdown().await;
+        ipc.shutdown().await;
+        return Err(err);
+    }
+
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let killer_slot: SharedChildKiller = Arc::new(Mutex::new(None));
     let killer_for_thread = Arc::clone(&killer_slot);
@@ -660,6 +674,20 @@ pub async fn run_supervised(
     }
     drop(session_guard);
     pty_res
+}
+
+/// Whether `given` still leads to the audit log that is open, and nothing `writable` does.
+fn recheck_audit(audit: &Mutex<AuditLogger>, given: &Path, writable: &[&Path]) -> Result<()> {
+    let resolved = checked_audit_path(given, writable)?;
+    let log = audit
+        .lock()
+        .map_err(|_| TaintLockError::Hook("audit lock poisoned".to_string()))?;
+    if resolved != log.path() {
+        return Err(TaintLockError::Hook(
+            "the audit log path changed while the session was prepared".to_string(),
+        ));
+    }
+    log.check_identity()
 }
 
 /// Print the launcher's warning on the supervisor's own stderr, apart from the child's output.
@@ -978,6 +1006,44 @@ mod session_preflight_tests {
         assert!(
             record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout).is_err()
         );
+    }
+
+    #[test]
+    fn a_log_that_moved_or_gained_a_name_is_found_before_the_command_starts() {
+        type Change = fn(&Path);
+        let changes: [Change; 4] = [
+            |root| fs::hard_link(root.join("logs/audit"), root.join("ws/alias")).unwrap(),
+            |root| {
+                fs::rename(root.join("logs/audit"), root.join("logs/old")).unwrap();
+                fs::write(root.join("logs/audit"), "").unwrap();
+            },
+            // The same file under the same name, in another directory.
+            |root| {
+                fs::rename(root.join("logs"), root.join("before")).unwrap();
+                fs::create_dir(root.join("logs")).unwrap();
+                fs::rename(root.join("before/audit"), root.join("logs/audit")).unwrap();
+            },
+            |root| {
+                fs::rename(root.join("logs"), root.join("ws/logs")).unwrap();
+                std::os::unix::fs::symlink(root.join("ws/logs"), root.join("logs")).unwrap();
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let folder = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(folder.path()).unwrap();
+            let ws = root.join("ws");
+            fs::create_dir(&ws).unwrap();
+            let given = root.join("logs/audit");
+            let checked = checked_audit_path(&given, &[&ws]).unwrap();
+            assert!(!root.join("logs").exists(), "the check creates nothing");
+            let audit = Mutex::new(AuditLogger::open(checked).unwrap());
+            recheck_audit(&audit, &given, &[&ws]).unwrap();
+            change(&root);
+            assert!(recheck_audit(&audit, &given, &[&ws]).is_err(), "{index}");
+            // What changes later than this check is found by the next record.
+            let end = record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout);
+            assert!(end.is_err(), "{index}");
+        }
     }
 
     #[test]

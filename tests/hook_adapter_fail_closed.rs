@@ -2511,6 +2511,133 @@ async fn a_refused_preflight_starts_nothing() {
     }
 }
 
+/// An audit log that the command could reach, by whatever name, starts nothing: neither the pinned
+/// vendor nor any other command. Paths are seen from the directory of the launch.
+#[test]
+fn an_audit_log_within_reach_of_the_command_starts_nothing() {
+    use std::os::unix::fs::symlink;
+    type Prepare = fn(&Project) -> String;
+    let inside = "audit log is inside the workspace";
+    let single = "without another hard link";
+    let unresolved = "cannot be resolved";
+    let cases: [(&str, &str, Prepare); 11] = [
+        ("absent relative name", inside, |_| "fresh.jsonl".into()),
+        ("absent relative chain", inside, |_| {
+            "./new/chain/fresh.jsonl".into()
+        }),
+        ("existing relative name", inside, |p| {
+            fs::write(p.ws.join("existing.jsonl"), "").unwrap();
+            "existing.jsonl".into()
+        }),
+        ("absolute path", inside, |p| {
+            p.ws.join("fresh.jsonl").to_str().unwrap().into()
+        }),
+        ("outside and back", inside, |_| "../ws/fresh.jsonl".into()),
+        ("directory link into the workspace", inside, |p| {
+            symlink(&p.ws, p.root.join("logs")).unwrap();
+            "../logs/fresh.jsonl".into()
+        }),
+        ("directory link out of the workspace", inside, |p| {
+            symlink(p.root.join("t"), p.ws.join("logs")).unwrap();
+            "logs/fresh.jsonl".into()
+        }),
+        ("dangling directory link", unresolved, |p| {
+            symlink(p.ws.join("later"), p.root.join("logs")).unwrap();
+            "../logs/fresh.jsonl".into()
+        }),
+        ("hard link in the workspace", single, |p| {
+            fs::write(p.root.join("log"), "").unwrap();
+            fs::hard_link(p.root.join("log"), p.ws.join("alias")).unwrap();
+            p.root.join("log").to_str().unwrap().into()
+        }),
+        ("symlink to the log", single, |p| {
+            fs::write(p.ws.join("target"), "").unwrap();
+            symlink(p.ws.join("target"), p.root.join("log")).unwrap();
+            "../log".into()
+        }),
+        ("not a file", single, |_| "../t".into()),
+    ];
+    let run = |project: &Project, program: &str, launch: &[&str], audit: &str| {
+        let mut command = project.command(&json!([{"shell": "echo > started"}, {"start": true}]));
+        command.splice(..2, [program.to_string()]);
+        Command::new(installed_bin())
+            .current_dir(&project.ws)
+            .env("HOME", project.root.join("home"))
+            .env("TMPDIR", project.root.join("t"))
+            .args(["run", "--require-hooks", "claude", "--hook-manifest"])
+            .arg(&project.manifest)
+            .args(launch)
+            .args(["--timeout-secs", "40", "--config", "../deny.yaml"])
+            .args(["--audit", audit, "--"])
+            .args(&command)
+            .output()
+            .unwrap()
+    };
+    for launch in [&[][..], &["--hook-arbitrary-command"]] {
+        for (name, why, prepare) in &cases {
+            let (project, link) = pinned_project();
+            let audit = prepare(&project);
+            let before = fs::read_dir(&project.ws).unwrap().count();
+            let out = run(&project, link.to_str().unwrap(), launch, &audit);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name} {launch:?}: {stderr}");
+            assert!(stderr.contains(why), "{name} {launch:?}: {stderr}");
+            assert!(!project.ws.join("started").exists(), "{name} {launch:?}");
+            assert!(!project.ws.join("results.json").exists(), "{name}");
+            // The steps of the command are the only new file: no log, and no directory for one.
+            let after = fs::read_dir(&project.ws).unwrap().count();
+            assert_eq!(after, before + 1, "{name} {launch:?}");
+            for written in ["existing.jsonl", "alias", "target"] {
+                if let Ok(text) = fs::read_to_string(project.ws.join(written)) {
+                    assert_eq!(text, "", "{name} {launch:?}");
+                }
+            }
+        }
+
+        // The same launch with a log next to the workspace starts the command.
+        let (project, link) = pinned_project();
+        // Only a pinned program is readable outside the workspace.
+        let copy = project.ws.join("claude");
+        fs::copy(&link, &copy).unwrap();
+        let program = if launch.is_empty() { &link } else { &copy };
+        let program = program.to_str().unwrap();
+        let out = run(&project, program, launch, "../new/fresh.jsonl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{launch:?}: {stderr}");
+        assert!(project.ws.join("started").exists(), "{launch:?}");
+        let log = events(&project.root.join("new/fresh.jsonl"));
+        assert_eq!(verdict(&log).0, "hook_session_verified");
+    }
+}
+
+/// A relative path in the configuration is seen from the launch directory as well.
+#[test]
+fn a_relative_configured_audit_log_is_checked_where_it_lands() {
+    let (project, link) = pinned_project();
+    let text = policy(&project.ws, Path::new("fresh.jsonl"), "deny");
+    fs::write(project.ws.join("own.yaml"), text).unwrap();
+    let mut command = project.command(&json!([{"shell": "echo > started"}, {"start": true}]));
+    command.splice(..2, [link.to_string_lossy().into_owned()]);
+    let out = Command::new(installed_bin())
+        .current_dir(&project.ws)
+        .env("HOME", project.root.join("home"))
+        .env("TMPDIR", project.root.join("t"))
+        .args(["run", "--require-hooks", "claude", "--hook-manifest"])
+        .arg(&project.manifest)
+        .args(["--config", "own.yaml", "--"])
+        .args(&command)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("audit log is inside the workspace"),
+        "{stderr}"
+    );
+    assert!(!project.ws.join("started").exists());
+    assert!(!project.ws.join("fresh.jsonl").exists());
+}
+
 /// Files that match their digests but do not work are found by running them, before the command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handler_that_does_not_work_is_found_before_the_command_starts() {
