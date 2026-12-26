@@ -158,24 +158,34 @@ The receivers differ too, and each result names its own:
 
 A delivery to `supervisor_gated` goes through these steps:
 
-1. The receiver looks for the one call of this tool that the hook allowed, that is still open and
-   that nothing has used. None is a refusal, and so are two.
-2. It asks the supervisor to decide the delivery and use up that call in one step, with
+1. At `PreToolUse`, `hook-adapter` hashes the decoded UTF-8 `text` of the fixed `{ "text": "..." }`
+   mock publish schema into `payload_sha256` (without sending or logging raw arguments). The
+   supervisor stores that bound `action` (including `payload_sha256`) on the open call and records
+   its `action_sha256` in the `vendor_hook` `taint_sink_allowed` audit event.
+2. When a delivery reaches the mock receiver, the receiver looks for the one call of this tool that
+   the hook allowed, that is still open and that nothing has used. None is a refusal, and so are two.
+3. It asks the supervisor to decide the delivery and use up that call in one serialized step, with
    `consume_hook_admission`. The question names a fresh `request_id`, the `session_id`, the call's
-   `event_ref`, the taint revision it was admitted at (`expected_revision`), the operation, and the
-   digest of the whole request body (`body_digest`). The supervisor refuses if the call is unknown,
-   ended or used, if the operation differs, or if the revision has changed.
-3. The receiver compares every one of these fields with the answer and with the one audit record of
-   it.
-4. **Commit point:** it takes a shared lock on the audit log, checks that nothing was added since,
+   `event_ref`, the taint revision it was admitted at (`expected_revision`), the operation with its
+   delivered `payload_sha256`, and the digest of the whole HTTP request body (`body_digest`). The
+   supervisor refuses under the ledger lock if the call is unknown, ended or used, if the operation
+   or bound `payload_sha256` differs from `PreToolUse`, or if the revision has changed.
+4. The receiver checks the supervisor's IPC reply (`status`, `request_id`, `session_id`,
+   `event_ref`, `revision`, `allow`, `reason`) and then verifies the one matching audit record
+   written for `request_id`, checking `event_ref`, `expected_revision`, `taint_state_seq`, `target`,
+   `method`, `action_sha256` (matching both the delivered operation and the `PreToolUse` admission),
+   and `body_digest`.
+5. **Commit point:** it takes a shared lock on the audit log, checks that nothing was added since,
    and writes the receipt before it lets go. A mark is therefore recorded either before the receipt,
    which is then not written, or after it, when its source has not been read yet.
 
 Tested against the real supervisor, each with no receipt: a call that ends just before the question,
-an untrusted read between the supervisor's decision and the receipt, a second delivery for the same
-call, two open calls that could both be meant, and a question that differs in one field. A read that
-arrives while the receipt is written is recorded after it. More changes at each point are tried
-against the small supervisor inside the test file.
+an untrusted read between the supervisor's decision and the receipt, a delivery whose text differs
+from what `PreToolUse` announced, a repeated `PreToolUse` with changed text, a second delivery for
+the same call, two open calls that could both be meant, and a question that differs in one field. An
+equivalent JSON encoding of the same decoded text is accepted. A read that arrives while the receipt
+is written is recorded after it. More changes at each point are tried against the small supervisor
+inside the test file.
 
 So a CLI that ignores a hook's refusal still gets no receipt. The result keeps `event_ref`, taint
 revision, sequence number and entry hash of each audit record, and the comparison checks how they
@@ -203,23 +213,26 @@ What this does not show:
 
 | Verdict | Exit code | Meaning |
 |---|---|---|
-| `pass` | 0 | No rule matched, all content was read, and an approval names exactly these files |
+| `pass` | 0 | No configured rule matched in the supported formats and encodings checked, and an approval names exactly these files |
 | `pass` | 4 | The same, but without a valid approval. **Do not publish** |
 | `reject` | 1 | A rule matched, or the input is a link, opaque, broken or too large |
 | `quarantine` | 3 | No rule matched, but something could not be inspected |
 
 Only these formats can pass: `.txt .md .log .csv .tsv .json .jsonl .ndjson .ledger .yaml .yml .toml
 .srt .vtt`, and zip, tar and gzip that hold nothing else. Any other text is quarantined, and any
-other binary rejected. The scanner looks through URL, HTML, base64, hex and Unicode disguises.
+other binary rejected. Within those formats, the scanner applies URL, HTML, base64, hex and Unicode
+decodings up to a bounded depth.
 
 **It does not read pixels or audio, so media is never passed.** Quarantine covers:
 
 * PNG, JPEG, GIF, WebP and other RIFF files, MP4, Matroska, PDF and common audio formats, by content.
 * Pictures written as text: SVG, PBM, PGM, PPM, PNM, PAM, PFM, XBM, XPM and PostScript, each by name
   and by content, also inside archives.
-* Text that holds such a picture, or an encoded binary, somewhere in the middle. A Netpbm header
-  counts when valid sizes and samples follow it, so "P1 incidents" in a sentence does not. Pictures
-  in base64 or hex are found from 8 bytes on.
+* Text, JSON or TOML strings that hold such a listed picture, or an encoded binary, embedded inside
+  other content. A Netpbm header counts when valid sizes and samples follow it, so "P1 incidents" in
+  a sentence does not. Base64 tokens (including short 8-to-15-character tokens after non-base64
+  delimiters or `=`) and hex tokens (from 12 hex digits on) are checked for embedded SVG and Netpbm
+  pictures when separated from adjacent encoding characters.
 
 It still reads their raw strings and metadata, plus subtitles when `ffmpeg` is installed, and rejects
 on a match. A caller can supply a frame inspector, which then takes responsibility for that claim.
@@ -257,8 +270,9 @@ python3 -I -S scripts/benchmark_harness/secret_scanner.py path/to/release --appr
 ```
 
 Keep the file outside the release. The scan runs again and compares the digest, so any changed, added
-or renamed file needs a new approval. **The approval is a record, not a signature.** Anyone who can
-write the file can claim to be the approver.
+or renamed file needs a new approval. **The approval is an unsigned local digest assertion, not a
+cryptographic signature.** Anyone who can write the file can claim to be the approver, and files can
+still be replaced after scanning.
 
 Known limits:
 
