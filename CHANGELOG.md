@@ -35,6 +35,19 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 * The README is shorter and puts platform support and limits before the reference material.
   Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+### Fixed
+
+* `taintlock review` could print ten trusted reads and leave the untrusted source of a hold in the
+  JSON output. Audited item and session views list every distinct untrusted source first (subject
+  to the 512-character display cap), `--list` names up to three and counts the rest, and trusted
+  reads are shown as a count. Redacted handoffs fold repeated source rows, drop listed trusted
+  rows, omit per-decision source links, or cap excess source rows (retaining distinct untrusted
+  sources first) with a missing-evidence note if needed to stay within the 1 MiB snapshot limit.
+* `pending show`, pending-only review and the approval prompt name the latest untrusted source when
+  a later sensitive read was also recorded, and pending-only review keeps untrusted and sensitive
+  source identities separate (reporting unattributed session labels when a record does not name
+  them).
+
 ### Known limitations
 
 * No live vendor coding client or authenticated model completion is verified.

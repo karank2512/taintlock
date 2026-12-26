@@ -1140,7 +1140,7 @@ fn redacted_handoff(dirs: &RunDirs) -> Result<(String, String)> {
     }
     let handoff = experience::handoff(&review);
     Ok((
-        pretty_json(&handoff)?,
+        experience::format_handoff_json(&handoff)?,
         experience::render_handoff_text(&handoff),
     ))
 }

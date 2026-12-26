@@ -38,6 +38,23 @@ pub struct TaintSnapshot {
     pub sources: Vec<TaintEventRecord>,
 }
 
+impl TaintSnapshot {
+    /// The most recent source that raised `UNTRUSTED_READ`, the label that gates a sink. A
+    /// later sensitive read is recorded in the same list and must not stand in for it.
+    pub fn last_untrusted_source(&self) -> Option<&str> {
+        let raised = |s: &&TaintEventRecord| s.label == "UNTRUSTED_READ";
+        let last = self.sources.iter().rev().find(raised)?;
+        Some(&last.source)
+    }
+
+    /// The most recent source that raised `SENSITIVE_READ`.
+    pub fn last_sensitive_source(&self) -> Option<&str> {
+        let raised = |s: &&TaintEventRecord| s.label == "SENSITIVE_READ";
+        let last = self.sources.iter().rev().find(raised)?;
+        Some(&last.source)
+    }
+}
+
 /// Classification of an action sink evaluated by the cross-surface taint engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -354,14 +371,13 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
         labels.join(", ")
     };
 
-    let last_source = snapshot
-        .sources
-        .last()
-        .map(|s| s.source.as_str())
+    let source = snapshot
+        .last_untrusted_source()
+        .or(snapshot.sources.last().map(|s| s.source.as_str()))
         .unwrap_or("unknown");
 
     let Some(fields) = [
-        last_source,
+        source,
         &action.method,
         &action.target,
         &action.path,
@@ -375,7 +391,7 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
         return ApprovalDecision::Deny;
     };
 
-    let [last_source, method, target, path, summary, digest] = fields.as_slice() else {
+    let [source, method, target, path, summary, digest] = fields.as_slice() else {
         return ApprovalDecision::Deny;
     };
 
@@ -387,7 +403,7 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
          summary:       {}\n\
          action_sha256: {}\n\
          decision ([a]llow once / [d]eny / [c]lear taint): ",
-        label_str, last_source, method, target, path, summary, digest
+        label_str, source, method, target, path, summary, digest
     );
 
     if writer.write_all(prompt.as_bytes()).is_err() || writer.flush().is_err() {
@@ -693,6 +709,44 @@ mod approval_display_tests {
             assert_eq!(rendered, format!("left{}right", control.escape_unicode()));
             assert!(rendered.is_ascii());
         }
+    }
+
+    #[test]
+    fn prompt_names_the_untrusted_source_and_not_a_later_sensitive_one() {
+        let source = |label: &str, source: &str| TaintEventRecord {
+            label: label.into(),
+            surface: AuditSurface::Http,
+            source: source.into(),
+            timestamp: String::new(),
+        };
+        let snapshot = TaintSnapshot {
+            clean: false,
+            untrusted_read: true,
+            sensitive_read: true,
+            sources: vec![
+                source("UNTRUSTED_READ", "workspace:issue-42.md"),
+                source("SENSITIVE_READ", "POST https://api.example.test/v1"),
+            ],
+        };
+        let action = SinkAction {
+            surface: AuditSurface::Shell,
+            kind: SinkKind::ShellNetworkWrite,
+            target: "git".into(),
+            method: "push".into(),
+            path: "push origin main".into(),
+            summary: "git push origin main".into(),
+            payload_sha256: None,
+        };
+        let mut output = Vec::new();
+        prompt_approval_on_streams(
+            &mut Cursor::new(b"deny\n"),
+            &mut output,
+            &action,
+            &action.action_sha256(),
+            &snapshot,
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("taint_source:  workspace:issue-42.md\n"));
     }
 
     #[test]

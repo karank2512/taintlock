@@ -7,12 +7,31 @@ use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
 use crate::provenance::SOURCE_READ_EVENT;
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
+/// Bound on the trusted reads, and on the decisions, listed per session. Reads that were not
+/// classified as trusted are never dropped: they are what a held action has to explain.
 const MAX_EVENTS: usize = 256;
 /// Labels for `source_read_observed`. They describe the classification of a read, while
 /// `*_READ` labels describe a mark on the session.
 pub(super) const TRUSTED_OBSERVED: &str = "TRUSTED_OBSERVED";
 pub(super) const UNTRUSTED_OBSERVED: &str = "UNTRUSTED_OBSERVED";
 pub(super) const UNCLASSIFIED_OBSERVED: &str = "UNCLASSIFIED_OBSERVED";
+/// An untrusted mark on the session.
+pub(super) const UNTRUSTED_READ: &str = "UNTRUSTED_READ";
+
+/// Whether a source, as JSON, was itself recorded as untrusted. A pending record with several
+/// labels names one source without saying which label it raised, so that is not enough.
+pub(super) fn is_untrusted(source: &Value) -> bool {
+    source["label"] == UNTRUSTED_READ || source["label"] == UNTRUSTED_OBSERVED
+}
+
+/// The named untrusted entries of an `observed_sources` list, in recorded order.
+pub(super) fn untrusted_only(sources: &[Value]) -> Vec<Value> {
+    sources
+        .iter()
+        .filter(|s| is_untrusted(s) && s["source"].as_str().is_some_and(|n| !n.is_empty()))
+        .cloned()
+        .collect()
+}
 
 pub(super) struct SourceEvent {
     pub seq: u64,
@@ -52,6 +71,8 @@ pub(super) struct DecisionEvent {
     pub rule: Value,
     /// Sources recorded earlier in the session and not cleared before this decision.
     pub source_seqs: Vec<u64>,
+    /// Every trusted read recorded earlier in the session, listed or not.
+    pub trusted_reads: u64,
 }
 
 impl DecisionEvent {
@@ -77,16 +98,20 @@ pub(super) struct SessionLog {
     pub ended: String,
     pub sources: Vec<SourceEvent>,
     pub sources_total: u64,
+    pub trusted_reads: u64,
     pub decisions: Vec<DecisionEvent>,
     pub decisions_total: u64,
 }
 
 impl SessionLog {
     pub fn to_json(&self) -> Value {
+        let sources: Vec<Value> = self.sources.iter().map(SourceEvent::to_json).collect();
         json!({
             "session_id": self.id, "started_at": self.first_at, "last_event_at": self.last_at,
             "events": self.events, "ended": self.ended,
-            "observed_sources": self.sources.iter().map(SourceEvent::to_json).collect::<Vec<_>>(),
+            "untrusted_sources": untrusted_only(&sources),
+            "trusted_read_count": self.trusted_reads,
+            "observed_sources": sources,
             "observed_sources_total": self.sources_total,
             "decisions": self.decisions.iter().map(DecisionEvent::to_json).collect::<Vec<_>>(),
             "decisions_total": self.decisions_total,
@@ -117,13 +142,20 @@ impl SessionLog {
             | "taint_marked_untrusted"
             | "taint_marked_sensitive") => {
                 self.sources_total += 1;
-                if self.sources.len() == MAX_EVENTS {
-                    // Marks explain a decision, so plain observations make room first.
-                    let oldest = self
-                        .sources
-                        .iter()
-                        .position(|s| s.event_type == SOURCE_READ_EVENT);
-                    self.sources.remove(oldest.unwrap_or(0));
+                let label = match (kind, r.details["classification"].as_str()) {
+                    ("taint_marked_sensitive", _) => "SENSITIVE_READ",
+                    (SOURCE_READ_EVENT, Some("trusted")) => TRUSTED_OBSERVED,
+                    (SOURCE_READ_EVENT, Some("untrusted")) => UNTRUSTED_OBSERVED,
+                    (SOURCE_READ_EVENT, _) => UNCLASSIFIED_OBSERVED,
+                    _ => UNTRUSTED_READ,
+                };
+                if label == TRUSTED_OBSERVED {
+                    self.trusted_reads += 1;
+                    // Only an older trusted read makes room for a trusted read.
+                    if self.trusted_reads > MAX_EVENTS as u64 {
+                        let oldest = self.sources.iter().position(|s| s.label == label);
+                        self.sources.remove(oldest.unwrap_or(0));
+                    }
                 }
                 self.sources.push(SourceEvent {
                     seq: r.seq,
@@ -134,13 +166,7 @@ impl SessionLog {
                         .into_iter()
                         .find_map(text)
                         .unwrap_or_else(|| "UNKNOWN".to_string()),
-                    label: match (kind, r.details["classification"].as_str()) {
-                        ("taint_marked_sensitive", _) => "SENSITIVE_READ",
-                        (SOURCE_READ_EVENT, Some("trusted")) => TRUSTED_OBSERVED,
-                        (SOURCE_READ_EVENT, Some("untrusted")) => UNTRUSTED_OBSERVED,
-                        (SOURCE_READ_EVENT, _) => UNCLASSIFIED_OBSERVED,
-                        _ => "UNTRUSTED_READ",
-                    },
+                    label,
                     raised_state: r.details["raised_state"]
                         .as_bool()
                         .filter(|_| kind == SOURCE_READ_EVENT),
@@ -191,6 +217,7 @@ impl SessionLog {
                         .filter(|s| !s.cleared)
                         .map(|s| s.seq)
                         .collect(),
+                    trusted_reads: self.trusted_reads,
                 });
                 if outcome == "taint_cleared" {
                     // Trusted reads never marked the session, so there is nothing to clear.
@@ -336,6 +363,7 @@ impl AuditLog {
                     ended: "no end recorded (still running, or the log stops early)".to_string(),
                     sources: Vec::new(),
                     sources_total: 0,
+                    trusted_reads: 0,
                     decisions: Vec::new(),
                     decisions_total: 0,
                 });
