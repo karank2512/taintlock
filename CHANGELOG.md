@@ -20,6 +20,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   including MCP `resource_rules` that classify by reported origin.
 * `taintlock run`: supervision with secret handles, a TLS egress proxy, session taint tracking,
   optional `git`, `gh` and `ssh` shims, output scrubbing, and Seatbelt or Landlock confinement.
+* `run --require-hooks`, `hook-config` and `hook-adapter` (experimental): vendor hooks for Claude
+  Code and Codex that mark a session before a built-in tool runs and fail closed. Tested with
+  synthetic events only, not with a live client.
+* `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
 * `taintlock mcp-proxy` and `mcp-wrap`: tool schema pinning for MCP `stdio` servers.

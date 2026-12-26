@@ -110,10 +110,12 @@ that classified it (`details.schema: taintlock.provenance.v1`):
 | `mcp_tool`, `mcp_resource` | `tools/call` or `resources/read` passes through `taintlock mcp-proxy` | server and tool or method, plus the origin of the matching rule |
 | `http` | a response arrives from a host in `intercept_hosts` | host and method only |
 | `local_file` | a file is read with `taintlock read-file` | path relative to the workspace |
+| `vendor_hook` | a vendor hook announces a tool call, before it runs | vendor and tool name |
 
-Files an agent opens directly, `tunnel_hosts` traffic and other MCP methods such as
+Files an agent opens without a hook, `tunnel_hosts` traffic and other MCP methods such as
 `prompts/get` are not observed. A record shows that bytes were supplied to a client, not that a
-model read or understood them.
+model read or understood them. A `vendor_hook` record (`stage: read_intent`) shows less: an
+attempt, with no evidence that anything was read. `review` and `replay` label it that way.
 
 `session_start` records `policy_sha256`, a hash of the settings that decide classifications and
 verdicts (not of the policy file), and `evaluator_version`. Each sink record carries
@@ -157,6 +159,60 @@ resource_rules:
 
 A complete policy is in
 [examples/policies/mcp-resource-rules.yaml](../examples/policies/mcp-resource-rules.yaml).
+
+## Vendor hooks (experimental)
+
+`run --require-hooks <claude|codex>` marks a session before a built-in tool runs, using the
+vendor's own hooks. It has been tested with synthetic events and a stand-in for the vendor, not
+with a live client.
+
+```bash
+# As files the agent cannot write, outside the workspace.
+taintlock hook-config emit --vendor claude --output-dir ~/.local/share/taintlock-hooks
+taintlock run --require-hooks claude \
+  --hook-manifest ~/.local/share/taintlock-hooks/hook-manifest.json \
+  -- claude --settings ~/.local/share/taintlock-hooks/claude-settings.json
+```
+
+`wrap claude --require-hooks <manifest>` adds `--settings` itself. Codex reads managed hooks only
+from `/etc/codex/requirements.toml`, which an administrator has to install (`--install-path`).
+The installed `taintlock` binary must have one hard link and not be writable by others.
+
+**Each event.** The vendor runs `taintlock hook-adapter`, which checks one JSON object, sends the
+supervisor identifiers and the tool name, and waits for an acknowledgement. Paths, commands, URLs,
+prompts and results are not sent or logged.
+
+| Result | Exit code | Output |
+| :--- | :--- | :--- |
+| Recorded, call may continue | `0` | none, so the vendor's own permission rules still apply |
+| Denied by policy | `0` | one fixed JSON denial on standard output |
+| Anything else: bad input, no supervisor, wrong answer, 2 second deadline | `2` | a fixed reason on standard error |
+
+**Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
+`taint_marked_untrusted`, and only then answers.
+
+* Every shell command counts as a read, because parsing commands for reads would miss some. So a
+  `git push` that the agent runs through its shell tool is always gated, even as the first call.
+* MCP tools use the policy. A tool listed as `source: trusted` with a write sink is checked as a
+  sink instead. `prompt` denies here, because nobody can answer within the deadline.
+* Unknown tools, MCP servers missing from the policy, and Codex calls with a remote target are
+  denied. This includes tools a newer vendor version adds.
+
+**When a session is invalidated.** All sinks and proxied requests are refused until the vendor's
+session start hook reports. The command is stopped, and the run fails, if that hook does not
+report in time (`--hook-start-timeout-ms`), a completion arrives for a call nobody announced, an
+audit record cannot be written, or the pinned files or known settings layers change. The files are
+compared before the start, several times a second, and at the end.
+
+**What this does not show.**
+
+* The vendor decides whether to run a hook. A call it does not report is not seen.
+* Without root, the hook files belong to the user the agent runs as. The sandbox blocks writes to
+  them but not `chmod`, and a process outside the sandbox can replace them. A change undone
+  between two checks is missed. Files owned by root close that gap.
+* Any process in the session can send an event, because all of them inherit the session's token.
+  Events can add taint but never remove it.
+* Plugins, remotely managed settings and other hook sources are not inspected.
 
 ## Shell shims
 
@@ -353,7 +409,8 @@ denials leave no audit record. See
 | Network | Only the proxy port on localhost and the supervisor socket | TCP connect limited to the proxy port, on Linux 6.7+; UDP is not blocked |
 
 * Filesystem rules target Linux 5.15+. `run` warns when enforcement is partial, naming the
-  Landlock ABI the kernel reported, and stops if the ruleset is not enforced.
+  Landlock ABI the kernel reported, and stops if the ruleset is not enforced. With
+  `--strict-sandbox`, and always with `--require-hooks`, partial enforcement stops it too.
 * On macOS, credential files outside the deny-list (for example `~/.config/gh/hosts.yml`) are
   readable by the supervised command.
 * On Linux, tools and settings in your home directory are not readable. See
@@ -365,7 +422,8 @@ denials leave no audit record. See
 * `doctor` and `wrap --dry-run` report prerequisites, not active confinement. Their policy errors
   are deliberately generic; run `validate` for the details.
 * Vendor hook and approval interfaces can fail open on timeouts, errors or malformed output. A
-  local hook does not prove enforcement by the vendor's client, and no adapter ships here.
+  local hook does not prove enforcement by the vendor's client. See
+  [vendor hooks](#vendor-hooks-experimental).
 
 ## Local harnesses
 

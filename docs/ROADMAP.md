@@ -21,6 +21,7 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
 * **Decision replay.** The export format may change. It compares decision policy only.
 * **Pending workflow.** Simulated: approving never performs the action. Shell commands only.
 * **`resource_rules`.** They need an MCP server that reports origins.
+* **Vendor hooks.** `run --require-hooks` is tested with synthetic events, not a live client.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 
