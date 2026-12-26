@@ -29,6 +29,10 @@ class BadRequestLine(Malformed):
     pass
 
 
+class WrongType(Malformed):
+    """A complete head announces a body of another type than the one asked for."""
+
+
 class EndOfStream(Malformed):
     """The peer closed the connection before the message was complete."""
 
@@ -137,8 +141,11 @@ def body_length(headers):
     return int(lengths[0])
 
 
-def read_response(stream, limit):
-    """Read a reply. Returns the status, and the body when the status is 200, else None."""
+def read_response(stream, limit, content_type=None):
+    """Read a reply. Returns the status, and the body when the status is 200, else None.
+
+    content_type is a pattern that the one Content-Type of a 200 reply has to match.
+    """
     line, fields = _parse_head(stream.until(b"\r\n\r\n", MAX_HEAD))
     match = _STATUS_LINE.fullmatch(line)
     if not match:
@@ -147,6 +154,10 @@ def read_response(stream, limit):
     if status != 200:
         # Never read, so no provider text can reach the worker or a log.
         return status, None
+    if content_type is not None:
+        kinds = fields.get("content-type", [])
+        if len(kinds) != 1 or not content_type.fullmatch(kinds[0]):
+            raise WrongType
     codings = fields.get("transfer-encoding")
     if codings is not None:
         if "content-length" in fields or [c.lower() for c in codings] != ["chunked"]:

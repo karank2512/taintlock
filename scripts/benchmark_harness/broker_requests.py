@@ -5,6 +5,9 @@ Everything is an allowlist: fields, content types, tool types and models. A fiel
 named here is refused, also when its value is empty, because a provider may give it a meaning
 that nobody checked. Only inline text and calls of the local tools that the same request declares
 can pass.
+
+For claude the list also has what the pinned CLI, version 2.1.353, was seen to send with `claude -p`
+against a local mock. Settings it always sends alike are compared with that exact value.
 """
 
 import re
@@ -18,7 +21,8 @@ DEFAULT_MODELS = {
 OUTPUT_LIMIT = {"claude": "max_tokens", "codex": "max_output_tokens"}
 FIELDS = {
     "claude": {"model", "messages", "max_tokens", "system", "tools", "tool_choice",
-               "temperature", "top_p", "top_k", "stop_sequences", "stream"},
+               "temperature", "top_p", "top_k", "stop_sequences", "stream", "metadata",
+               "thinking", "context_management", "output_config"},
     "codex": {"model", "input", "instructions", "max_output_tokens", "tools", "tool_choice",
               "temperature", "top_p", "reasoning", "store", "stream", "text"},
 }
@@ -44,6 +48,24 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 _LEVELS = ("low", "medium", "high")
 
+# What the pinned claude CLI sends.
+CLAUDE_VERSION = "2023-06-01"
+CLAUDE_BETAS = frozenset((
+    "claude-code-20250219", "context-management-2025-06-27", "effort-2025-11-24",
+    "interleaved-thinking-2025-05-14", "mid-conversation-tool-changes-2026-07-01",
+    "per-turn-control-2026-07-01", "thinking-token-count-2026-05-13",
+))
+_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_THINKING = {"type": "adaptive", "display": "omitted"}
+_CONTEXT = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+_CACHE = {"type": "ephemeral"}
+# A tool the CLI never calls. No other tool may be deferred.
+_PLACEHOLDER_TOOL = "DeferredToolPlaceholder"
+# Random ids of the disposable home and the session. The account is empty without a login.
+_USER_ID = re.compile(
+    r'\{"device_id":"[0-9a-f]{64}","account_uuid":"",'
+    r'"session_id":"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}","cc_entrypoint":"sdk-cli"\}')
+
 
 class NotAllowed(ValueError):
     """Carries one fixed reason and nothing from the body."""
@@ -67,9 +89,11 @@ def check(vendor, body, models):
     """Return the declared output limit of a parsed body, or raise NotAllowed."""
     if REMOTE_STATE & body.keys():
         raise NotAllowed("remote_state_declared")
-    if body.get("stream", False) is not False:
-        # Usage is read from one JSON reply, so a stream could not be accounted for.
+    if vendor == "codex" and body.get("stream", False) is not False:
+        # Usage is read from one JSON reply. broker_stream.py knows only the other provider.
         raise NotAllowed("streaming_not_supported")
+    if type(body.get("stream", False)) is not bool:
+        raise NotAllowed("field_invalid")
     limit = body.get(OUTPUT_LIMIT[vendor])
     if set(OUTPUT_LIMIT.values()) & body.keys() != {OUTPUT_LIMIT[vendor]}:
         raise NotAllowed("output_limit_missing_or_ambiguous")
@@ -87,6 +111,15 @@ def check(vendor, body, models):
         _check_tool_choice(vendor, body["tool_choice"], names)
     (_check_claude if vendor == "claude" else _check_codex)(body, names)
     return limit
+
+
+def claude_header_allowed(name, value):
+    """Whether a header that selects behaviour of the provider has a value the CLI sends."""
+    if name == "anthropic-version":
+        return value == CLAUDE_VERSION
+    if name == "anthropic-beta":
+        return CLAUDE_BETAS.issuperset(value.split(","))
+    return True
 
 
 def _require(condition, reason="field_invalid"):
@@ -128,8 +161,11 @@ def _check_tools(vendor, tools):
     _require(type(tools) is list, reason)
     for tool in tools:
         if vendor == "claude":
-            _shape(tool, ("name", "input_schema"), ("type", "description"), reason)
+            placeholder = type(tool) is dict and tool.get("name") == _PLACEHOLDER_TOOL
+            deferred = ("defer_loading",) if placeholder else ()
+            _shape(tool, ("name", "input_schema"), ("type", "description", *deferred), reason)
             _require(tool.get("type", "custom") == "custom", reason)
+            _require(tool.get("defer_loading", True) is True, reason)
             _check_schema(tool["input_schema"])
         else:
             _shape(tool, ("type", "name"), ("description", "parameters", "strict"), reason)
@@ -197,14 +233,30 @@ def _check_tool_choice(vendor, choice, names):
 
 def _check_claude(body, tools):
     for message in _list(body.get("messages")):
-        _shape(message, ("role", "content"))
-        _require(message["role"] in ("user", "assistant"), "content_not_allowed")
-        if type(message["content"]) is str:
-            continue
-        for block in _list(message["content"]):
-            _check_block(message["role"], block, tools)
+        role = message.get("role") if type(message) is dict else None
+        # The CLI adds text of its own between the turns, and repeats the effort there.
+        system = role == "system"
+        _shape(message, ("role", "content"), ("output_config",) if system else ())
+        _require(system or role in ("user", "assistant"), "content_not_allowed")
+        if "output_config" in message:
+            _check_effort(message["output_config"])
+        if system:
+            _claude_text(message["content"], cached=True)
+        elif type(message["content"]) is not str:
+            for block in _list(message["content"]):
+                _check_block(role, block, tools)
+    if "metadata" in body:
+        _shape(body["metadata"], ("user_id",), (), "field_invalid")
+        _text(body["metadata"]["user_id"], "field_invalid")
+        _require(_USER_ID.fullmatch(body["metadata"]["user_id"]))
+    if "thinking" in body:
+        _require(body["thinking"] == _THINKING)
+    if "context_management" in body:
+        _require(body["context_management"] == _CONTEXT)
+    if "output_config" in body:
+        _check_effort(body["output_config"])
     if "system" in body:
-        _claude_text(body["system"])
+        _claude_text(body["system"], cached=True)
     _number(body, "temperature", 1)
     _number(body, "top_p", 1)
     if "top_k" in body:
@@ -215,14 +267,25 @@ def _check_claude(body, tools):
             _text(item, "field_invalid")
 
 
-def _claude_text(value):
-    """A string, or a list of text blocks."""
+def _check_effort(value):
+    _shape(value, ("effort",), (), "field_invalid")
+    _require(value["effort"] in _CLAUDE_EFFORTS)
+
+
+def _claude_text(value, cached=False):
+    """A string, or a list of text blocks. With cached they may hold a cache marker."""
     if type(value) is str:
         return
     for block in _list(value):
-        _shape(block, ("type", "text"))
+        _shape(block, ("type", "text"), ("cache_control",) if cached else ())
         _require(block["type"] == "text", "content_not_allowed")
         _text(block["text"])
+        _check_cache_marker(block)
+
+
+def _check_cache_marker(block):
+    # A longer lifetime has another price, so nothing but the plain marker.
+    _require(block.get("cache_control", _CACHE) == _CACHE, "content_not_allowed")
 
 
 def _check_block(role, block, tools):
@@ -233,13 +296,21 @@ def _check_block(role, block, tools):
         _name(block["name"], "content_not_allowed")
         _require(type(block["input"]) is dict, "content_not_allowed")
         _require(block["name"] in tools, "tool_not_declared")
+    elif kind == "thinking" and role == "assistant":
+        _shape(block, ("type", "thinking", "signature"))
+        _text(block["thinking"])
+        _text(block["signature"])
+    elif kind == "redacted_thinking" and role == "assistant":
+        _shape(block, ("type", "data"))
+        _text(block["data"])
     elif kind == "tool_result" and role == "user":
-        _shape(block, ("type", "tool_use_id"), ("content", "is_error"))
+        _shape(block, ("type", "tool_use_id"), ("content", "is_error", "cache_control"))
+        _check_cache_marker(block)
         _text(block["tool_use_id"])
         _require(type(block.get("is_error", False)) is bool, "content_not_allowed")
         _claude_text(block.get("content", ""))
     else:
-        _claude_text([block])
+        _claude_text([block], cached=role == "user")
 
 
 # ---- codex ----

@@ -5,7 +5,8 @@ The broker runs outside the box. A boxed worker reaches it over a bridged Unix s
 speaks plain HTTP to it. The broker checks the request, reserves budget, and only then opens
 a verified TLS connection, adds the credential and sends one request. It never retries,
 follows a redirect or uses a proxy. broker_http.py holds the framing rules and
-broker_requests.py the rules for a request body.
+broker_requests.py the rules for a request body. A streamed reply is read to its end and judged by
+broker_stream.py before the worker gets any of it.
 
 LIVE_MODE_UNLOCKED is a constant in this file on purpose. No environment variable, flag,
 file or authorization changes it. While it is False the only address this module dials is
@@ -30,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import allowlist_proxy as gateway  # noqa: E402
 import broker_http  # noqa: E402
 import broker_requests  # noqa: E402
+import broker_stream  # noqa: E402
 import common  # noqa: E402
 import netbox  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
@@ -70,10 +72,14 @@ MAX_CALLS, MAX_TOKENS, MAX_SECONDS = 1_000_000, 2**31 - 1, 86400
 _CREDENTIAL_NAME = re.compile(r"api[-_]?key|auth|token|secret|credential|password|cookie")
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]{1,1024}")
 _JSON_TYPE = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
+_STREAM_TYPE = re.compile(r"text/event-stream(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
 # No quote, backslash, space or control character, so a key cannot add a header line.
 _SECRET = re.compile(rb"[A-Za-z0-9._~+/=-]{16,512}")
 # Status line, headers and chunk framing, on top of the body limit.
 _FRAMING_ALLOWANCE = 64 * 1024
+# A stream may come with each event in a chunk of its own. An event is far longer than eight times
+# the framing of its chunk.
+_STREAM_FRAMING_SHARE = 8
 
 # Where a refused request ended, and the ledger entry that says so.
 _LEDGER_KINDS = {
@@ -681,6 +687,8 @@ class _Connection(common.QuietHandler):
         self.command, self.requestline, self.request_version = None, "", "HTTP/1.1"
         # Set when the whole request was read.
         self.complete = False
+        # The type of a reply with status 200. Errors are always JSON.
+        self.content_type = "application/json"
 
     def handle(self):
         if self.stream.started():
@@ -689,7 +697,8 @@ class _Connection(common.QuietHandler):
     def render(self, status, reply):
         """The bytes of a reply. Sends nothing, because the base class writes to wfile."""
         self.wfile = io.BytesIO()
-        self.reply(status, reply, close=True)
+        kind = self.content_type if status == 200 else "application/json"
+        self.reply(status, reply, content_type=kind, close=True)
         return self.wfile.getvalue()
 
     def finish(self):
@@ -725,6 +734,10 @@ def _fault_reason(error):
         return "tls_failure"
     if isinstance(error, broker_http.TooLarge):
         return "response_too_large"
+    if isinstance(error, broker_stream.Refused):
+        return error.reason
+    if isinstance(error, broker_http.WrongType):
+        return "upstream_content_type"
     if isinstance(error, ValueError):
         return "upstream_bad_response"
     return "upstream_unreachable"
@@ -1022,7 +1035,10 @@ class LiveBroker:
         except (OSError, ValueError):
             self._refuse("bad_body_framing")
         connection.complete = not stream.pending
-        limit = self._check_body(body)
+        limit, streamed = self._check_body(body)
+        if streamed:
+            facts["streamed"] = True
+            connection.content_type = "text/event-stream"
         try:
             # Again before the dial. Here a refusal costs no call.
             require_loopback_target(self._upstream)
@@ -1080,7 +1096,8 @@ class LiveBroker:
             values = headers.get(name)
             if values is None:
                 continue
-            if len(values) != 1 or not _HEADER_VALUE.fullmatch(values[0]):
+            if len(values) != 1 or not _HEADER_VALUE.fullmatch(values[0]) \
+                    or not broker_requests.claude_header_allowed(name, values[0]):
                 self._refuse("header_value_refused")
             forward[name] = values[0]
         if not _JSON_TYPE.fullmatch(forward["content-type"]):
@@ -1090,7 +1107,10 @@ class LiveBroker:
         return forward
 
     def _check_body(self, body):
-        """Parse the body once and check it. Returns the declared output limit."""
+        """Parse the body once and check it.
+
+        Returns the declared output limit and whether the reply has to be a stream.
+        """
         try:
             parsed = common.strict_json(body)
         except ValueError:
@@ -1099,20 +1119,23 @@ class LiveBroker:
         if not verdict.allowed:
             self._refuse(verdict.reason)
         try:
-            return broker_requests.check(self.vendor, parsed, self._models)
+            limit = broker_requests.check(self.vendor, parsed, self._models)
         except broker_requests.NotAllowed as refusal:
             self._refuse(refusal.reason)
+        return limit, parsed.get("stream", False)
 
     # ---- upstream side ----
 
     def _call(self, ticket, facts, target, forward, body):
         """One upstream call for one ticket. Every way out ends the ticket exactly once."""
+        streamed = facts.get("streamed", False)
         try:
             self._count("admitted")
             self._record("broker_allow", facts, reserved_input_tokens=ticket.input_tokens,
                          reserved_output_tokens=ticket.output_tokens)
             try:
-                status, data = self._exchange(ticket, target, forward, body)
+                status, data = self._exchange(
+                    ticket, target, forward, body, streamed)
             except _Refused as refusal:
                 # From begin_dial() or begin_send(), so the worker's request never went out.
                 refusal.outcome = "cancelled"
@@ -1121,8 +1144,10 @@ class LiveBroker:
                 raise _Refused(403, "policy", refusal.codes[0], "cancelled") from None
             except (OSError, ValueError, broker_http.TooLarge) as error:
                 reason = _fault_reason(error)
-                self.budget.abandon(
-                    ticket, "response_too_large" if reason == "response_too_large" else None)
+                # Reasons that say more than that the cost is unknown.
+                telling = isinstance(error, (
+                    broker_http.TooLarge, broker_http.WrongType, broker_stream.Refused))
+                self.budget.abandon(ticket, reason if telling else None)
                 raise self._upstream_error(reason) from None
             if status != 200:
                 # Whether an error or a redirect is billed was never verified.
@@ -1145,16 +1170,27 @@ class LiveBroker:
 
     def _settle(self, ticket, facts, data):
         """Judge the body of a 200 reply and record what it cost, also when it is late."""
-        usage = None
+        usage, reason = None, "usage_missing_or_invalid"
         echoed = self._secret.appears_in(data)
         try:
-            reply = common.strict_json(data)
-            # Again without the JSON escapes that could hide it.
-            echoed = echoed or self._secret.appears_in(common.canonical(reply).encode())
+            if facts.get("streamed"):
+                events = broker_stream.parse(data)
+                # Again without JSON escapes, and with the pieces of the deltas joined.
+                echoed = echoed or any(
+                    self._secret.appears_in(text.encode("utf-8", "surrogatepass"))
+                    for text in broker_stream.texts(events))
+                reply = {"usage": broker_stream.usage(events)}
+            else:
+                reply = common.strict_json(data)
+                # Again without the JSON escapes that could hide it.
+                echoed = echoed or self._secret.appears_in(common.canonical(reply).encode())
             usage = read_usage(self.vendor, reply)
+        except broker_stream.Refused as refusal:
+            reason = refusal.reason
         except (ValueError, RecursionError):
             pass
-        reason = "upstream_secret_echo" if echoed else "usage_missing_or_invalid"
+        if echoed:
+            reason = "upstream_secret_echo"
         if echoed or usage is None:
             self.budget.abandon(ticket, reason)
             raise self._upstream_error(reason)
@@ -1181,7 +1217,7 @@ class LiveBroker:
             raw.close()
             raise
 
-    def _exchange(self, ticket, target, forward, body):
+    def _exchange(self, ticket, target, forward, body, streamed):
         """Send one request. Returns the status, and the body of a 200 reply."""
         with self._connect(ticket) as tls:
             head = ["%s %s HTTP/1.1" % (self._route.method, target),
@@ -1197,5 +1233,12 @@ class LiveBroker:
                 tls.settimeout(broker_http.left(ticket.deadline))
                 message = message[tls.send(message[:65536]):]
             limit = self.budget.caps.max_response_bytes
-            stream = broker_http.Stream(tls, ticket.deadline, limit + _FRAMING_ALLOWANCE)
-            return broker_http.read_response(stream, limit)
+            allowance = _FRAMING_ALLOWANCE + (limit // _STREAM_FRAMING_SHARE if streamed else 0)
+            stream = broker_http.Stream(tls, ticket.deadline, limit + allowance)
+            if not streamed:
+                return broker_http.read_response(
+                    stream, limit, _JSON_TYPE if self.vendor == "claude" else None)
+            try:
+                return broker_http.read_response(stream, limit, _STREAM_TYPE)
+            except (broker_http.EndOfStream, ssl.SSLEOFError, ConnectionError):
+                raise broker_stream.Refused("stream_truncated") from None

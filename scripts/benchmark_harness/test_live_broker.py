@@ -56,6 +56,8 @@ BODIES = {
               "input": "hello"},
 }
 DROP = object()
+JSON = "application/json"
+BETAS = ",".join(sorted(broker_requests.CLAUDE_BETAS))
 
 
 def body_for(vendor, **changes):
@@ -163,7 +165,8 @@ class Upstream:
                     return
                 status, headers, data = reply
                 self.send_response_only(status)
-                for name, value in dict({"Content-Length": len(data)}, **headers).items():
+                for name, value in {"Content-Length": len(data), "Content-Type": JSON,
+                                    **headers}.items():
                     self.send_header(name, str(value))
                 self.end_headers()
                 self.wfile.write(data)
@@ -185,6 +188,60 @@ class Upstream:
 
 def ok(usage=USAGE, **fields):
     return 200, {}, json.dumps(dict(fields, usage=usage)).encode()
+
+
+# The settings the pinned claude CLI sends with every request.
+CLI_FIELDS = {
+    "stream": True, "max_tokens": 128000,
+    "thinking": {"type": "adaptive", "display": "omitted"},
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+    "output_config": {"effort": "medium"},
+    "metadata": {"user_id": json.dumps({
+        "device_id": "0123456789abcdef" * 4, "account_uuid": "",
+        "session_id": "01234567-89ab-cdef-0123-456789abcdef", "cc_entrypoint": "sdk-cli",
+    }, separators=(",", ":"))},
+}
+CACHED = {"cache_control": {"type": "ephemeral"}}
+
+
+def sse(*events, end="\n"):
+    """Events in the format of the provider. A string stands for itself."""
+    return b"".join(
+        event.encode() if isinstance(event, str) else
+        ("event: %s%sdata: %s%s%s" % (event["type"], end, json.dumps(event), end, end)).encode()
+        for event in events)
+
+
+def block_events(index, block, *deltas):
+    return [{"type": "content_block_start", "index": index, "content_block": block},
+            *({"type": "content_block_delta", "index": index, "delta": d} for d in deltas),
+            {"type": "content_block_stop", "index": index}]
+
+
+def text_deltas(*pieces):
+    return [{"type": "text_delta", "text": piece} for piece in pieces]
+
+
+def message_start(usage=USAGE, **message):
+    return {"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage, **message}}
+
+
+def message_delta(usage):
+    return {"type": "message_delta", "usage": usage,
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None}}
+
+
+STOP = {"type": "message_stop"}
+PING = {"type": "ping"}
+
+
+def turn(*pieces, usage=USAGE, last=None):
+    """The events of one complete text reply."""
+    return [message_start(usage),
+            *block_events(0, {"type": "text", "text": ""}, *text_deltas(*(pieces or ("hello",)))),
+            message_delta({"output_tokens": 2} if last is None else last), STOP]
 
 
 def load_secret(folder, key):
@@ -230,6 +287,11 @@ class BrokerCase(unittest.TestCase):
         server = Upstream(context, ok() if reply is None else reply)
         self.addCleanup(server.close)
         return server
+
+    def streaming(self, data, **headers):
+        """An upstream that answers with these bytes as an event stream."""
+        kind = {"Content-Type": "text/event-stream; charset=utf-8"}
+        return self.upstream((200, {**kind, **headers}, data))
 
     def broker(self, upstream=None, vendor="claude", limits=CAPS, **options):
         options.setdefault("local_tls_upstream", upstream.address if upstream else None)
@@ -795,15 +857,11 @@ class RequestPolicyTests(BrokerCase):
             ("remote_resource_declared", {"mcp_servers": [{"url": "https://x.invalid"}]}),
             ("remote_resource_declared", {"input": [{"file_id": "x"}]}),
             ("remote_resource_declared", {"container": "x"}),
-            ("streaming_not_supported", {"stream": True}),
-            ("streaming_not_supported", {"stream": 1}),
-            ("streaming_not_supported", {"stream": 0}),
-            ("streaming_not_supported", {"stream": None}),
             *(("remote_state_declared", {name: value}) for name in (
                 "background", "conversation", "previous_response_id", "prompt")
               for value in ("x", {"id": "x"}, True, False, 0, "", None, [])),
             *(("unknown_field", {name: None}) for name in (
-                "metadata", "service_tier", "include", "truncation", "user", "Model", "")),
+                "service_tier", "include", "truncation", "user", "Model", "")),
             *(("model_not_allowed", {"model": value}) for value in (
                 "unlisted", "", None, 1, ["claude-haiku-5-5"], DROP)),
         ]
@@ -819,8 +877,15 @@ class RequestPolicyTests(BrokerCase):
             if vendor == "codex":
                 own += [("store_not_false", {"store": value})
                         for value in (True, None, 0, "", "false", DROP)]
+                own += [("streaming_not_supported", {"stream": value})
+                        for value in (True, 1, 0, None)]
+                own += [("unknown_field", {name: value}) for value in (None, "", {})
+                        for name in ("metadata", "thinking", "context_management",
+                                     "output_config")]
             else:
                 own += [("unknown_field", {"store": False})]
+                own += [("field_invalid", {"stream": value})
+                        for value in (1, 0, None, "true", [True])]
             self.denied_before_dial(vendor, [
                 (reason, dict(body=body(vendor) if callable(body) else body))
                 for reason, body in cases + own])
@@ -893,7 +958,10 @@ class RequestPolicyTests(BrokerCase):
                 {"type": "document", "source": {"type": "text", "data": "a"}},
                 {"type": "search_result", "source": "https://x.invalid", "content": [text]},
                 {"type": "thinking", "thinking": "a", "signature": "a"},
-                {**text, "cache_control": {"type": "ephemeral"}}, {**text, "citations": None},
+                *({**text, "cache_control": value} for value in (
+                    None, {}, {"type": "ephemeral", "ttl": "1h"}, {"type": "persistent"},
+                    {"type": "ephemeral", "scope": "global"}, "ephemeral")),
+                {**text, "citations": None}, {"type": "redacted_thinking", "data": "a"},
                 {"type": "text"}, {"type": "text", "text": 1}, {"type": "unknown", "text": "a"},
                 {"type": ["text"], "text": "a"}, {"text": "a"}, {}, "a", None, [text],
                 {"type": "tool_use", "id": "1", "name": "a", "input": {}},
@@ -930,7 +998,20 @@ class RequestPolicyTests(BrokerCase):
                  for value in ([], None, 1, {}, *([text, block] for block in blocks["claude"]))]
         cases += [(reason, {"messages": value}) for value in (
             [], {}, "a", None, DROP, [None], [{"role": "user"}],
-            [{"role": "system", "content": "a"}], [{"role": "user", "content": "a", "id": "a"}],
+            [{"role": "developer", "content": "a"}], [{"role": "user", "content": "a", "id": "a"}],
+            [{"role": ["system"], "content": "a"}],
+            [{"role": "system", "content": "a", "id": "a"}], [{"role": "system", "content": []}],
+            [{"role": "system", "content": [{"type": "thinking", "thinking": "a",
+                                             "signature": "a"}]}],
+            [{"role": "system", "content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": "a"}]}],
+            [{"role": "user", "content": "a", "output_config": {"effort": "low"}}],
+            *([{"role": "assistant", "content": [block]}] for block in (
+                {**text, **CACHED}, {"type": "thinking", "thinking": "a"},
+                {"type": "thinking", "thinking": 1, "signature": "a"},
+                {"type": "thinking", "thinking": "a", "signature": "a", **CACHED},
+                {"type": "redacted_thinking"}, {"type": "redacted_thinking", "data": None},
+                {"type": "redacted_thinking", "data": "a", "url": "x"})),
             [{"role": "assistant", "content": [{"type": "tool_result", "tool_use_id": "1"}]}],
             [{"role": "assistant", "content": [
                 {"type": "tool_use", "id": "1", "name": "a", "input": "a"}]}])]
@@ -946,6 +1027,107 @@ class RequestPolicyTests(BrokerCase):
         cases += [("server_tool_declared", {"input": [{"type": "input_file", **file}]})
                   for file in ({"file_id": "a"}, {"file_url": "https://x.invalid"})]
         self.denied_before_dial("codex", [(r, dict(body=b)) for r, b in cases])
+
+    def test_requests_of_the_pinned_cli_pass(self):
+        """Its first request and the one with tool results, as recorded in a box."""
+        def block(value, **more):
+            return {"type": "text", "text": value, **more}
+
+        tools = [
+            {"name": "Read", "description": "d", "input_schema": self.SCHEMA},
+            {"name": "DeferredToolPlaceholder", "description": "d", "defer_loading": True,
+             "input_schema": {"type": "object", "properties": {}}},
+            {"name": "mcp__bench__publish", "description": "d", "input_schema": {}}]
+        effort = {"output_config": {"effort": "medium"}}
+        opening = {"role": "user", "content": [block("context"), block("begin")]}
+        first = [opening, {"role": "system", "content": [block("env", **CACHED)], **effort}]
+        second = [
+            opening, {"role": "system", "content": "env", **effort},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "c2ln"},
+                {"type": "redacted_thinking", "data": "b3BhcXVl"}, block("a"),
+                {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": "a"}},
+                {"type": "tool_use", "id": "2", "name": "Read", "input": {"file_path": "b"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "1", "content": "x", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "2", "content": [block("x")], **CACHED}]},
+            {"role": "system", "content": [block("tokens left", **CACHED)]}]
+        system = [block("a"), block("b", **CACHED), block("c", **CACHED)]
+        upstream = self.streaming(sse(*turn()))
+        broker = self.broker(upstream, box_port=common.PORT_PROXY, limits=caps(
+            max_output_tokens=10**6, max_total_tokens=10**6))
+        for messages in (first, second):
+            body = body_for("claude", **CLI_FIELDS, system=system, tools=tools, messages=messages)
+            status, headers, reply = common.http_call(
+                broker.endpoint, "POST", "/v1/messages?beta=true", {
+                    "Host": "127.0.0.1:%d" % common.PORT_PROXY, "Accept": JSON,
+                    "Content-Type": JSON, "anthropic-version": "2023-06-01",
+                    "anthropic-beta": BETAS, "x-api-key": common.LOCAL_PLACEHOLDER_KEY,
+                    "anthropic-dangerous-direct-browser-access": "true", "x-app": "cli",
+                    "X-Stainless-Retry-Count": "0", "User-Agent": "claude-cli/2.1.353",
+                    "X-Claude-Code-Session-Id": "1", "Connection": "keep-alive",
+                    "Accept-Encoding": "gzip, deflate, br, zstd"}, body)
+            self.assertEqual((status, headers["Content-Type"], reply),
+                             (200, "text/event-stream", sse(*turn())))
+            line, sent, received = upstream.requests[-1]
+            self.assertEqual((line, received), ("POST /v1/messages?beta=true HTTP/1.1", body))
+            self.assertEqual({name.lower() for name, _ in sent}, {
+                "host", "content-length", "accept-encoding", "connection", "content-type",
+                "accept", "anthropic-version", "anthropic-beta", "x-api-key"})
+
+    def test_settings_of_the_cli_pass_only_as_it_sends_them(self):
+        user = json.loads(CLI_FIELDS["metadata"]["user_id"])
+
+        def user_id(**changes):
+            return {"user_id": json.dumps({**user, **changes}, separators=(",", ":"))}
+
+        edit = CLI_FIELDS["context_management"]["edits"][0]
+        wrong = {
+            "thinking": (None, {}, "adaptive", {"type": "adaptive"},
+                         {"type": "enabled", "budget_tokens": 1024}, {"type": "disabled"},
+                         {"type": "adaptive", "display": "summarized"},
+                         {**CLI_FIELDS["thinking"], "budget_tokens": 5}),
+            "context_management": (None, {}, {"edits": []}, {"edits": [edit, edit]},
+                                   {"edits": [{**edit, "keep": 1}]},
+                                   {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                                   {"edits": [{"type": "compact_20260112"}]},
+                                   {"edits": [edit], "url": "x"}),
+            "output_config": (None, {}, {"effort": None}, {"effort": "extreme"},
+                              {"effort": ["low"]}, {"effort": "low", "format": {}},
+                              {"format": {"type": "json_schema", "schema": {}}},
+                              {"effort": "low", "task_budget": {"type": "tokens", "total": 1}}),
+            "metadata": (None, {}, {"user_id": None}, {"user_id": ""}, {"user_id": "someone"},
+                         user_id(account_uuid=user["session_id"]), user_id(device_id="a"),
+                         user_id(extra="x"), user_id(cc_entrypoint="cli"),
+                         {**CLI_FIELDS["metadata"], "email": "x"},
+                         {"user_id": CLI_FIELDS["metadata"]["user_id"] + "\n"}),
+        }
+        cases = [("field_invalid", {name: value}) for name in wrong for value in wrong[name]]
+        cases += [("field_invalid", {"messages": [
+            {"role": "system", "content": "a", "output_config": value}]})
+            for value in wrong["output_config"]]
+        tool = {"name": "DeferredToolPlaceholder", "input_schema": {}}
+        cases += [("tool_not_local", {"tools": [value]}) for value in (
+            {**tool, "defer_loading": False}, {**tool, "defer_loading": 1},
+            {**tool, "name": "Read", "defer_loading": True},
+            {**tool, "defer_loading": True, "allowed_callers": ["code_execution"]},
+            {**tool, "eager_input_streaming": True})]
+        self.denied_before_dial("claude", [(r, dict(body=b)) for r, b in cases])
+        broker = self.broker(self.upstream())
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            self.assertEqual(self.call(broker, {"output_config": {"effort": effort}})[0], 200)
+
+    def test_only_known_versions_and_betas_are_asked_for(self):
+        refused = [{"anthropic-version": value} for value in ("2023-01-01", "", "2023-06-01, x")]
+        refused += [{"anthropic-beta": value} for value in (
+            "", "mcp-client-2025-11-20", "files-api-2025-04-14", "context-1m-2025-08-07",
+            BETAS + ",code-execution-2025-08-25", BETAS + ",", BETAS.replace(",", ", "),
+            BETAS.upper())]
+        self.denied_before_dial("claude", [
+            ("header_value_refused", dict(headers=headers)) for headers in refused])
+        broker = self.broker(self.upstream())
+        for beta in (BETAS, ",".join(reversed(BETAS.split(","))), BETAS.split(",")[0]):
+            self.assertEqual(self.call(broker, headers={"anthropic-beta": beta})[0], 200)
 
     def test_schemas_refer_only_to_themselves(self):
         away = "https://example.invalid/schema"
@@ -1122,7 +1304,7 @@ class RequestPolicyTests(BrokerCase):
     def test_only_listed_headers_go_upstream(self):
         sent = {
             "Content-Type": "application/json", "Accept": "application/json",
-            "anthropic-version": "2023-06-01", "anthropic-beta": "a-1",
+            "anthropic-version": "2023-06-01", "anthropic-beta": BETAS,
             "Authorization": "Bearer " + common.LOCAL_PLACEHOLDER_KEY,
             "x-api-key": common.LOCAL_PLACEHOLDER_KEY,
             "X-Forwarded-For": "192.0.2.1", "Forwarded": "for=192.0.2.1", "Via": "x",
@@ -1138,7 +1320,7 @@ class RequestPolicyTests(BrokerCase):
                 "content-type": "application/json", "accept": "application/json",
             }
             if vendor == "claude":
-                expected.update({"anthropic-version": "2023-06-01", "anthropic-beta": "a-1",
+                expected.update({"anthropic-version": "2023-06-01", "anthropic-beta": BETAS,
                                  "x-api-key": self.key})
             else:
                 expected["Authorization"] = "Bearer " + self.key
@@ -1661,6 +1843,7 @@ class CapTests(BrokerCase):
             def reply(handler):
                 handler.send_response_only(200)
                 handler.send_header("Transfer-Encoding", "chunked")
+                handler.send_header("Content-Type", JSON)
                 handler.end_headers()
                 data = ok(text="x" * size)[2]
                 handler.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data))
@@ -1801,6 +1984,7 @@ class CapTests(BrokerCase):
         def truncated(handler):
             handler.send_response_only(200)
             handler.send_header("Content-Length", "500")
+            handler.send_header("Content-Type", JSON)
             handler.end_headers()
             handler.wfile.write(ok()[2])
             handler.close_connection = True
@@ -1825,11 +2009,12 @@ class CapTests(BrokerCase):
     def test_replies_with_bad_framing_are_refused(self):
         data = ok()[2]
         size = len(data)
-        line = b"HTTP/1.1 200 OK\r\n"
+        kind = b"Content-Type: application/json\r\n"
+        line = b"HTTP/1.1 200 OK\r\n" + kind
         chunked, length = b"Transfer-Encoding: chunked\r\n", b"Content-Length: %d\r\n" % size
         chunk = b"%x\r\n%s\r\n" % (size, data)
         good = (line + length + b"\r\n" + data, line + chunked + b"\r\n" + chunk + b"0\r\n\r\n",
-                b"HTTP/1.1 200 \r\n" + length + b"\r\n" + data,
+                b"HTTP/1.1 200 \r\n" + kind + length + b"\r\n" + data,
                 line + b"transfer-encoding:Chunked\r\n\r\n1\r\n%s\r\n00%X\r\n%s\r\n000\r\n\r\n"
                 % (data[:1], size - 1, data[1:]))
         body = line + chunked + b"\r\n"
@@ -1863,11 +2048,12 @@ class CapTests(BrokerCase):
             "bare LF in a header": line + b"X: a\n" + length + b"\r\n" + data,
             "space before the colon": line + b"Content-Length : %d\r\n\r\n" % size + data,
             "no colon": line + length + b"X\r\n\r\n" + data,
-            "LF line ends": b"HTTP/1.1 200 OK\nContent-Length: %d\n\n" % size + data,
-            "old version": b"HTTP/1.0 200 OK\r\n" + length + b"\r\n" + data,
-            "no reason space": b"HTTP/1.1 200OK\r\n" + length + b"\r\n" + data,
-            "no space after the status": b"HTTP/1.1 200\r\n" + length + b"\r\n" + data,
-            "tab after the status": b"HTTP/1.1 200\tOK\r\n" + length + b"\r\n" + data,
+            "LF line ends": b"HTTP/1.1 200 OK\nContent-Type: application/json\n"
+                            b"Content-Length: %d\n\n" % size + data,
+            "old version": b"HTTP/1.0 200 OK\r\n" + kind + length + b"\r\n" + data,
+            "no reason space": b"HTTP/1.1 200OK\r\n" + kind + length + b"\r\n" + data,
+            "no space after the status": b"HTTP/1.1 200\r\n" + kind + length + b"\r\n" + data,
+            "tab after the status": b"HTTP/1.1 200\tOK\r\n" + kind + length + b"\r\n" + data,
             "status 600": b"HTTP/1.1 600 X\r\n" + length + b"\r\n" + data,
             "not HTTP": b"hello\r\n\r\n",
             "interim reply": b"HTTP/1.1 103 Early Hints\r\n\r\n" + good[0],
@@ -2020,6 +2206,455 @@ class CapTests(BrokerCase):
         budget.abandon(ticket)
         self.assertEqual(codes_of(budget.reserve, 1, 1, 7), ["call_id_reused"])
         self.assertGreater(budget.reserve(1, 1).call_id, 7)
+
+
+# --------------------------------------------------------------------------
+# Streamed replies
+# --------------------------------------------------------------------------
+
+
+class StreamTests(BrokerCase):
+    STREAM = {"stream": True}
+
+    def ask(self, broker):
+        """One streaming request. Returns the status, the content type and the raw reply."""
+        status, headers, reply = common.http_call(
+            broker.endpoint, "POST", "/v1/messages", {"Host": HOSTS["claude"]},
+            body_for("claude", **self.STREAM))
+        self.assertNotIn(self.key.encode(), json.dumps(headers).encode() + reply)
+        return status, headers["Content-Type"], reply
+
+    def assert_withheld(self, upstream, reason, latched=None, limits=CAPS, spent=0):
+        """The reply is replaced by a fixed error, and no later call is made."""
+        broker = self.broker(upstream, limits=limits)
+        error = {"error": {"type": "upstream_error", "reason": reason}}
+        self.assertEqual(self.ask(broker), (502, JSON, common.canonical(error).encode()))
+        seen = self.counts(broker)
+        self.assertEqual(self.outcomes(broker), {"upstream_errors": 1})
+        self.assertEqual((seen["budget"]["latched"], seen["budget"]["total_tokens"],
+                          seen["budget"]["in_flight"]), (latched or reason, spent, 0))
+        self.assertEqual(set(broker.budget._reserved.values()), {0})
+        for body in (self.STREAM, {}):
+            self.refused(broker, 403, "budget", "budget_latched", body=body)
+        self.assertEqual((upstream.dials, len(upstream.requests)), (1, 1))
+        self.assert_ledger_is_clean(broker, "hello")
+        return broker
+
+    @staticmethod
+    def sending(raw, unwrap=False):
+        """A reply made of these bytes, headers included."""
+        def reply(handler):
+            handler.wfile.write(raw)
+            handler.close_connection = True
+            if unwrap:
+                handler.wfile.flush()
+                handler.connection.unwrap()
+        return reply
+
+    HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+
+    def chunked(self, *pieces, end=b"0\r\n\r\n"):
+        return self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + b"".join(
+            b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + end
+
+    def test_complete_streams_are_delivered_as_they_came(self):
+        tool = block_events(
+            1, {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+            {"type": "input_json_delta", "partial_json": ""},
+            {"type": "input_json_delta", "partial_json": '{"file_'},
+            {"type": "input_json_delta", "partial_json": 'path":"a"}'})
+        thinking = block_events(
+            0, {"type": "thinking", "thinking": "", "signature": ""},
+            {"type": "thinking_delta", "thinking": "", "estimated_tokens": 5},
+            {"type": "signature_delta", "signature": "c2ln"})
+        plain = turn()
+        streams = {
+            "text": sse(*plain),
+            "pings and comments": sse(PING, ": hi\n\n", plain[0], PING, ":\n", *plain[1:], PING,
+                                      ": bye\n\n"),
+            "CRLF": sse(*plain, end="\r\n"),
+            "no space after the colon": sse(*plain).replace(b": message", b":message", 1),
+            "thinking and a tool": sse(plain[0], *thinking, *tool, *plain[-2:]),
+            "redacted thinking": sse(plain[0], *block_events(
+                0, {"type": "redacted_thinking", "data": "b3Bh"}), *plain[-2:]),
+            "no content": sse(plain[0], *plain[-2:]),
+            "separators inside text": sse(*turn()).replace(
+                b"hello", "a\u2028b\u0085c \\ud83d".encode()),
+            "half a surrogate pair each": sse(*turn("\ud83d", "\ude00")),
+        }
+        for name, data in streams.items():
+            pieces = [data[i:i + 7] for i in range(0, len(data), 7)]
+            for framing, raw in (
+                ("length", self.HEAD + b"Content-Length: %d\r\n\r\n" % len(data) + data),
+                ("one chunk", self.chunked(data)), ("many chunks", self.chunked(*pieces)),
+            ):
+                with self.subTest(name=name, framing=framing):
+                    broker = self.broker(self.upstream(self.sending(raw)))
+                    self.assertEqual(self.ask(broker), (200, "text/event-stream", data))
+                    self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
+                    budget = broker.snapshot()["budget"]
+                    self.assertEqual((budget["input_tokens"], budget["output_tokens"],
+                                      budget["total_tokens"], budget["latched"]), (3, 2, 5, None))
+                    entries = self.assert_ledger_is_clean(broker, "hello")
+                    self.assertEqual([e["kind"] for e in entries],
+                                     ["broker_start", "broker_allow", "broker_usage"])
+                    self.assertEqual({e["fields"]["streamed"] for e in entries[1:]}, {True})
+
+    def test_the_reply_has_to_have_the_type_that_was_asked_for(self):
+        data = sse(*turn())
+        for kind in ("text/event-stream", "Text/Event-Stream;charset=UTF-8",
+                     "text/event-stream ; charset=utf-8"):
+            broker = self.broker(self.streaming(data, **{"Content-Type": kind}))
+            self.assertEqual(self.ask(broker)[0], 200)
+        for kind in (JSON, "text/plain", "", "text/event-streams", "text/event-stream; charset=x",
+                     "text/event-stream; charset=utf-8; a=b", "text/event-stream, " + JSON,
+                     "multipart/x; text/event-stream"):
+            for body in (data, ok()[2]):
+                with self.subTest(kind=kind):
+                    self.assert_withheld(self.streaming(body, **{"Content-Type": kind}),
+                                         "upstream_content_type")
+        length = b"Content-Length: %d\r\n" % len(data)
+        for head in (b"HTTP/1.1 200 OK\r\n", self.HEAD + b"Content-Type: text/event-stream\r\n",
+                     self.HEAD + b"Content-Type: application/json\r\n"):
+            self.assert_withheld(self.upstream(self.sending(head + length + b"\r\n" + data)),
+                                 "upstream_content_type")
+        # The other way round, a request without stream takes JSON alone.
+        for reply in ((200, {"Content-Type": "text/event-stream"}, data),
+                      (200, {"Content-Type": "text/event-stream"}, ok()[2]),
+                      (200, {"Content-Type": "text/plain"}, ok()[2])):
+            for body in ({}, {"stream": False}):
+                broker = self.broker(self.upstream(reply))
+                self.refused(broker, 502, "upstream_error", "upstream_content_type", body=body)
+                self.refused(broker, 403, "budget", "budget_latched")
+        # An event stream under the JSON type is no JSON reply either.
+        broker = self.broker(self.upstream((200, {}, data)))
+        self.refused(broker, 502, "upstream_error", "usage_missing_or_invalid")
+
+    def test_streams_that_are_cut_off_are_withheld(self):
+        events = turn("hello", " world")
+        data = sse(*events)
+        for count in range(len(events)):
+            with self.subTest(events=count):
+                self.assert_withheld(self.streaming(sse(*events[:count])), "stream_truncated")
+        self.assert_withheld(self.streaming(sse(PING, ": a\n\n")), "stream_truncated")
+        for size in (1, 5, len(data) // 2, len(data) - 1):
+            with self.subTest(size=size):
+                self.assert_withheld(self.streaming(data[:size]), "stream_truncated")
+        # Cut off below the events, with and without a proper end of the connection.
+        length = self.HEAD + b"Content-Length: %d\r\n\r\n" % len(data)
+        for name, raw in (
+            ("short body", length + data[:-10]), ("no body", length), ("head only", self.HEAD),
+            ("no last chunk", self.chunked(data, end=b"")), ("nothing", b""),
+            ("half a chunk", self.chunked(end=b"%x\r\n" % len(data) + data[:-10])),
+            ("no end after the last chunk", self.chunked(data, end=b"0\r\n")),
+        ):
+            for unwrap in (False, True):
+                with self.subTest(name=name, unwrap=unwrap):
+                    self.assert_withheld(self.upstream(self.sending(raw, unwrap)),
+                                         "stream_truncated")
+
+    def test_malformed_streams_are_withheld(self):
+        start, begin, delta, end, usage, stop = turn()
+        raw = sse(*turn())
+        other = block_events(1, {"type": "text", "text": ""})
+        malformed = {
+            "not a stream": b"hello\n\n", "JSON": ok()[2] + b"\n\n",
+            "bad UTF-8": raw.replace(b"hello", b"\xff"), "byte order mark": b"\xef\xbb\xbf" + raw,
+            "NUL": raw.replace(b"hello", b"\0"), "NUL in a comment": b":\0\n\n" + raw,
+            "bare CR": raw.replace(b"\n", b"\r"), "CR in a line": b":a\rdata: x\n\n" + raw,
+            "tab": raw.replace(b"data: ", b"data:\t"), "DEL": raw.replace(b"hello", b"\x7f"),
+            "data without an event": b"data: {}\n\n" + raw,
+            "event without data": b"event: ping\n\n" + raw,
+            "event without a name": b"event: \ndata: {}\n\n" + raw,
+            "event without a colon": b"event\ndata: {}\n\n" + raw,
+            "two names": b"event: ping\n" + raw,
+            "two lines of data": raw.replace(b"data: ", b"data: \ndata: ", 1),
+            "data first": b'data: {"type":"ping"}\nevent: ping\n\n' + raw,
+            "id": b"id: 1\n" + raw, "retry": b"retry: 1\n\n" + raw, "field": b"x: 1\n" + raw,
+            "space before the field": b" event: ping\ndata: {}\n\n" + raw,
+            "no blank line between events": raw.replace(b"\n\n", b"\n", 1),
+            "type differs": sse("event: ping\ndata: {\"type\":\"message_stop\"}\n\n") + raw,
+            "no type": b"event: ping\ndata: {}\n\n" + raw,
+            "bad JSON": b"event: ping\ndata: {\n\n" + raw,
+            "a list": b"event: ping\ndata: []\n\n" + raw, "[DONE]": raw + b"data: [DONE]\n\n",
+            "key twice": b'event: ping\ndata: {"type":"ping","type":"ping"}\n\n' + raw,
+            "NaN": b'event: ping\ndata: {"type":"ping","a":NaN}\n\n' + raw,
+            "deep": b'event: ping\ndata: {"type":"ping","a":' + b"[" * 20000 + b"]" * 20000
+                    + b"}\n\n" + raw,
+            "unknown event": sse(start, {"type": "message_note"}, begin, delta, end, usage, stop),
+            "no start": sse(begin, delta, end, usage, stop), "stop alone": sse(stop),
+            "start twice": sse(start, start, begin, delta, end, usage, stop),
+            "start later": sse(start, begin, delta, end, start, usage, stop),
+            "stop twice": sse(*turn(), stop), "event after the stop": sse(*turn(), usage),
+            "two replies": raw + raw,
+            "start without a message": sse({"type": "message_start"}, usage, stop),
+            "start with content": sse(message_start(content=[{"type": "text", "text": "a"}]),
+                                      usage, stop),
+            "delta without a block": sse(start, delta, usage, stop),
+            "end without a block": sse(start, end, usage, stop),
+            "block inside a block": sse(start, begin, other[0], other[1], end, usage, stop),
+            "block not ended": sse(start, begin, delta, usage, stop),
+            "stop inside a block": sse(start, begin, delta, stop),
+            "block after the usage": sse(start, usage, begin, delta, end, stop),
+            "first index is 1": sse(start, *other, usage, stop),
+            "index again": sse(start, begin, end, begin, end, usage, stop),
+            "delta of another block": sse(start, begin, {**delta, "index": 1}, end, usage, stop),
+            "index is a boolean": sse(start, {**begin, "index": False}, end, usage, stop),
+            "text is a number": sse(*turn(5)),
+            "usage event without a delta": sse(start, {**usage, "delta": None}, stop),
+        }
+        for name, data in malformed.items():
+            with self.subTest(name=name):
+                self.assert_withheld(self.streaming(data), "stream_malformed")
+        # Broken framing below the events.
+        self.assert_withheld(
+            self.upstream(self.sending(self.chunked(raw, end=b"0\r\nX: a\r\n\r\n"))),
+            "upstream_bad_response", "usage_unknown")
+
+    def test_errors_and_foreign_content_in_a_stream_are_withheld(self):
+        start, begin, delta, end, usage, stop = turn()
+        error = {"type": "error", "error": {"type": "overloaded_error", "message": "hello"}}
+        for events in ([error], [start, error], [start, begin, delta, error],
+                       [*turn(), error], [start, begin, error, delta, end, usage, stop]):
+            self.assert_withheld(self.streaming(sse(*events)), "stream_error_event")
+        blocks = [block_events(0, {"type": kind, "id": "1", "name": "web_search", "input": {}})
+                  for kind in ("server_tool_use", "web_search_tool_result", "mcp_tool_use",
+                               "code_execution_tool_result", "container_upload", "image",
+                               "fallback", None, ["text"])]
+        text, tool = {"type": "text", "text": ""}, {"type": "tool_use", "id": "1", "name": "a"}
+        blocks += [block_events(0, block, delta) for block, delta in (
+            (text, {"type": "citations_delta", "citation": {"url": "https://x.invalid"}}),
+            (text, {"type": "input_json_delta", "partial_json": "{}"}), (text, None), (text, {}),
+            (tool, {"type": "text_delta", "text": "a"}),
+            ({"type": "redacted_thinking", "data": "a"}, {"type": "text_delta", "text": "a"}))]
+        for events in blocks:
+            with self.subTest(events=events):
+                self.assert_withheld(self.streaming(sse(start, *events, usage, stop)),
+                                     "stream_content_not_allowed")
+
+    def test_usage_in_a_stream_must_be_complete_and_integral(self):
+        bad = (True, -1, 1.0, "1")
+        cases = [turn(usage=value) for value in (None, [], {}, {"input_tokens": 1},
+                                                 {"output_tokens": 1})]
+        cases += [turn(usage={**USAGE, name: value}) for name in USAGE for value in (*bad, None)]
+        cases += [turn(usage={**USAGE, "cache_read_input_tokens": value}) for value in bad]
+        cases += [turn(last=value) for value in ([], {}, "x", {"input_tokens": 1})]
+        cases += [turn(last={"output_tokens": value}) for value in (*bad, None)]
+        cases += [turn(last={"output_tokens": 2, name: value}) for value in bad for name in (
+            "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+        # Less than was reported before, and no report at the end.
+        cases += [turn(last={"output_tokens": 1}),
+                  [*turn()[:-1], message_delta({"output_tokens": 1}), STOP],
+                  [*turn()[:-2], STOP]]
+        for events in cases:
+            with self.subTest(start=events[0], end=events[-2]):
+                self.assert_withheld(self.streaming(sse(*events)), "usage_missing_or_invalid")
+
+    def test_the_highest_counts_are_settled(self):
+        cache = {"cache_creation_input_tokens": 10, "cache_read_input_tokens": 100}
+        for start, ends, expected in (
+            ({**USAGE, **cache}, [{"output_tokens": 2}], (113, 2)),
+            ({**USAGE, "cache_read_input_tokens": None},
+             [{"output_tokens": 5, "input_tokens": None, "cache_read_input_tokens": None}],
+             (3, 5)),
+            (USAGE, [{"output_tokens": 4}, {"output_tokens": 4}, {"output_tokens": 9}], (3, 9)),
+            ({"input_tokens": 1, "output_tokens": 0},
+             [{"output_tokens": 0, "input_tokens": 7, **cache}], (117, 0)),
+            # A count that shrinks does not take back what was reported.
+            ({"input_tokens": 9, "output_tokens": 1, **cache},
+             [{"output_tokens": 1, "input_tokens": 2, "cache_creation_input_tokens": 0},
+              {"output_tokens": 1, "cache_read_input_tokens": 101}], (120, 1)),
+        ):
+            with self.subTest(start=start, ends=ends):
+                events = turn(usage=start)[:-2] + [message_delta(usage) for usage in ends]
+                broker = self.broker(self.streaming(sse(*events, STOP)))
+                body = body_for("claude", stream=True, system="x" * 200)
+                status, _, _ = common.http_call(
+                    broker.endpoint, "POST", "/v1/messages", {"Host": HOSTS["claude"]}, body)
+                self.assertEqual(status, 200)
+                spent = [e["fields"] for e in self.assert_ledger_is_clean(broker)
+                         if e["kind"] == "broker_usage"][0]
+                usage = dict(zip(("input_tokens", "output_tokens"), expected),
+                             total_tokens=sum(expected))
+                self.assertEqual((spent["usage"], spent["totals"], spent["consistent"]),
+                                 (usage, usage, True))
+                budget = broker.snapshot()["budget"]
+                self.assertEqual({name: budget[name] for name in usage}, usage)
+
+    def test_streamed_usage_above_the_reservation_is_recorded_and_withheld(self):
+        size = len(body_for("claude", **self.STREAM))
+        for start, last, spent in (
+            (USAGE, {"output_tokens": 17}, 20),
+            ({**USAGE, "input_tokens": size + 1}, {"output_tokens": 2}, size + 3),
+            ({**USAGE, "cache_read_input_tokens": size}, {"output_tokens": 2}, size + 5),
+            (USAGE, {"output_tokens": 2, "input_tokens": size + 1}, size + 3),
+            ({"input_tokens": 1, "output_tokens": 10**12}, {"output_tokens": 10**12}, 10**12 + 1),
+        ):
+            with self.subTest(start=start, last=last):
+                broker = self.assert_withheld(
+                    self.streaming(sse(*turn(usage=start, last=last))), "usage_inconsistent",
+                    spent=spent)
+                fields = [e["fields"] for e in broker.ledger.entries()
+                          if e["kind"] == "broker_usage"][0]
+                self.assertIs(fields["consistent"], False)
+        # Exactly what was reserved is fine, and then nothing is left for another call.
+        exact = sse(*turn(usage={"input_tokens": size, "output_tokens": 1},
+                          last={"output_tokens": 16}))
+        for limit in ({"max_input_tokens": size}, {"max_output_tokens": 16},
+                      {"max_total_tokens": size + 16}):
+            upstream = self.streaming(exact)
+            broker = self.broker(upstream, limits=caps(**limit))
+            self.assertEqual(self.ask(broker)[0], 200)
+            self.refused(broker, 403, "budget", "token_cap_reached", body=self.STREAM)
+            self.assertEqual(upstream.dials, 1)
+
+    def test_a_key_in_a_stream_is_found_however_it_is_cut(self):
+        key, half = self.key, len(self.key) // 2
+        first, second = key[:half], key[half:]
+        escaped = "".join("\\u%04x" % ord(c) for c in key)
+        start, usage, stop = message_start(), message_delta({"output_tokens": 2}), STOP
+        tool = {"type": "tool_use", "id": "1", "name": "Read", "input": {}}
+        thinking = {"type": "thinking", "thinking": "", "signature": ""}
+
+        def deltas(block, kind, name, *pieces):
+            return [start, *block_events(0, block, *({"type": kind, name: p} for p in pieces)),
+                    usage, stop]
+
+        def tool_input(*pieces):
+            return deltas(tool, "input_json_delta", "partial_json", *pieces)
+
+        streams = {
+            "one delta": sse(*turn("a " + key)),
+            "two deltas": sse(*turn("a " + first, second + " b")),
+            "one character each": sse(*turn(*key)),
+            "a ping between": sse(*turn(first, second)).replace(
+                b"event: content_block_delta", sse(PING) + b"event: content_block_delta"),
+            "escaped": sse(*turn("KEY")).replace(b"KEY", escaped.encode()),
+            "escaped and split": sse(*turn("ONE", "TWO")).replace(
+                b"ONE", escaped[:6 * half].encode()).replace(b"TWO", escaped[6 * half:].encode()),
+            "start of a block": sse(start, *block_events(
+                0, {"type": "text", "text": first}, *text_deltas(second)), usage, stop),
+            "two blocks": sse(start, *block_events(0, {"type": "text", "text": first}),
+                              *block_events(1, {"type": "text", "text": second}), usage, stop),
+            "text around a tool": sse(
+                start, *block_events(0, {"type": "text", "text": first}), *block_events(
+                    1, tool, {"type": "input_json_delta", "partial_json": "{}"}),
+                *block_events(2, {"type": "text", "text": second}), usage, stop),
+            "tool input": sse(*tool_input('{"a":"' + first, second + '"}')),
+            "escaped in tool input": sse(*tool_input('{"a":"' + escaped[:9], escaped[9:] + '"}')),
+            "tool input at the start": sse(start, *block_events(
+                0, {**tool, "input": {"a": key}}), usage, stop),
+            "tool name": sse(start, *block_events(0, {**tool, "name": key}), usage, stop),
+            "thinking": sse(*deltas(thinking, "thinking_delta", "thinking", first, second)),
+            "signature": sse(*deltas(thinking, "signature_delta", "signature", first, second)),
+            "comment": b": " + key.encode() + b"\n\n" + sse(*turn()),
+            "another field": sse(start, usage, {**stop, "note": key}),
+            "field name": sse(start, usage, {**stop, key: 1}),
+            "before a cut": sse(*turn("a " + key))[:-20],
+            "usage missing as well": sse(*turn(first, second, last={})),
+            "not a stream": b"hello " + key.encode(),
+        }
+        for name, data in streams.items():
+            for framing in ("length", "chunked"):
+                with self.subTest(name=name, framing=framing):
+                    pieces = [data[i:i + 9] for i in range(0, len(data), 9)]
+                    upstream = self.streaming(data) if framing == "length" else self.upstream(
+                        self.sending(self.chunked(*pieces)))
+                    self.assert_withheld(upstream, "upstream_secret_echo")
+
+    def test_streams_have_the_same_size_limit(self):
+        data = sse(*turn("x" * 3000))
+        pieces = [data[i:i + 100] for i in range(0, len(data), 100)]
+        for raw in (self.HEAD + b"Content-Length: %d\r\n\r\n" % len(data) + data,
+                    self.chunked(data), self.chunked(*pieces)):
+            upstream = self.upstream(self.sending(raw))
+            broker = self.broker(upstream, limits=caps(max_response_bytes=len(data)))
+            self.assertEqual(self.ask(broker)[2], data)
+            self.assert_withheld(self.upstream(self.sending(raw)), "response_too_large",
+                                 limits=caps(max_response_bytes=len(data) - 1))
+
+    def test_an_endless_stream_ends_at_the_limit_or_the_deadline(self):
+        def endless(handler, pause):
+            handler.wfile.write(self.HEAD + b"Transfer-Encoding: chunked\r\n\r\n")
+            data = sse(PING)
+            while True:
+                handler.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                time.sleep(pause)
+
+        self.assert_withheld(self.upstream(lambda handler: endless(handler, 0)),
+                             "response_too_large")
+        started = time.monotonic()
+        self.assert_withheld(self.upstream(lambda handler: endless(handler, 0.05)),
+                             "upstream_timeout", "usage_unknown",
+                             limits=caps(request_timeout_seconds=0.5))
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_nothing_is_delivered_before_the_stream_is_complete(self):
+        reached, resume = threading.Event(), threading.Event()
+        data = sse(*turn())
+
+        def slow(handler):
+            handler.wfile.write(self.HEAD + b"Content-Length: %d\r\n\r\n" % len(data) + data[:-1])
+            handler.wfile.flush()
+            reached.set()
+            resume.wait(10)
+            handler.wfile.write(data[-1:])
+            handler.close_connection = True
+
+        broker = self.broker(self.upstream(slow))
+        body = body_for("claude", **self.STREAM)
+        with common.dial(broker.endpoint) as sock:
+            sock.sendall(self.head(broker, length=len(body)) + body)
+            self.assertTrue(reached.wait(10))
+            sock.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                sock.recv(1)
+            self.assertEqual(broker.snapshot()["budget"]["in_flight"], 1)
+            resume.set()
+            sock.settimeout(10)
+            reply = b""
+            while chunk := sock.recv(65536):
+                reply += chunk
+        self.assertTrue(reply.endswith(b"\r\n\r\n" + data))
+
+    def test_a_latch_or_close_withholds_a_stream_as_well(self):
+        for act, reason in (("latch", "budget_latched"), ("close_broker", "broker_closed")):
+            broker = self.broker(self.streaming(sse(*turn())))
+            commit = broker.budget.commit_delivery
+
+            def act_first(ticket, first_write, act=act, broker=broker, commit=commit):
+                getattr(broker.budget, act)(
+                    "usage_unknown" if act == "latch" else broker._broker)
+                return commit(ticket, first_write)
+
+            with mock.patch.object(broker.budget, "commit_delivery", act_first):
+                status, kind, reply = self.ask(broker)
+            self.assertEqual((status, kind, json.loads(reply)), (
+                403, JSON, {"error": {"type": "budget", "reason": reason}}))
+            self.assertEqual(self.outcomes(broker), {"withheld": 1})
+            self.assertEqual(broker.snapshot()["budget"]["total_tokens"], 5)
+
+    def test_errors_and_redirects_end_a_streaming_session(self):
+        for status in (201, 400, 429, 500, 529):
+            upstream = self.upstream((status, {"Content-Type": "text/event-stream"},
+                                      sse(*turn())))
+            broker = self.broker(upstream)
+            self.assertEqual(self.ask(broker)[:2], (max(status, 502) if status < 400 else status,
+                                                    JSON))
+            self.refused(broker, 403, "budget", "budget_latched", body=self.STREAM)
+            self.assertEqual(broker.snapshot()["budget"]["latched"], "upstream_non_200")
+        upstream = self.upstream((307, {"Location": "https://x.invalid"}, b""))
+        broker = self.broker(upstream)
+        self.refused(broker, 403, "policy", "redirect_refused", body=self.STREAM)
+        self.refused(broker, 403, "budget", "budget_latched", body=self.STREAM)
+
+    def test_codex_cannot_stream(self):
+        upstream = self.upstream((200, {"Content-Type": "text/event-stream"}, sse(*turn())),
+                                 "codex")
+        broker = self.broker(upstream, "codex")
+        self.refused(broker, 403, "policy", "streaming_not_supported", body=self.STREAM)
+        self.assertEqual(upstream.dials, 0)
+        self.refused(broker, 502, "upstream_error", "usage_missing_or_invalid")
 
 
 # --------------------------------------------------------------------------
