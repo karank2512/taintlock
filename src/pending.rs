@@ -1069,6 +1069,7 @@ fn presentable(proposal: &Value) -> bool {
         str_at(proposal, "/action/summary").to_string(),
         str_at(proposal, "/action/path").to_string(),
         str_at(proposal, "/taint/last_source").to_string(),
+        str_at(proposal, "/taint/last_untrusted_source").to_string(),
     ];
     fields.extend(proposal_argv(proposal));
     fields.iter().all(|f| approval_display_text(f).is_some())
@@ -1942,10 +1943,16 @@ impl Inspection {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        let last = str_at(p, "/taint/last_source");
+        // A later sensitive read must not hide the untrusted read that gated the action.
+        let untrusted = opt_str(p, "/taint/last_untrusted_source")
+            .filter(|s| *s != last)
+            .map(|s| format!("last untrusted source: {}; ", display(&s)))
+            .unwrap_or_default();
         out.push(format!(
-            "taint:             {} (last source: {})",
+            "taint:             {} ({untrusted}last source: {})",
             labels.join(", "),
-            display(str_at(p, "/taint/last_source"))
+            display(last)
         ));
         out.push(format!("created_at:        {}", str_at(p, "/created_at")));
         let expires = u64_at(p, "/expires_unix_ms");
@@ -2278,7 +2285,10 @@ impl PendingHoldGate {
             .last()
             .map(|s| s.source.clone())
             .unwrap_or_default();
-        let taint = json!({ "labels": labels, "last_source": last_source });
+        let taint = json!({
+            "labels": labels, "last_source": last_source,
+            "last_untrusted_source": snapshot.last_untrusted_source(),
+        });
         let action_value =
             serde_json::to_value(action).map_err(|_| perr("could not encode the held action"))?;
         let destination = json!({
