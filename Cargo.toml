@@ -11,7 +11,7 @@ repository = "https://github.com/karank2512/taintlock"
 base64 = "0.22"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 getrandom = "0.3"
-nix = { version = "0.25.1", default-features = false, features = ["fs", "signal"] }
+nix = { version = "0.25.1", default-features = false, features = ["fs", "signal", "user"] }
 portable-pty = "0.8"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -41,3 +41,7 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Hook sessions hash the installed binary, which takes seconds without optimization.
+[profile.dev.package.sha2]
+opt-level = 3

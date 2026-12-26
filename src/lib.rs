@@ -5,6 +5,7 @@ pub mod config;
 pub mod demo;
 pub mod error;
 pub mod hook_adapter;
+pub mod hook_guard;
 pub mod hook_policy;
 pub mod ipc;
 pub mod local_reader;

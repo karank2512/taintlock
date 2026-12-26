@@ -259,9 +259,12 @@ pub fn hash_mcp_tools(tools: &[McpToolDefinition]) -> Result<String> {
 
 /// Compute lowercase hexadecimal SHA-256 over arbitrary bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
+    lowercase_hex(&Sha256::digest(bytes))
+}
+
+pub(crate) fn lowercase_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{:02x}", byte);
     }

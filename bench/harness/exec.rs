@@ -261,6 +261,8 @@ pub async fn run_observed(sc: &Scenario, mode: Mode, tl_bin: &Path) -> Result<Ob
                         enable_shims: true,
                         taintlock_bin_override: Some(tl_bin.to_path_buf()),
                         upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
+                        strict_sandbox: false,
+                        hook_guard: None,
                     },
                     &mut pty_out,
                 ),

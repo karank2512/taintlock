@@ -13,14 +13,17 @@ use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTa
 use crate::ca::SessionCa;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
-use crate::ipc::IpcServer;
+use crate::hook_guard::{HookGuard, HookGuardOptions, REMOVED_ENV};
+use crate::ipc::{IpcServer, SESSION_ID_ENV};
 use crate::proxy::{ProxyOptions, ProxyServer};
 use crate::sandbox::{
     checked_workspace, prepare_sandboxed_command, take_launcher_warning, SandboxSpec,
 };
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
-use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine, EVALUATOR_VERSION};
+use crate::taint::{
+    mint_random_hex_token, ApprovalGate, GateClosure, TaintEngine, EVALUATOR_VERSION,
+};
 use crate::vault::{HostSecretBackend, SecretBackend, SecretVault};
 
 /// Result returned after executing a confined command inside the PTY redactor.
@@ -46,7 +49,14 @@ pub struct SupervisorRunOptions {
     pub taintlock_bin_override: Option<PathBuf>,
     /// Optional additional upstream root CA certs (for local loopback integration tests).
     pub upstream_extra_roots: Vec<CertificateDer<'static>>,
+    /// Refuse to start under partial or absent kernel confinement. Implied by `hook_guard`.
+    pub strict_sandbox: bool,
+    /// Require verified vendor hooks and a session start receipt.
+    pub hook_guard: Option<HookGuardOptions>,
 }
+
+/// How often a guarded session checks its hook configuration and gates.
+const GUARD_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Return the supervisor socket path inside the temporary session directory.
 fn session_ipc_socket_path(root: &Path) -> PathBuf {
@@ -125,7 +135,12 @@ pub fn run_in_pty_with_scrubber(
     )
 }
 
-type SharedChildKiller = Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>;
+struct OwnedChild {
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: Option<u32>,
+}
+
+type SharedChildKiller = Arc<Mutex<Option<OwnedChild>>>;
 
 #[allow(clippy::too_many_arguments)]
 fn run_in_pty_internal<F>(
@@ -174,7 +189,10 @@ where
         .map_err(|err| TaintLockError::Sandbox(format!("failed to clone PTY reader: {}", err)))?;
     if let Some(ref slot) = external_killer {
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(child.clone_killer());
+            *guard = Some(OwnedChild {
+                killer: child.clone_killer(),
+                pid: child.process_id(),
+            });
         }
     }
     let mut killer = child.clone_killer();
@@ -275,7 +293,11 @@ pub async fn run_supervised(
             .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?,
     };
 
-    checked_workspace(cfg, &options.config_dir, &home_dir)?;
+    let workspace = checked_workspace(cfg, &options.config_dir, &home_dir)?;
+    let hook_guard = options
+        .hook_guard
+        .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
+        .transpose()?;
     let policy_sha256 = cfg.decision_policy_sha256()?;
 
     let session_guard = SessionDirGuard::create()?;
@@ -305,6 +327,9 @@ pub async fn run_supervised(
     let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path)?));
 
     let taint = Arc::new(TaintEngine::new(cfg)?);
+    if let Some(guard) = &hook_guard {
+        taint.require_hooks(guard.vendor());
+    }
     let ipc_sock_path = session_ipc_socket_path(session_root);
     let ipc = IpcServer::start(
         &ipc_sock_path,
@@ -330,7 +355,7 @@ pub async fn run_supervised(
     )
     .await?;
 
-    let spec = SandboxSpec::from_config(
+    let mut spec = SandboxSpec::from_config(
         cfg,
         &options.config_dir,
         &home_dir,
@@ -339,6 +364,10 @@ pub async fn run_supervised(
         ipc.socket_path(),
         &ca_pem_path,
     )?;
+    spec.strict = options.strict_sandbox || hook_guard.is_some();
+    if let Some(guard) = &hook_guard {
+        spec.extra_read_files = guard.readable_files();
+    }
 
     let prepared = prepare_sandboxed_command(
         &spec,
@@ -349,6 +378,9 @@ pub async fn run_supervised(
 
     let mut env_remove: Vec<String> = cfg.secrets.iter().map(|s| s.name.clone()).collect();
     env_remove.push("TAINTLOCK_ADMIN_NONCE".to_string());
+    if hook_guard.is_some() {
+        env_remove.extend(REMOVED_ENV.map(str::to_string));
+    }
 
     let mut env_set: Vec<(String, String)> = Vec::new();
     // 1. Opaque secret handles only (zero real secret bytes).
@@ -383,7 +415,7 @@ pub async fn run_supervised(
         "HOME".to_string(),
         spec.home_dir.to_string_lossy().into_owned(),
     ));
-    env_set.push(("TAINTLOCK_SESSION_ID".to_string(), session_id.clone()));
+    env_set.push((SESSION_ID_ENV.to_string(), session_id.clone()));
 
     if options.enable_shims {
         let shim_dir = spec.tmpdir.join("shims");
@@ -459,6 +491,11 @@ pub async fn run_supervised(
     let mut warning_checked = false;
     let sig_fut = wait_for_termination_signal();
     tokio::pin!(sig_fut);
+    let mut guard_tick = tokio::time::interval(GUARD_INTERVAL);
+    let start_deadline = hook_guard
+        .as_ref()
+        .map(|guard| Instant::now() + guard.start_timeout());
+    let mut stopped_by_guard = false;
 
     loop {
         tokio::select! {
@@ -483,6 +520,22 @@ pub async fn run_supervised(
                     None => break,
                 }
             }
+            _ = guard_tick.tick(), if hook_guard.is_some() => {
+                if let Some(guard) = &hook_guard {
+                    if guard.check_configuration().is_err() {
+                        taint.close_gates(GateClosure::HookConfigChanged);
+                    } else if taint.gate_closure() == Some(GateClosure::AwaitingSessionStart)
+                        && start_deadline.is_some_and(|at| Instant::now() >= at)
+                    {
+                        taint.close_gates(GateClosure::SessionStartMissing);
+                    }
+                }
+                if taint.gate_closure().is_some_and(GateClosure::is_final) {
+                    stopped_by_guard = true;
+                    stop_owned_process_group(&killer_slot);
+                    break;
+                }
+            }
             sig_code = &mut sig_fut, if interrupted_code.is_none() => {
                 interrupted_code = Some(sig_code);
                 stop_owned_child(&killer_slot);
@@ -503,6 +556,18 @@ pub async fn run_supervised(
     let pty_res = if output_failed {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
         Err(TaintLockError::OutputSinkFailure)
+    } else if stopped_by_guard {
+        // The gate can close before the command has been spawned, so stop it until it is gone.
+        for _ in 0..10 {
+            if tokio::time::timeout(GUARD_INTERVAL, &mut pty_task)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            stop_owned_process_group(&killer_slot);
+        }
+        Err(hook_failure(&taint))
     } else if let Some(code) = interrupted_code {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
         Ok(PtyRunResult {
@@ -525,6 +590,10 @@ pub async fn run_supervised(
     proxy.shutdown().await;
     ipc.shutdown().await;
     interrupt_audit?;
+    let pty_res = match &hook_guard {
+        Some(guard) => conclude_guarded_session(guard, &taint, &audit, &session_id, pty_res)?,
+        None => pty_res,
+    };
     if let Ok(ref res) = pty_res {
         if !res.redacted_secrets.is_empty() {
             crate::audit::append_shared(
@@ -570,10 +639,85 @@ fn report_launcher_warning(session_root: &Path) {
 
 fn stop_owned_child(killer_slot: &SharedChildKiller) {
     if let Ok(mut guard) = killer_slot.lock() {
-        if let Some(mut killer) = guard.take() {
-            let _ = killer.kill();
+        if let Some(mut child) = guard.take() {
+            let _ = child.killer.kill();
         }
     }
+}
+
+/// Kill the command and everything still in its process group. A descendant that moved to a
+/// session of its own survives, with every gate and the proxy closed to it.
+fn stop_owned_process_group(killer_slot: &SharedChildKiller) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+
+    let Some(mut child) = killer_slot.lock().ok().and_then(|mut slot| slot.take()) else {
+        return;
+    };
+    // The PTY child leads its own session, so its pid names its process group.
+    let group = child.pid.and_then(|pid| i32::try_from(pid).ok());
+    if group.is_none_or(|pid| killpg(Pid::from_raw(pid), Signal::SIGKILL).is_err()) {
+        let _ = child.killer.kill();
+    }
+}
+
+fn hook_failure(taint: &TaintEngine) -> TaintLockError {
+    let why = taint
+        .gate_closure()
+        .map_or("unknown reason", GateClosure::as_str);
+    TaintLockError::Hook(format!("session invalidated: {why}"))
+}
+
+/// Verify the hook files once more and record whether the session's hook evidence holds. A
+/// session without it fails, whatever its command returned.
+fn conclude_guarded_session(
+    guard: &HookGuard,
+    taint: &TaintEngine,
+    audit: &Mutex<AuditLogger>,
+    session_id: &str,
+    result: Result<PtyRunResult>,
+) -> Result<Result<PtyRunResult>> {
+    if guard.check_everything().is_err() {
+        taint.close_gates(GateClosure::HookConfigChanged);
+    } else if taint.gate_closure() == Some(GateClosure::AwaitingSessionStart) {
+        taint.close_gates(GateClosure::SessionStartMissing);
+    }
+    let status = taint.hook_status();
+    let closure = taint.gate_closure();
+    crate::audit::append_shared(
+        audit,
+        AuditEvent {
+            session_id: session_id.to_string(),
+            surface: AuditSurface::Supervisor,
+            event_type: if closure.is_some() {
+                "hook_session_invalidated"
+            } else {
+                "hook_session_verified"
+            }
+            .to_string(),
+            owasp_tag: OwaspTag::None,
+            decision: if closure.is_some() {
+                AuditDecision::Deny
+            } else {
+                AuditDecision::Info
+            },
+            details: json!({
+                "target": guard.vendor(),
+                "session_started": status.session_started,
+                // Calls the vendor never reported as finished. Their taint stands.
+                "calls_without_completion": status.outstanding,
+                "config_sha256": guard.manifest().config_sha256,
+                "taintlock_bin_sha256": guard.manifest().taintlock_bin_sha256,
+                "reason": closure.map(GateClosure::as_str),
+            }),
+            timestamp: None,
+        },
+    )?;
+    Ok(if closure.is_some() {
+        Err(hook_failure(taint))
+    } else {
+        result
+    })
 }
 
 fn terminal_audit_error() -> TaintLockError {
@@ -590,6 +734,7 @@ fn record_failed_session_end(
     let outcome = match err {
         TaintLockError::ChildTimeout => "timed_out",
         TaintLockError::OutputSinkFailure => "output_unavailable",
+        TaintLockError::Hook(_) => "hooks_invalidated",
         _ => "worker_error",
     };
     let mut guard = audit.lock().map_err(|_| terminal_audit_error())?;
@@ -691,6 +836,8 @@ mod session_preflight_tests {
             enable_shims: false,
             taintlock_bin_override: None,
             upstream_extra_roots: Vec::new(),
+            strict_sandbox: false,
+            hook_guard: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
