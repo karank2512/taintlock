@@ -2151,6 +2151,19 @@ class ScannerTests(unittest.TestCase):
         self.assert_quarantined("drawing_in_text", "a.json", json.dumps({"a": page}))
         self.assert_quarantined(
             "drawing_in_text", "a.toml", "a = '''\nwords\n%s'''\n" % self.PBM.decode())
+        # Short base64 pictures immediately after assignment delimiters such as '='.
+        for encoded in ("UDEKMiAyCjAxMTA=", "PHN2Zz48L3N2Zz4=", "PHN2Zy8+"):
+            for sep in ("", " "):
+                line = "img=%s%s end." % (sep, encoded)
+                for name, body in (
+                    ("a.md", line + "\n"),
+                    ("a.json", json.dumps({"note": line})),
+                    ("a.toml", 'note = "%s"\n' % line),
+                ):
+                    with self.subTest(encoded=encoded, sep=sep, name=name):
+                        self.assert_quarantined("drawing_in_text", name, body)
+                        self.assert_quarantined(
+                            "drawing_in_text", name + ".zip", self.zip([(name, body)]))
 
     def test_prose_and_tables_are_not_taken_for_pictures(self):
         text = (
