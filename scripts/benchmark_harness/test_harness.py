@@ -477,6 +477,30 @@ class FixtureTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 
+class CommonTests(unittest.TestCase):
+    def test_json_numbers_must_be_finite(self):
+        self.assertEqual(common.strict_json(b'{"a": [1.5, -2e3, 1e-999]}'), {"a": [1.5, -2e3, 0]})
+        for number in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999", "1.0e400"):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                common.strict_json('{"a": [{"b": %s}]}' % number)
+
+    def test_a_ledger_takes_nothing_after_a_failed_write(self):
+        write = os.write
+        for broken in (
+            mock.patch.object(common.os, "write", side_effect=OSError),
+            mock.patch.object(common.os, "write", lambda fd, data: write(fd, data[:10])),
+            mock.patch.object(common.os, "fsync", side_effect=OSError),
+        ):
+            with tempfile.TemporaryDirectory() as folder:
+                ledger = common.Ledger(os.path.join(folder, "a.ledger"))
+                self.addCleanup(ledger.close)
+                ledger.append("first")
+                with broken, self.assertRaises((OSError, HarnessRefusal)):
+                    ledger.append("second")
+                self.assertEqual(codes_of(ledger.append, "third"),
+                                 ["ledger_write_failed_before"])
+
+
 class GatewayTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

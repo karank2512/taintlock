@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 import secrets
 import socket
@@ -61,13 +62,22 @@ def _no_constant(_name):
     raise ValueError("non-finite number")
 
 
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        # A literal such as 1e999.
+        raise ValueError("non-finite number")
+    return value
+
+
 def strict_json(data):
-    """Parse one JSON document. Duplicate keys, NaN and deep nesting are errors."""
+    """Parse one JSON document. Duplicate keys, non-finite numbers and deep nesting are errors."""
     if isinstance(data, (bytes, bytearray)):
         data = bytes(data).decode("utf-8")
     try:
         return json.loads(
-            data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant
+            data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant,
+            parse_float=_finite,
         )
     except RecursionError:
         raise ValueError("nesting too deep") from None
@@ -78,6 +88,8 @@ class Ledger:
 
     O_APPEND and the hash chain make edits evident. They do not stop the host
     user who owns the file from replacing it.
+
+    After one failed write nobody knows what the file holds, so no later entry is taken.
     """
 
     def __init__(self, path):
@@ -85,11 +97,14 @@ class Ledger:
         self._lock = threading.Lock()
         self._previous = "0" * 64
         self._sequence = 0
+        self._failed = False
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
         self._fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
     def append(self, kind, **fields):
         with self._lock:
+            if self._failed:
+                raise HarnessRefusal("ledger_write_failed_before")
             entry = {
                 "seq": self._sequence,
                 "kind": kind,
@@ -98,9 +113,11 @@ class Ledger:
             }
             entry["entry_hash"] = digest(entry)
             line = (canonical(entry) + "\n").encode()
+            self._failed = True
             if os.write(self._fd, line) != len(line):
                 raise HarnessRefusal("ledger_short_write")
             os.fsync(self._fd)
+            self._failed = False
             self._previous = entry["entry_hash"]
             self._sequence += 1
             return entry
@@ -266,15 +283,21 @@ class _TcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class Service:
-    """One HTTP service on a private Unix socket, or on 127.0.0.1 for unit tests."""
+    """One HTTP service on a private Unix socket, or on 127.0.0.1 for unit tests.
 
-    def __init__(self, handler, unix_path=None):
+    mixin is a class that changes how the server accepts connections.
+    """
+
+    def __init__(self, handler, unix_path=None, mixin=None):
+        def server(base):
+            return type("Server", (mixin, base), {}) if mixin else base
+
         if unix_path is not None:
-            self._server = _UnixServer(unix_path, handler)
+            self._server = server(_UnixServer)(unix_path, handler)
             os.chmod(unix_path, stat.S_IRUSR | stat.S_IWUSR)
             self.endpoint = ("unix", unix_path)
         else:
-            self._server = _TcpServer(("127.0.0.1", 0), handler)
+            self._server = server(_TcpServer)(("127.0.0.1", 0), handler)
             self.endpoint = ("tcp", self._server.server_address[1])
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
