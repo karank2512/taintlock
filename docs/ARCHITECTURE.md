@@ -257,8 +257,12 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
 * `approved — NO completion evidence` means exactly that. Only `applied — VERIFIED one SIMULATED
   local append` is backed by a matching ledger line and both receipts. Neither is evidence of
   external delivery.
-* `--audit` adds the source timeline after verifying the hash chain, including trusted reads.
-  Older entries without a recorded verdict are labelled `inferred`.
+* `--audit` adds the source timeline after verifying the hash chain. Untrusted sources are listed
+  first and in full; trusted reads next to them are shown as a count. `--list` names up to three
+  untrusted sources per row and counts the rest. In JSON,
+  `observed_sources` keeps the recorded order, `untrusted_sources` repeats its untrusted entries
+  and `trusted_read_count` counts every trusted read. At most the 256 latest trusted reads of a
+  session are listed. Older entries without a recorded verdict are labelled `inferred`.
 * `--workspace` checks for changes since the hold.
 * `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or `ws/`. An
   optional `review-bundle.json` can name `pending_store`, `audit` and `workspace` by paths

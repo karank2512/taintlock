@@ -35,6 +35,14 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 * The README is shorter and puts platform support and limits before the reference material.
   Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+### Fixed
+
+* `taintlock review` could print ten trusted reads and leave the untrusted source of a hold in the
+  JSON output. Untrusted sources now come first and in full in the item, session and handoff views,
+  `--list` names them, and trusted reads are shown as a count.
+* `pending show` and the approval prompt name the untrusted source when a later sensitive read
+  was also recorded.
+
 ### Known limitations
 
 * No live vendor coding client or authenticated model completion is verified.

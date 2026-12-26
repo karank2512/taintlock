@@ -4,8 +4,8 @@
 //! State always comes from [`review::project`]. This module selects records, adds verified
 //! audit provenance and renders. It never opens an AuditLogger or writes any file.
 use super::provenance::{
-    rule_for, AuditLog, SessionLog, RULE_IDS, SCOPE_NOTE, TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED,
-    UNTRUSTED_OBSERVED,
+    is_untrusted, rule_for, untrusted_only, AuditLog, SessionLog, RULE_IDS, SCOPE_NOTE,
+    TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
 };
 use super::*;
 
@@ -19,6 +19,8 @@ const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 const MAX_JSON_SESSIONS: usize = 50;
 const MAX_TEXT_ROWS: usize = 10;
 const MAX_TEXT_SESSIONS: usize = 5;
+/// Untrusted sources named on one line of the list, which counts the rest.
+const MAX_LIST_SOURCES: usize = 3;
 const OMITTED: &str = "[redacted]";
 const HANDOFF_KIND: &str = "taintlock.review-handoff";
 
@@ -346,31 +348,47 @@ fn item_provenance(p: &Value, audit: &AuditLog) -> Value {
         let sources: Vec<Value> = session
             .sources
             .iter()
-            .filter(|s| decision.source_seqs.contains(&s.seq))
+            // Both are in audit order.
+            .filter(|s| decision.source_seqs.binary_search(&s.seq).is_ok())
             .map(|s| s.to_json())
             .collect();
         return json!({
             "evidence": "VERIFIED audit chain with the linked hold", "scope": SCOPE_NOTE,
+            "untrusted_sources": untrusted_only(&sources),
+            "trusted_read_count": decision.trusted_reads,
             "observed_sources": sources, "decision": decision.to_json(),
             "policy_rule": decision.rule,
         });
     }
-    let source = str_at(p, "/taint/last_source");
-    let sources: Vec<Value> = (!source.is_empty())
-        .then(|| {
-            json!({
-                "surface": null, "source": source, "event_type": "recorded_in_pending_record",
-                "timestamp": null, "audit_seq": null,
-                "label": p.pointer("/taint/labels").and_then(Value::as_array).map(|l| {
-                    l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
-                }),
-            })
+    let recorded = |source: &str, label: Option<String>| {
+        json!({
+            "surface": null, "source": source, "event_type": "recorded_in_pending_record",
+            "timestamp": null, "audit_seq": null, "label": label,
         })
-        .into_iter()
-        .collect();
+    };
+    let last = str_at(p, "/taint/last_source");
+    let mut sources = Vec::new();
+    let untrusted = p
+        .pointer("/taint/last_untrusted_source")
+        .and_then(Value::as_str);
+    if let Some(source) = untrusted {
+        sources.push(recorded(source, Some(UNTRUSTED_READ.to_string())));
+    }
+    if !last.is_empty() && untrusted != Some(last) {
+        // Records without the field above name one source for all of their labels.
+        let labels = p.pointer("/taint/labels").and_then(Value::as_array);
+        let known = |l: &&str| untrusted.is_none() || *l != UNTRUSTED_READ;
+        let label = labels.map(|l| {
+            let names = l.iter().filter_map(Value::as_str).filter(known);
+            names.collect::<Vec<_>>().join(", ")
+        });
+        sources.push(recorded(last, label));
+    }
     json!({
         "evidence": "pending record only (last source at hold; no verified audit timeline)",
-        "scope": SCOPE_NOTE, "observed_sources": sources, "decision": null,
+        "scope": SCOPE_NOTE, "untrusted_sources": untrusted_only(&sources),
+        // The record keeps no trusted reads, so their number is unknown here, not zero.
+        "trusted_read_count": null, "observed_sources": sources, "decision": null,
         "policy_rule": rule_for(HELD_EVENT_TYPE, "shell", None),
     })
 }
@@ -544,7 +562,7 @@ fn unverifiable_item(id: &str, reason: &str) -> Value {
     v
 }
 
-fn list_row(entry: &Entry) -> Value {
+fn list_row(entry: &Entry, audit: &AuditLog) -> Value {
     match entry {
         Entry::Unverifiable { id, reason } => json!({
             "pending_id": id, "status": "unknown", "needs_person": false,
@@ -556,12 +574,15 @@ fn list_row(entry: &Entry) -> Value {
             view,
         } => {
             let (status, headline) = status_of(record, view);
+            let provenance = item_provenance(proposal, audit);
             json!({
                 "pending_id": record.id, "status": status, "headline": headline,
                 "needs_person": needs_person(status), "session_id": proposal["session_id"],
                 "created_at": proposal["created_at"], "expires_at": proposal["expires_at"],
                 "tool": view["tool"], "argv": view["argv"], "audit": view["audit"],
                 "proposal_sha256": proposal["proposal_sha256"],
+                "untrusted_sources": provenance["untrusted_sources"],
+                "trusted_read_count": provenance["trusted_read_count"],
             })
         }
     }
@@ -714,7 +735,7 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
             Entry::Unverifiable { id, .. } => (0, id.clone()),
         })
     });
-    let rows: Vec<Value> = entries.iter().map(list_row).collect();
+    let rows: Vec<Value> = entries.iter().map(|e| list_row(e, &audit)).collect();
     let waiting = |rows: &[Value]| rows.iter().filter(|r| r["needs_person"] == true).count();
 
     let mut v = if req.list {
@@ -1065,7 +1086,7 @@ fn github_operation(noun: &str, verb: &str) -> String {
 
 fn safe_sources(sources: &Value) -> Vec<Value> {
     const LABELS: [&str; 5] = [
-        "UNTRUSTED_READ",
+        UNTRUSTED_READ,
         "SENSITIVE_READ",
         TRUSTED_OBSERVED,
         UNTRUSTED_OBSERVED,
@@ -1194,14 +1215,18 @@ pub(crate) fn handoff(v: &Value) -> Value {
         .flatten()
         .take(MAX_TEXT_SESSIONS)
         .map(|s| {
+            let sources = safe_sources(&s["observed_sources"]);
             json!({
                 "session_id": safe_session(&s["session_id"]), "ended": s["ended"],
                 "started_at": safe_time(&s["started_at"]), "last_event_at": safe_time(&s["last_event_at"]),
-                "observed_sources": safe_sources(&s["observed_sources"]),
+                "untrusted_sources": untrusted_only(&sources),
+                "trusted_read_count": s["trusted_read_count"].as_u64(),
+                "observed_sources": sources,
                 "decisions": s["decisions"].as_array().into_iter().flatten().map(safe_decision).collect::<Vec<_>>(),
             })
         })
         .collect();
+    let sources = safe_sources(&v["provenance"]["observed_sources"]);
     json!({
         "review_schema_version": REVIEW_SCHEMA_VERSION, "kind": HANDOFF_KIND,
         "label": SIMULATED, "simulated": true, "read_only": true, "execution_authority": "none",
@@ -1220,7 +1245,9 @@ pub(crate) fn handoff(v: &Value) -> Value {
             "proposal_sha256": needs["proposal_sha256"].as_str().map(|_| safe_hash(&needs["proposal_sha256"])),
             "expires_at": safe_time(&needs["expires_at"]),
             "policy_rule": safe_rule(&v["provenance"]["policy_rule"]),
-            "observed_sources": safe_sources(&v["provenance"]["observed_sources"]),
+            "untrusted_sources": untrusted_only(&sources),
+            "trusted_read_count": v["provenance"]["trusted_read_count"].as_u64(),
+            "observed_sources": sources,
             "scope": v["provenance"]["scope"],
         },
         "after_approval": {
@@ -1274,15 +1301,19 @@ fn push_more(out: &mut Vec<String>, total: usize) {
     }
 }
 
-fn push_sources(out: &mut Vec<String>, sources: &[Value]) {
+/// Print the sources of a value that carries `observed_sources`. Untrusted reads come first and
+/// every distinct one is printed, because they are why a later action is gated. Trusted reads
+/// next to them are only counted; on their own they are listed like any other row.
+fn push_sources(out: &mut Vec<String>, v: &Value) {
+    let sources = array(&v["observed_sources"]);
     // One untrusted MCP read is logged as an observation, as an untrusted read and as a mark
-    // on the session; show it once. A trusted read has only its observation.
+    // on the session; show it once.
+    let key = |s: &Value| (s["event_type"].to_string(), s["source"].to_string());
+    let seen: BTreeSet<_> = sources.iter().map(key).collect();
     let logged = |kind: &str, s: &Value| {
-        sources
-            .iter()
-            .any(|o| o["event_type"] == kind && o["source"] == s["source"])
+        seen.contains(&(Value::from(kind).to_string(), s["source"].to_string()))
     };
-    let rows: Vec<&Value> = sources
+    let (trusted, others): (Vec<&Value>, Vec<&Value>) = sources
         .iter()
         .filter(|s| match s["event_type"].as_str() {
             Some("taint_marked_untrusted") => !logged("mcp_untrusted_read", s),
@@ -1291,20 +1322,102 @@ fn push_sources(out: &mut Vec<String>, sources: &[Value]) {
             }
             _ => true,
         })
-        .collect();
-    for s in rows.iter().take(MAX_TEXT_ROWS) {
+        .partition(|s| s["label"] == TRUSTED_OBSERVED);
+
+    // Repeated reads of one source share a row, so no other source is pushed out of view.
+    let mut rows: Vec<(&Value, Vec<&Value>)> = Vec::new();
+    let mut index = BTreeMap::new();
+    for s in others {
+        let at = *index
+            .entry((key(s), s["label"].to_string()))
+            .or_insert(rows.len());
+        match rows.get_mut(at) {
+            Some((_, repeats)) => repeats.push(s),
+            None => rows.push((s, Vec::new())),
+        }
+    }
+    rows.sort_by_key(|(s, _)| !is_untrusted(s));
+    let only_trusted = rows.is_empty();
+    if only_trusted {
+        rows.extend(trusted.iter().take(MAX_TEXT_ROWS).map(|s| (*s, Vec::new())));
+    }
+    for (s, repeats) in &rows {
         let place = match s["audit_seq"].as_u64() {
             Some(seq) => format!("audit #{seq} at {}", shown(&s["timestamp"])),
             None => "no audit position".to_string(),
         };
+        let again = match repeats.last() {
+            Some(last) => format!(
+                "; repeated {} time(s), last at audit #{}",
+                repeats.len(),
+                shown(&last["audit_seq"])
+            ),
+            None => String::new(),
+        };
         out.push(format!(
-            "   Observed  {}: {} -> {} ({place})",
+            "   Observed  {}: {} -> {} ({place}{again})",
             shown(&s["event_type"]),
             shown(&s["source"]),
             shown(&s["label"])
         ));
     }
-    push_more(out, rows.len());
+
+    // Snapshots written before the count existed still list their trusted reads.
+    let listed = trusted.len();
+    let total = v["trusted_read_count"].as_u64().unwrap_or(listed as u64);
+    if total
+        > if only_trusted {
+            MAX_TEXT_ROWS as u64
+        } else {
+            0
+        }
+    {
+        let where_listed = if total > listed as u64 {
+            format!("{listed} of them listed in the JSON output")
+        } else {
+            "listed in the JSON output".to_string()
+        };
+        out.push(format!(
+            "   Trusted   {total} trusted read(s) observed ({where_listed})"
+        ));
+    }
+}
+
+/// Say so when a held action has no candidate for the untrusted read that gated it.
+fn push_unnamed_source(out: &mut Vec<String>, v: &Value) {
+    let trusted = |s: &Value| s["label"] == TRUSTED_OBSERVED;
+    if array(&v["observed_sources"]).iter().all(trusted) {
+        out.push("   This evidence does not name the untrusted source.".to_string());
+    }
+}
+
+/// One line of the list view: distinct untrusted sources first, then the trusted reads as a
+/// count. `None` when neither is known.
+fn list_reads(v: &Value) -> Option<String> {
+    let mut names: Vec<&Value> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for s in array(&v["untrusted_sources"]) {
+        if seen.insert(s["source"].to_string()) {
+            names.push(&s["source"]);
+        }
+    }
+    let mut parts = Vec::new();
+    if !names.is_empty() {
+        let first: Vec<String> = names
+            .iter()
+            .take(MAX_LIST_SOURCES)
+            .map(|n| shown(n))
+            .collect();
+        let more = match names.len().saturating_sub(MAX_LIST_SOURCES) {
+            0 => String::new(),
+            n => format!(" and {n} more untrusted source(s)"),
+        };
+        parts.push(format!("untrusted: {}{more}", first.join(", ")));
+    }
+    if let Some(n) = v["trusted_read_count"].as_u64().filter(|n| *n > 0) {
+        parts.push(format!("{n} trusted read(s)"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
 fn push_rule(out: &mut Vec<String>, rule: &Value) {
@@ -1337,7 +1450,7 @@ fn push_sessions(out: &mut Vec<String>, audit: &Value) {
             shown(&s["started_at"]),
             shown(&s["last_event_at"])
         ));
-        push_sources(out, array(&s["observed_sources"]));
+        push_sources(out, s);
         let decisions = array(&s["decisions"]);
         for d in decisions.iter().take(MAX_TEXT_ROWS) {
             out.push(format!(
@@ -1414,6 +1527,9 @@ pub(crate) fn render_text(v: &Value) -> String {
                     command_text(&row["tool"], &row["argv"])
                 ));
             }
+            if let Some(reads) = list_reads(row) {
+                out.push(format!("    {reads}"));
+            }
         }
         for s in array(&v["audit"]["sessions"]) {
             out.push(format!(
@@ -1423,6 +1539,9 @@ pub(crate) fn render_text(v: &Value) -> String {
                 s["observed_sources_total"],
                 s["decisions_total"]
             ));
+            if let Some(reads) = list_reads(s) {
+                out.push(format!("    {reads}"));
+            }
         }
         out.push(format!("Audit    {}", shown(&v["audit"]["status"])));
         out.push("* = waiting for you. Inspect one item with --id <PENDING_ID>.".to_string());
@@ -1492,7 +1611,8 @@ pub(crate) fn render_text(v: &Value) -> String {
         shown(&needs["text"])
     ));
     if !item.is_null() {
-        push_sources(out, array(&v["provenance"]["observed_sources"]));
+        push_sources(out, &v["provenance"]);
+        push_unnamed_source(out, &v["provenance"]);
         push_rule(out, &v["provenance"]["policy_rule"]);
         out.push(format!(
             "   Action    {}",
@@ -1574,9 +1694,10 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
         yes_no(&needs["needed"]),
         shown(&needs["text"])
     ));
-    push_sources(out, array(&needs["observed_sources"]));
+    push_sources(out, needs);
     push_rule(out, &needs["policy_rule"]);
     if !needs["action"].is_null() {
+        push_unnamed_source(out, needs);
         out.push(format!(
             "   Action    {} ({} arguments omitted)",
             shown(&needs["action"]["operation"]),
@@ -1594,7 +1715,7 @@ pub(crate) fn render_handoff_text(h: &Value) -> String {
                 shown(&s["session_id"]),
                 shown(&s["ended"])
             ));
-            push_sources(out, array(&s["observed_sources"]));
+            push_sources(out, s);
             let decisions = array(&s["decisions"]);
             for d in decisions.iter().take(MAX_TEXT_ROWS) {
                 // A shell operation already names its service. Printing the tool in front of

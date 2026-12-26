@@ -853,8 +853,9 @@ fn trusted_reads_are_shown_and_recorded_verdicts_are_preferred() {
     ] {
         assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
     }
-    // The three records of one untrusted read are one row; the trusted read has its own.
-    assert_eq!(screen.matches("   Observed  ").count(), 2);
+    // The three records of one untrusted read are one row; the trusted read is only counted.
+    assert_eq!(screen.matches("   Observed  ").count(), 1);
+    assert!(screen.contains("   Trusted   1 trusted read(s) observed (listed in the JSON output)"));
 
     // The handoff keeps the classification and hides the name.
     let handoff = json_of(&fx, &[&args[..], &["--handoff"]].concat());
@@ -1498,4 +1499,322 @@ async fn handoff_replaces_every_private_name_and_adds_safe_guidance() {
     let proposal = fx.pending.join("records").join(&id).join("proposal.json");
     fs::write(proposal, "{}").unwrap();
     step("unknown");
+}
+
+const TRUSTED_HOST: &str = "llm.example.test";
+const ISSUE: &str = "workspace:issue-42.md";
+
+/// The records of one read that was classified but did not come through the MCP proxy.
+fn observe(audit: &Mutex<AuditLogger>, source: &str, class: &str) {
+    let details = json!({
+        "source_identity": source, "classification": class, "raised_state": class == "untrusted",
+    });
+    log(audit, SESSION, "source_read_observed", details);
+}
+
+/// A held action after `trusted` trusted reads and then one read of each untrusted source.
+/// Three more trusted reads follow the hold.
+async fn busy_session(fx: &Fixture, trusted: usize, untrusted: &[&str]) -> String {
+    let cfg =
+        Config::from_yaml_str(&Config::starter_yaml(taintlock::config::AuthMode::ApiKey)).unwrap();
+    let audit = Arc::new(Mutex::new(AuditLogger::open(&fx.audit).unwrap()));
+    let handle = IpcServer::start(
+        fx.root.path().join("s.sock"),
+        Arc::new(TaintEngine::new(&cfg).unwrap()),
+        Arc::new(gate(fx, now())),
+        Some(Arc::clone(&audit)),
+        SESSION,
+    )
+    .await
+    .unwrap();
+    let client = IpcClient::new(handle.socket_path(), handle.client_token());
+    for _ in 0..trusted {
+        observe(&audit, TRUSTED_HOST, "trusted");
+    }
+    for &source in untrusted {
+        observe(&audit, source, "untrusted");
+        client
+            .mark_untrusted(AuditSurface::Supervisor, source)
+            .await
+            .unwrap();
+    }
+    let argv = argv("fictional status");
+    let resp = client
+        .check_shell_sink(action(&argv), argv.clone())
+        .await
+        .unwrap();
+    handle.shutdown().await;
+    for _ in 0..3 {
+        observe(&audit, TRUSTED_HOST, "trusted");
+    }
+    resp.pending_id.unwrap()
+}
+
+/// The source rows and the trusted count of a text screen, in printed order.
+fn source_lines(screen: &str) -> Vec<&str> {
+    screen
+        .lines()
+        .filter(|l| l.starts_with("   Observed  ") || l.starts_with("   Trusted   "))
+        .collect()
+}
+
+fn names(sources: &Value) -> Vec<&str> {
+    let sources = sources.as_array().unwrap().iter();
+    sources.map(|s| s["source"].as_str().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrusted_read_is_never_hidden_behind_trusted_reads() {
+    let fx = fixture();
+    let id = busy_session(&fx, 37, &[ISSUE]).await;
+    let store = ["--pending-store", p(&fx.pending)];
+    let audit = ["--audit", p(&fx.audit)];
+    let both = [&store[..], &audit[..]].concat();
+    let with = |extra: &'static str| [&both[..], &[extra]].concat();
+
+    // Item screen: the untrusted source first, the trusted reads before the hold as a count.
+    let screen = text(&fx, &both);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(&format!(
+        "taint_marked_untrusted: {ISSUE} -> UNTRUSTED_READ (audit #38"
+    )));
+    assert_eq!(
+        lines[1],
+        "   Trusted   37 trusted read(s) observed (listed in the JSON output)"
+    );
+    assert!(!screen.contains("more in the JSON output"));
+    assert!(!screen.contains(TRUSTED_HOST));
+
+    // JSON: the full list keeps its recorded order, and the untrusted entries stand alone.
+    let item = json_of(&fx, &both);
+    let provenance = &item["provenance"];
+    let all = provenance["observed_sources"].as_array().unwrap();
+    assert_eq!(all.len(), 39);
+    assert!(all
+        .windows(2)
+        .all(|w| w[0]["audit_seq"].as_u64() < w[1]["audit_seq"].as_u64()));
+    assert_eq!(provenance["trusted_read_count"], 37);
+    assert_eq!(names(&provenance["untrusted_sources"]), [ISSUE, ISSUE]);
+    assert_eq!(provenance["untrusted_sources"], json!(all[37..]));
+    let session = &item["audit"]["sessions"][0];
+    assert_eq!(session["trusted_read_count"], 40);
+    assert_eq!(names(&session["untrusted_sources"]), [ISSUE, ISSUE]);
+
+    // List: the row and the session both name the source next to the count.
+    let list = json_of(&fx, &with("--list"));
+    let row = &list["items"][0];
+    assert_eq!(row["pending_id"], id.as_str());
+    assert_eq!(row["untrusted_sources"], provenance["untrusted_sources"]);
+    assert_eq!(row["trusted_read_count"], 37);
+    let screen = text(&fx, &with("--list"));
+    for n in [37, 40] {
+        let line = format!("    untrusted: {ISSUE} | {n} trusted read(s)");
+        assert!(screen.lines().any(|l| l == line), "{line}\n{screen}");
+    }
+
+    // Handoff: the same order and count, with the name replaced by its alias.
+    let alias = format!("source-{}", &sha256_hex(ISSUE.as_bytes())[..8]);
+    let handoff = json_of(&fx, &with("--handoff"));
+    for part in [&handoff["still_needs_review"], &handoff["sessions"][0]] {
+        assert_eq!(names(&part["untrusted_sources"]), [&alias, &alias]);
+    }
+    assert_eq!(handoff["still_needs_review"]["trusted_read_count"], 37);
+    let screen = text(&fx, &with("--handoff"));
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(&format!("{alias} -> UNTRUSTED_READ")));
+    assert!(lines[1].contains("37 trusted read(s)"));
+    assert!(!screen.contains(ISSUE) && !handoff.to_string().contains(ISSUE));
+
+    // A snapshot written before the count existed renders the same way.
+    let dir = fx.root.path().join("snapshot");
+    fs::create_dir(&dir).unwrap();
+    let mut old = handoff.clone();
+    for key in ["untrusted_sources", "trusted_read_count"] {
+        let needs = old["still_needs_review"].as_object_mut().unwrap();
+        needs.remove(key).unwrap();
+    }
+    fs::write(dir.join("handoff.json"), old.to_string()).unwrap();
+    let bundle = json!({"mode": "redacted_snapshot", "handoff": "handoff.json"});
+    fs::write(dir.join("review-bundle.json"), bundle.to_string()).unwrap();
+    assert_eq!(source_lines(&text(&fx, &["--dir", p(&dir)])), lines);
+
+    // Session screen, from the audit alone.
+    let screen = text(&fx, &audit);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(ISSUE));
+    assert!(lines[1].contains("40 trusted read(s)"));
+
+    // The pending record alone names the source and does not claim a trusted count.
+    let bare = json_of(&fx, &store);
+    assert_eq!(names(&bare["provenance"]["untrusted_sources"]), [ISSUE]);
+    assert_eq!(bare["provenance"]["trusted_read_count"], Value::Null);
+    let screen = text(&fx, &store);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 1, "{screen}");
+    assert!(lines[0].contains(ISSUE));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_untrusted_source_is_shown_and_repeats_share_a_row() {
+    let fx = fixture();
+    // More distinct sources than a truncated list would print, then the first one again.
+    let many: Vec<String> = (0..14).map(|n| format!("workspace:note-{n}.md")).collect();
+    let mut reads: Vec<&str> = many.iter().map(String::as_str).collect();
+    reads.extend([reads[0], reads[0]]);
+    // Enough trusted reads to exceed the bound on the listed ones.
+    busy_session(&fx, 300, &reads).await;
+    let args = ["--pending-store", p(&fx.pending), "--audit", p(&fx.audit)];
+
+    let screen = text(&fx, &args);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 15, "{screen}");
+    for (line, source) in lines.iter().zip(&many) {
+        assert!(line.contains(&format!(": {source} -> UNTRUSTED_READ")));
+    }
+    assert!(lines[0].ends_with("; repeated 2 time(s), last at audit #331)"));
+    assert!(!lines[1].contains("repeated"));
+    // Three later trusted reads displaced three of the 256 kept before the hold.
+    assert_eq!(
+        lines[14],
+        "   Trusted   300 trusted read(s) observed (253 of them listed in the JSON output)"
+    );
+
+    let v = json_of(&fx, &args);
+    let provenance = &v["provenance"];
+    assert_eq!(provenance["trusted_read_count"], 300);
+    // An observation and a mark for each of the 16 reads; none of them is dropped.
+    assert_eq!(names(&provenance["untrusted_sources"]).len(), 32);
+    let session = &v["audit"]["sessions"][0];
+    assert_eq!(session["trusted_read_count"], 303);
+    assert_eq!(session["observed_sources_total"], 335);
+    assert_eq!(names(&session["observed_sources"]).len(), 256 + 32);
+
+    let list = text(&fx, &[&args[..], &["--list"]].concat());
+    assert!(list.contains(
+        "    untrusted: workspace:note-0.md, workspace:note-1.md, workspace:note-2.md and 11 more untrusted source(s) | 300 trusted read(s)"
+    ), "{list}");
+}
+
+#[test]
+fn many_untrusted_marks_do_not_displace_the_first_one() {
+    let fx = fixture();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    let mark = |source: &str| {
+        let details = json!({ "source": source });
+        log(&logger, SESSION, "taint_marked_untrusted", details);
+    };
+    mark(ISSUE);
+    for _ in 0..300 {
+        mark("workspace:other.md");
+    }
+    observe(&logger, "unlabelled", "unexpected");
+    drop(logger);
+    let args = ["--audit", p(&fx.audit)];
+    let session = &json_of(&fx, &args)["audit"]["sessions"][0];
+    assert_eq!(names(&session["untrusted_sources"]).len(), 301);
+    assert_eq!(session["untrusted_sources"][0]["source"], ISSUE);
+    let screen = text(&fx, &args);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 3, "{screen}");
+    assert!(lines[0].contains(ISSUE));
+    assert!(lines[1].contains("repeated 299 time(s), last at audit #300"));
+    assert!(lines[2].contains("UNCLASSIFIED_OBSERVED"));
+}
+
+#[test]
+fn trusted_only_sessions_list_reads_and_name_no_untrusted_source() {
+    let fx = fixture();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    for _ in 0..10 {
+        observe(&logger, TRUSTED_HOST, "trusted");
+    }
+    let args = ["--audit", p(&fx.audit)];
+    let clean = "No untrusted or sensitive read was recorded.";
+    let screen = text(&fx, &args);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 10, "{screen}");
+    assert!(lines
+        .iter()
+        .all(|l| l.contains("llm.example.test -> TRUSTED_OBSERVED")));
+    assert!(screen.contains(clean));
+
+    observe(&logger, TRUSTED_HOST, "trusted");
+    drop(logger);
+    let screen = text(&fx, &args);
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 11, "{screen}");
+    assert_eq!(
+        lines[10],
+        "   Trusted   11 trusted read(s) observed (listed in the JSON output)"
+    );
+    assert!(screen.contains(clean));
+    let list = text(&fx, &[&args[..], &["--list"]].concat());
+    assert!(list.lines().any(|l| l == "    11 trusted read(s)"));
+    let session = &json_of(&fx, &args)["audit"]["sessions"][0];
+    assert_eq!(session["untrusted_sources"], json!([]));
+    assert_eq!(session["trusted_read_count"], 11);
+}
+
+#[test]
+fn a_later_sensitive_read_does_not_replace_the_untrusted_source() {
+    let fx = fixture();
+    let source = |label: &str, source: &str| TaintEventRecord {
+        label: label.into(),
+        surface: AuditSurface::Http,
+        source: source.into(),
+        timestamp: "2026-01-01T00:00:00.000000000Z".into(),
+    };
+    let held = |body: &str, sources: Vec<TaintEventRecord>| {
+        let argv = argv(body);
+        let action = action(&argv);
+        let snapshot = TaintSnapshot {
+            clean: false,
+            untrusted_read: true,
+            sensitive_read: true,
+            sources,
+        };
+        let hash = action.action_sha256();
+        let gate = gate(&fx, now());
+        let receipt = gate
+            .create_held(SESSION, &action, &hash, Some(&argv), &snapshot)
+            .unwrap();
+        gate.commit(&receipt.pending_id).unwrap();
+        receipt.pending_id
+    };
+    let api = "POST https://api.example.test/v1";
+    let id = held(
+        "one",
+        vec![
+            source("UNTRUSTED_READ", ISSUE),
+            source("SENSITIVE_READ", api),
+        ],
+    );
+    let base = ["--pending-store", p(&fx.pending), "--id"];
+    let screen = text(&fx, &[&base[..], &[&id]].concat());
+    let lines = source_lines(&screen);
+    assert_eq!(lines.len(), 2, "{screen}");
+    assert!(lines[0].contains(&format!("{ISSUE} -> UNTRUSTED_READ (")));
+    assert!(lines[1].contains(&format!("{api} -> SENSITIVE_READ (")));
+    let show = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+        .args(["pending", "show", &id, "--pending-dir", p(&fx.pending)])
+        .env("TMPDIR", &fx.tmp)
+        .output()
+        .unwrap();
+    let show = String::from_utf8(show.stdout).unwrap();
+    assert!(
+        show.contains(&format!(
+            "(last untrusted source: {ISSUE}; last source: {api})"
+        )),
+        "{show}"
+    );
+
+    // A hold with no recorded source says so instead of implying one.
+    let id = held("two", vec![]);
+    for extra in [&[][..], &["--handoff"]] {
+        let screen = text(&fx, &[&base[..], &[&id], extra].concat());
+        assert!(screen.contains("This evidence does not name the untrusted source."));
+    }
 }
