@@ -24,6 +24,8 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `netbox.py` | The box, and `--capabilities` to show what this host can enforce |
 | `allowlist_proxy.py` | Gateway that allows two paths on one local endpoint and denies the rest with 403 |
 | `live_broker.py` | TLS transport for the two provider endpoints, locked to loopback test servers |
+| `broker_http.py` | Strict HTTP/1.1 framing for that transport |
+| `broker_requests.py` | The fields, models and content a request body may have there |
 | `mock_model.py` | Scripted replies for both model APIs |
 | `egress_probe.py` | The four negative egress checks and their broken-policy self-tests |
 | `launch_gate.py` | Describes each start once, and allows it only after those checks passed in its box |
@@ -223,28 +225,61 @@ constant and to the loopback guard.
 
 What is tested is `local_tls_upstream=("127.0.0.1", port)`. The broker accepts only that literal
 address and asks for the real provider name in SNI, certificate check and `Host`. The tests run
-their own HTTPS servers there, with a CA made by `openssl` for each run. While the lock is on, a CA
-older than seven days is refused, so a loopback port that relays to a provider does not verify.
+their own HTTPS servers there, with a CA made by `openssl` for each run.
 
-* **TLS.** Version 1.2 or later, one CA file, certificate and name always checked.
-* **Requests.** `allowlist_proxy.decide()` applies in full. Proxy and credential headers, streaming,
-  background mode and stored provider state are refused too. Only listed headers go on.
-* **Proxies.** Any proxy or CA variable in the environment stops the start and each dial.
-* **Key.** Read from a `0600` file in a `0700` directory outside the box, and added after the TLS
-  checks. A reply that contains it, also with JSON escapes, is withheld. Other encodings of it are
-  not looked for.
+* **TLS.** Version 1.3, or 1.2 with six forward-secret AEAD suites. Certificate and name are always
+  checked, against one CA file.
+* **Requests.** Only the exact path in origin form, the exact `Host` with or without `:443`, and
+  `Accept: application/json` if there is one. `Expect`, proxy and credential headers are refused.
+  `allowlist_proxy.py` applies in full, and only listed headers go on.
+* **Bodies.** `broker_requests.py` lists every field, content type and tool type that may pass, for
+  each provider. That leaves inline text, calls and results of local tools, and plain settings. Not
+  listed means refused, also when the value is empty: links, files, pictures, stored provider state,
+  streaming, cache markers, non-finite numbers. `codex` requests must say `"store": false`. The model
+  must be one of `allowed_models`. The default ids were not checked against a provider.
+* **Framing.** `broker_http.py` reads both directions. A request needs exactly one plain
+  `Content-Length`. A reply needs either that or `chunked`, without extensions or trailers.
+* **Proxies.** Any variable named `*_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`
+  that is not empty stops the start and each call. The environment of the process is always checked.
+  A caller can only add to it. Other ways to redirect traffic on the host are not looked for.
+* **Key.** Read from a file with mode `0600` and one name, in a directory with mode `0700`. No
+  directory on the way may be a symbolic link or writable by others, except a sticky one of root. The
+  file must not be visible through the paths passed as `box_paths` or through the system paths of
+  every box. A broker takes no key that was not loaded this way. The CA file is opened the same way,
+  but may be readable by all.
+* **Time.** One deadline runs from the accepted connection to the last byte of the answer. A body
+  that is declared too large is refused before it is read. At most 32 connections are open at once.
+* **Caps.** Every request must declare its output limit. That limit, and the size of the body in bytes
+  as a bound for its input tokens, are reserved under one lock and have to fit all three token caps.
+  Several brokers can share one `Budget`. Closing one of them does not stop the others.
 * **Errors.** Redirects are not followed and nothing is retried. The worker sees fixed error
   objects, never text from the provider.
-* **Caps.** Calls, tokens, bytes and time are reserved or checked under one lock before each dial.
 
-Some results block every later call: missing or odd `usage`, a token cap passed, a reply that is too
-large or holds the key, and a call that was sent but whose cost is unknown. An error status from the
-provider only uses up its call.
+Everything that leaves the cost of a sent call in doubt blocks all later calls: any status other than
+200, missing or odd `usage`, more tokens than were reserved, a reply that is broken, too large or not
+complete in time, and one that holds the key. So does a ledger entry that could not be written. A latch or `close()` also
+cancels calls that have not been sent and withholds replies that have not been delivered. `close()`
+waits until the calls that were sent are settled.
+
+Each request has a `call_id` in the ledger. `snapshot()` counts it once as `denied` or `admitted`, and
+an admitted one again by how it ended. `delivered_writes` means that the kernel took the whole reply,
+not that the worker read it. The counters are final once `wait_idle()` returns.
 
 Limits:
 
-* Token use is known only after a reply. A request that declares no output limit, or a large input,
-  can pass a cap once before the broker stops. Calls open at the same time can each do so.
+* The input bound assumes that a token covers at least one byte of the request. A provider can add
+  tokens of its own, such as a prompt for tool use, and could ignore the output limit. The broker sees
+  that only in the reply. It then records the use, withholds the reply and stops, but that call, and
+  others that were open with it, may already have passed a cap.
+* Without `unix_path` the broker listens on a TCP port of the host that every local process can reach.
+  That is for tests with fake keys. A real key would need the Unix socket in a private directory.
+* The caller has to pass the real grants of the box as `box_paths`, and must not change them, the key
+  file or the directories above it until the box is gone. The checks are made once, at the load.
+* While the lock is on, a CA certificate older than seven days is refused when the broker starts. That
+  keeps out public roots. It does not prove who made the CA or what listens on the loopback port.
+* A reply that holds the key as it is, or with JSON escapes, is withheld. Base64, other case, split or
+  any other changed form is not looked for, so this is no general protection against leaks.
+* A write to the ledger is not interrupted at the deadline. It counts, and a late reply is withheld.
 * Nothing in the harness starts the broker yet. The CLIs stream their replies and name the local
   port in `Host`, and the broker refuses both, so they cannot use it as it is.
 * The broker runs as the same user as the worker. See "Not enforced".
