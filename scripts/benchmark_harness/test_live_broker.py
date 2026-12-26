@@ -726,8 +726,12 @@ class RequestPolicyTests(BrokerCase):
                 (reason, dict(body=body(vendor) if callable(body) else body))
                 for reason, body in cases + own])
 
-    SCHEMA = {"type": "object", "properties": {"url": {"type": "string"},
-                                               "$ref": {"$ref": "#/$defs/a"}}}
+    SCHEMA = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+        "$defs": {"a": True, "$anchor": {"type": "string"}, "properties": {"$ref": "#"}},
+        "properties": {"url": {"type": "string"}, "$ref": {"$ref": "#/$defs/a"},
+                       "$id": {"type": "string"}, "$schema": {}, "$vocabulary": False,
+                       "properties": {"properties": {"$dynamicRef": {"$dynamicRef": "#"}}}}}
 
     def test_rich_but_local_bodies_pass(self):
         image = {"url": "https://x.invalid/a", "file": "a.png"}
@@ -843,6 +847,57 @@ class RequestPolicyTests(BrokerCase):
         cases += [("server_tool_declared", {"input": [{"type": "input_file", **file}]})
                   for file in ({"file_id": "a"}, {"file_url": "https://x.invalid"})]
         self.denied_before_dial("codex", [(r, dict(body=b)) for r, b in cases])
+
+    def test_schemas_refer_only_to_themselves(self):
+        away = "https://example.invalid/schema"
+        keywords = [{"$schema": value} for value in (
+            "https://example.invalid/dialect", "", "#", None, 3, {}, [],
+            "http://json-schema.org/draft-04/schema#",
+            "https://json-schema.org/draft/2020-12/schema#x")]
+        keywords += [{name: value} for name in ("$ref", "$dynamicRef", "$recursiveRef")
+                     for value in (3, None, True, [], {}, ["#"], {"type": "string"}, "", away,
+                                   "other.json", "#a", "#https://x.invalid", " #/a", "//x.invalid")]
+        keywords += [{name: value} for name in (
+            "$id", "$anchor", "$dynamicAnchor", "$recursiveAnchor", "$vocabulary")
+            for value in (away, "a", "", True, None, {away: True})]
+        cases = [{"type": "object", **keyword} for keyword in keywords]
+        cases += [{"$id": away, "properties": {"a": {"$ref": "#/$defs/a"}}, "$defs": {"a": {}}}]
+        # Wherever such a keyword stands, and also where a local reference makes it one.
+        for keyword in ({"$ref": 3}, {"$ref": away}, {"$id": away}, {"$schema": away}):
+            cases += [{"properties": keyword}, {"properties": {"a": keyword}},
+                      {"properties": {"properties": keyword}}, {"items": [keyword]},
+                      {"properties": {"properties": {"properties": {"$ref": keyword}}}},
+                      {"$defs": {"$ref": keyword}}, {"anyOf": [{"not": keyword}]},
+                      {"$ref": "#/default", "default": keyword},
+                      {"patternProperties": {"a": keyword}}, {"additionalProperties": keyword}]
+        self.denied_before_dial("claude", [
+            ("schema_invalid", dict(body={"tools": [{"name": "a", "input_schema": schema}]}))
+            for schema in cases])
+        self.denied_before_dial("codex", [
+            ("schema_invalid", dict(body={"tools": [
+                {"type": "function", "name": "a", "parameters": schema}]})) for schema in cases])
+        for schema in ({}, {"$ref": "#"}, *(
+                {"$schema": dialect} for dialect in broker_requests.SCHEMA_DIALECTS)):
+            broker_requests._check_schema(schema)
+
+    def test_history_names_only_declared_tools(self):
+        def claude(name):
+            return {"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "1", "name": name, "input": {}}]}]}
+
+        def codex(name):
+            return {"input": [{"type": "function_call", "call_id": "1", "name": name,
+                               "arguments": "{}"}]}
+
+        for vendor, history, tool in (
+            ("claude", claude, {"name": "read", "input_schema": {}}),
+            ("codex", codex, {"type": "function", "name": "read"}),
+        ):
+            self.denied_before_dial(vendor, [("tool_not_declared", dict(body=body)) for body in (
+                history("unlisted"), {**history("read"), "tools": []},
+                {**history("unlisted"), "tools": [tool]}, {**history("Read"), "tools": [tool]})])
+            broker = self.broker(self.upstream(vendor=vendor), vendor)
+            self.assertEqual(self.call(broker, {**history("read"), "tools": [tool]})[0], 200)
 
     def test_only_local_tools_and_plain_settings_pass(self):
         remote = {"type": "object", "properties": {"a": [{"$ref": "https://x.invalid/a"}]}}

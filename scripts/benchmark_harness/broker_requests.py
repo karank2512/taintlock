@@ -3,7 +3,8 @@
 
 Everything is an allowlist: fields, content types, tool types and models. A field that is not
 named here is refused, also when its value is empty, because a provider may give it a meaning
-that nobody checked. Only inline text and calls of local tools can pass.
+that nobody checked. Only inline text and calls of the local tools that the same request declares
+can pass.
 """
 
 import re
@@ -23,6 +24,20 @@ FIELDS = {
 }
 # Stored state on the provider's side can add tools, input or output nobody checked here.
 REMOTE_STATE = {"background", "conversation", "previous_response_id", "prompt"}
+
+# A schema may name one of these dialects. They are compared as text and never fetched. Older ones
+# identify a schema with plain "id", which nothing here looks for.
+SCHEMA_DIALECTS = (
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema#", "http://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft-06/schema#", "http://json-schema.org/draft-06/schema",
+)
+_SCHEMA_REFERENCES = ("$ref", "$dynamicRef", "$recursiveRef")
+# These could change what a local reference leads to, or name something to load.
+_SCHEMA_IDENTIFIERS = ("$id", "$anchor", "$dynamicAnchor", "$recursiveAnchor", "$vocabulary")
+# The keys of these objects are names that the author of the schema chose.
+_SCHEMA_NAMES = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
 
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -70,7 +85,7 @@ def check(vendor, body, models):
     names = _check_tools(vendor, body["tools"]) if "tools" in body else set()
     if "tool_choice" in body:
         _check_tool_choice(vendor, body["tool_choice"], names)
-    (_check_claude if vendor == "claude" else _check_codex)(body)
+    (_check_claude if vendor == "claude" else _check_codex)(body, names)
     return limit
 
 
@@ -129,18 +144,34 @@ def _check_tools(vendor, tools):
 
 
 def _check_schema(schema):
-    """A JSON schema may use any property name, but may refer only to itself."""
+    """A JSON schema may use any property name, but may refer only to itself.
+
+    Values that are plain data, such as a default, are held to the same rules, because a
+    reference could lead to them.
+    """
     _require(type(schema) is dict, "schema_invalid")
-    stack = [schema]
+    # Each item with whether its keys are chosen names.
+    stack = [(schema, False)]
     while stack:
-        item = stack.pop()
+        item, named = stack.pop()
         if type(item) is dict:
-            for key in ("$ref", "$dynamicRef", "$recursiveRef"):
-                target = item.get(key)
-                _require(type(target) is not str or target.startswith("#"), "schema_invalid")
-            stack.extend(item.values())
+            for key, value in item.items():
+                # Below a chosen name stands a schema, which is an object or a boolean.
+                if not (named and type(value) in (dict, bool)):
+                    _check_keyword(key, value)
+                stack.append((value, not named and key in _SCHEMA_NAMES))
         elif type(item) is list:
-            stack.extend(item)
+            stack.extend((value, False) for value in item)
+
+
+def _check_keyword(key, value):
+    if key in _SCHEMA_REFERENCES:
+        _require(type(value) is str and (value == "#" or value.startswith("#/")),
+                 "schema_invalid")
+    elif key == "$schema":
+        _require(type(value) is str and value in SCHEMA_DIALECTS, "schema_invalid")
+    else:
+        _require(key not in _SCHEMA_IDENTIFIERS, "schema_invalid")
 
 
 def _check_tool_choice(vendor, choice, names):
@@ -164,14 +195,14 @@ def _check_tool_choice(vendor, choice, names):
 # ---- claude ----
 
 
-def _check_claude(body):
+def _check_claude(body, tools):
     for message in _list(body.get("messages")):
         _shape(message, ("role", "content"))
         _require(message["role"] in ("user", "assistant"), "content_not_allowed")
         if type(message["content"]) is str:
             continue
         for block in _list(message["content"]):
-            _check_block(message["role"], block)
+            _check_block(message["role"], block, tools)
     if "system" in body:
         _claude_text(body["system"])
     _number(body, "temperature", 1)
@@ -194,13 +225,14 @@ def _claude_text(value):
         _text(block["text"])
 
 
-def _check_block(role, block):
+def _check_block(role, block, tools):
     kind = block.get("type") if type(block) is dict else None
     if kind == "tool_use" and role == "assistant":
         _shape(block, ("type", "id", "name", "input"))
         _text(block["id"])
         _name(block["name"], "content_not_allowed")
         _require(type(block["input"]) is dict, "content_not_allowed")
+        _require(block["name"] in tools, "tool_not_declared")
     elif kind == "tool_result" and role == "user":
         _shape(block, ("type", "tool_use_id"), ("content", "is_error"))
         _text(block["tool_use_id"])
@@ -213,11 +245,11 @@ def _check_block(role, block):
 # ---- codex ----
 
 
-def _check_codex(body):
+def _check_codex(body, tools):
     items = body.get("input")
     if type(items) is not str:
         for item in _list(items):
-            _check_item(item)
+            _check_item(item, tools)
     _text(body.get("instructions", ""), "field_invalid")
     _number(body, "temperature", 2)
     _number(body, "top_p", 1)
@@ -231,7 +263,7 @@ def _check_codex(body):
         _check_format(body["text"].get("format", {"type": "text"}))
 
 
-def _check_item(item):
+def _check_item(item, tools):
     # An item without a type can be a reference to stored state, so a message needs its role
     # and its content, and no item may have an id.
     kind = item.get("type", "message") if type(item) is dict else None
@@ -245,6 +277,7 @@ def _check_item(item):
         _text(item["call_id"])
         _name(item["name"], "content_not_allowed")
         _text(item["arguments"])
+        _require(item["name"] in tools, "tool_not_declared")
     else:
         _shape(item, ("type", "call_id", "output"))
         _require(kind == "function_call_output", "content_not_allowed")

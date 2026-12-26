@@ -237,6 +237,12 @@ their own HTTPS servers there, with a CA made by `openssl` for each run.
   listed means refused, also when the value is empty: links, files, pictures, stored provider state,
   streaming, cache markers, non-finite numbers. `codex` requests must say `"store": false`. The model
   must be one of `allowed_models`. The default ids were not checked against a provider.
+* **Tools.** A schema may refer only to itself, with `#` or `#/...`. `$schema` must be one of the
+  listed standard dialects, which are compared as text. `$id`, `$anchor`, `$dynamicAnchor`,
+  `$recursiveAnchor` and `$vocabulary` are refused. All these names are fine as names of properties or
+  definitions. An earlier `tool_use` or `function_call` in the conversation must name a tool that the
+  same request declares, so a request without `tools` cannot hold one. The rest of the history is
+  text that the worker wrote. Nobody checks that such a call took place or that a result belongs to it.
 * **Framing.** `broker_http.py` reads both directions. A request needs exactly one plain
   `Content-Length`. A reply needs either that or `chunked`, without extensions or trailers. The
   space after the status code is required, also when no reason follows.
