@@ -241,9 +241,9 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
   the seven betas that the pinned CLI names.
 * **Host in the box.** The boxed CLI calls `http://127.0.0.1:<port>` and says so in `Host`. A `claude`
   broker started with `box_port=<port>` accepts exactly `127.0.0.1:<port>`, and then not even the name
-  of the provider. Another port, no port, `localhost`, leading zeros and a final dot are refused.
-  Without `box_port` nothing local is accepted, and `codex` brokers refuse the option. `Host`, SNI and
-  the certificate check upstream always use the provider's name.
+  of the provider. Another port, no port, `localhost`, leading zeros, a final dot and a space or tab
+  after the port are refused. Without `box_port` nothing local is accepted, and `codex` brokers refuse
+  the option. `Host`, SNI and the certificate check upstream always use the provider's name.
 * **Bodies.** `broker_requests.py` lists every field, content type and tool type that may pass, for
   each provider. That leaves inline text, calls and results of local tools, and plain settings. Not
   listed means refused, also when the value is empty: links, files, pictures, tools of the provider,

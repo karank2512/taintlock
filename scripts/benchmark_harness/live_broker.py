@@ -1009,7 +1009,7 @@ class LiveBroker:
         """Check one request and make the call. Returns its ticket and the body of the reply."""
         stream = connection.stream
         try:
-            method, target, headers = broker_http.read_request(stream)
+            method, target, headers, padded = broker_http.read_request(stream)
         except TimeoutError:
             raise self.budget.late() from None
         except broker_http.TooLarge:
@@ -1019,7 +1019,7 @@ class LiveBroker:
         except (OSError, ValueError):
             self._refuse("malformed_headers", 400)
         connection.command = method
-        forward = self._check_head(method, target, headers, facts)
+        forward = self._check_head(method, target, headers, facts, "host" in padded)
         try:
             size = broker_http.body_length(headers)
         except ValueError:
@@ -1049,11 +1049,14 @@ class LiveBroker:
             size, limit, facts["call_id"], self._broker, connection.deadline)
         return ticket, self._call(ticket, facts, target, forward, body)
 
-    def _check_head(self, method, target, headers, facts):
-        """Apply the policy to everything but the body. Returns the headers to forward."""
+    def _check_head(self, method, target, headers, facts, host_padded):
+        """Apply the policy to everything but the body. Returns the headers to forward.
+
+        host_padded says that white space followed the value of Host.
+        """
         route = self._route
         hosts = headers.get("host", [])
-        if self._box_port is not None and hosts == [*self._hosts]:
+        if self._box_port is not None and hosts == [*self._hosts] and not host_padded:
             # This exact name of the broker stands for the provider. The policy knows no other.
             hosts, authority = [route.host], (route.host, route.port)
             headers = dict(headers, host=hosts)

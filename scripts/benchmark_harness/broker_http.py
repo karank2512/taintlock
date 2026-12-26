@@ -108,29 +108,38 @@ class Stream:
 
 
 def _parse_head(head):
-    """Split a head into its first line and a map of lower-case names to value lists."""
+    """Split a head into its first line and a map of lower-case names to value lists.
+
+    The values have no white space around them. The third result is the set of names with a value
+    that had some at its end, for a caller that needs the exact text.
+    """
     lines = head.split(b"\r\n")
     if len(lines) > MAX_FIELDS + 1 or any(_CONTROL.search(line) for line in lines[1:]):
         raise Malformed
-    fields = {}
+    fields, padded = {}, set()
     for line in lines[1:]:
         # A folded line starts with white space, so it has no valid name either.
         name, colon, value = line.partition(b":")
         if not colon or not _FIELD_NAME.fullmatch(name):
             raise Malformed
-        fields.setdefault(name.decode("ascii").lower(), []).append(
-            value.strip(b" \t").decode("latin-1"))
-    return lines[0], fields
+        name = name.decode("ascii").lower()
+        fields.setdefault(name, []).append(value.strip(b" \t").decode("latin-1"))
+        if value.endswith((b" ", b"\t")):
+            padded.add(name)
+    return lines[0], fields, padded
 
 
 def read_request(stream):
-    """Read a request head. Returns the method, the raw target and the headers."""
+    """Read a request head.
+
+    Returns the method, the raw target, the headers and the names of those that end in white space.
+    """
     line, _, rest = stream.until(b"\r\n\r\n", MAX_HEAD).partition(b"\r\n")
     match = _REQUEST_LINE.fullmatch(line)
     if not match:
         raise BadRequestLine
-    headers = _parse_head(b"\r\n" + rest)[1] if rest else {}
-    return match.group(1).decode("ascii"), match.group(2).decode("ascii"), headers
+    _, headers, padded = _parse_head(b"\r\n" + rest) if rest else (b"", {}, set())
+    return match.group(1).decode("ascii"), match.group(2).decode("ascii"), headers, padded
 
 
 def body_length(headers):
@@ -146,7 +155,7 @@ def read_response(stream, limit, content_type=None):
 
     content_type is a pattern that the one Content-Type of a 200 reply has to match.
     """
-    line, fields = _parse_head(stream.until(b"\r\n\r\n", MAX_HEAD))
+    line, fields, _ = _parse_head(stream.until(b"\r\n\r\n", MAX_HEAD))
     match = _STATUS_LINE.fullmatch(line)
     if not match:
         raise Malformed

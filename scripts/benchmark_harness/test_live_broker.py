@@ -803,6 +803,43 @@ class RequestPolicyTests(BrokerCase):
         self.refused(plain, 403, "policy", "host_not_allowed", headers={"Host": name})
         self.assertNotIn("box_port", plain.ledger.entries()[0]["fields"])
 
+    def test_white_space_after_the_host_of_a_box_is_refused(self):
+        name = b"127.0.0.1:%d" % common.PORT_PROXY
+
+        def answer(broker, line):
+            """Send one valid request with these bytes as its Host line."""
+            body = body_for(broker.vendor)
+            return self.raw(broker, b"POST %s HTTP/1.1\r\n%s\r\nContent-Length: %d\r\n\r\n%s" % (
+                PATHS[broker.vendor].encode(), line, len(body), body))
+
+        upstream = self.upstream()
+        broker = self.broker(upstream, box_port=common.PORT_PROXY)
+        after = (b" ", b"\t", b"  ", b"\t\t", b" \t", b"\t ")
+        for end in after:
+            for before in (b"", b" ", b"\t"):
+                with self.subTest(before=before, end=end):
+                    reply = answer(broker, b"Host:" + before + name + end)
+                    self.assertTrue(reply.startswith(b"HTTP/1.1 403 "), reply)
+                    self.assertTrue(reply.endswith(b"\r\n\r\n" + common.canonical({"error": {
+                        "type": "policy", "reason": "host_not_allowed"}}).encode()), reply)
+        seen = self.counts(broker)
+        self.assertEqual((upstream.dials, seen["dial_attempts"], seen["admitted"]), (0, 0, 0))
+        self.assertEqual((seen["budget"]["calls"], seen["budget"]["latched"]), (0, None))
+        self.assertEqual(self.outcomes(broker), {"denied": 3 * len(after)})
+        # White space between the colon and the name says nothing, and neither does its absence.
+        for dials, before in enumerate((b" ", b"", b"\t", b"  "), 1):
+            with self.subTest(before=before):
+                self.assertTrue(answer(broker, b"Host:" + before + name).startswith(
+                    b"HTTP/1.1 200 "))
+                self.assertEqual(upstream.dials, dials)
+        # Under the name of the provider it is ignored, as before.
+        for vendor, host in HOSTS.items():
+            broker = self.broker(self.upstream(vendor=vendor), vendor)
+            for end in (b"", b" ", b"\t"):
+                with self.subTest(vendor=vendor, end=end):
+                    self.assertTrue(answer(broker, b"Host: " + host.encode() + end).startswith(
+                        b"HTTP/1.1 200 "))
+
     def test_a_box_port_is_a_real_port_and_for_claude_only(self):
         upstream = self.upstream()
         for port in (0, -1, 65536, True, False, 18080.0, "18080", b"18080", (18080,)):
