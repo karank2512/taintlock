@@ -664,6 +664,8 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(verdict(method="GET"), "method_not_allowed")
             self.assertEqual(verdict(path="/v1/models"), "path_not_allowed")
             self.assertEqual(verdict(query="x=1"), "query_not_allowed")
+            self.assertEqual(verdict(query="beta=true"),
+                             "allowed" if vendor == "claude" else "query_not_allowed")
             self.assertEqual(verdict(scheme="http"), "scheme_not_allowed")
             self.assertEqual(verdict(host="example.invalid"), "host_not_allowed")
             self.assertEqual(verdict(host="github.com"), "blocked_host")

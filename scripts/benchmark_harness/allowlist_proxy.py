@@ -88,7 +88,8 @@ def offline_policy(port=common.PORT_MODEL):
 LIVE_CEILINGS = {
     "claude": Policy(
         "live-ceiling-claude",
-        (Route("api.anthropic.com", 443, "POST", "/v1/messages"),),
+        # The pinned CLI always adds this one query.
+        (Route("api.anthropic.com", 443, "POST", "/v1/messages", ("", "beta=true")),),
         live=True,
     ),
     "codex": Policy(

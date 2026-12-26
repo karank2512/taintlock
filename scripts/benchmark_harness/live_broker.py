@@ -736,11 +736,15 @@ class LiveBroker:
     caps is a BudgetCaps, or a Budget that several brokers share. Without unix_path the
     worker side listens on a loopback TCP port, which is for tests with fake keys only.
     environment is checked in addition to the one of this process, never instead of it.
+
+    box_port is the loopback port under which a boxed claude CLI reaches this broker. The CLI
+    names that address in Host, so with box_port exactly this Host is accepted and no other.
+    What goes upstream names the provider either way.
     """
 
     def __init__(self, vendor, secret, caps, ca_file, ledger, unix_path=None,
                  local_tls_upstream=None, broker_authorization=None, environment=None,
-                 allowed_models=None):
+                 allowed_models=None, box_port=None):
         # First, so a locked broker reads no file and opens no socket. A matching
         # authorization is necessary for live mode but does not unlock it.
         self._upstream = require_loopback_target(local_tls_upstream)
@@ -750,7 +754,19 @@ class LiveBroker:
         self.policy = gateway.LIVE_CEILINGS[vendor]
         if broker_authorization not in (None, self.policy.sha256()):
             raise HarnessRefusal("broker_authorization_mismatch")
-        self._route = self.policy.routes[0]
+        self._route = route = self.policy.routes[0]
+        # The literal values a worker may send as Host.
+        self._hosts = (route.host, "%s:%d" % (route.host, route.port))
+        self._box_port = box_port
+        if box_port is not None:
+            if vendor != "claude":
+                raise HarnessRefusal("box_port_not_supported")
+            if type(box_port) is not int or not 0 < box_port < 65536:
+                raise HarnessRefusal("box_port_invalid")
+            self._hosts = ("%s:%d" % (LOOPBACK, box_port),)
+        # The literal targets: the path alone or with a listed query.
+        self._targets = tuple(
+            route.path + ("?" + query if query else "") for query in route.queries)
         self._environment = {} if environment is None else environment
         self._require_clean_environment()
         if type(secret) is not BrokerSecret:
@@ -779,7 +795,8 @@ class LiveBroker:
             self._record("broker_start", {}, policy_sha256=self.policy.sha256(),
                          caps=dataclasses.asdict(self.budget.caps),
                          shared_budget=self._shares_budget, allowed_models=self._models,
-                         live_mode_unlocked=LIVE_MODE_UNLOCKED)
+                         live_mode_unlocked=LIVE_MODE_UNLOCKED,
+                         **({} if box_port is None else {"box_port": box_port}))
         except _AuditFailed:
             raise HarnessRefusal("audit_write_failed") from None
         self._service = common.Service(
@@ -1014,13 +1031,20 @@ class LiveBroker:
             self._refuse(refusal.codes[0])
         ticket = self.budget.reserve(
             size, limit, facts["call_id"], self._broker, connection.deadline)
-        return ticket, self._call(ticket, facts, forward, body)
+        return ticket, self._call(ticket, facts, target, forward, body)
 
     def _check_head(self, method, target, headers, facts):
         """Apply the policy to everything but the body. Returns the headers to forward."""
         route = self._route
         hosts = headers.get("host", [])
-        authority = gateway.split_authority(hosts[0], route.port) if len(hosts) == 1 else None
+        if self._box_port is not None and hosts == [*self._hosts]:
+            # This exact name of the broker stands for the provider. The policy knows no other.
+            hosts, authority = [route.host], (route.host, route.port)
+            headers = dict(headers, host=hosts)
+            literal = True
+        else:
+            authority = gateway.split_authority(hosts[0], route.port) if len(hosts) == 1 else None
+            literal = len(hosts) == 1 and hosts[0] in self._hosts
         path, _, query = target.partition("?")
         # The worker chooses these strings, so only expected ones are written down.
         facts.update(
@@ -1038,9 +1062,9 @@ class LiveBroker:
             self.policy, method, "https", authority, path, query, headers)
         if not verdict.allowed:
             self._refuse(verdict.reason)
-        if target != route.path:
+        if target not in self._targets:
             self._refuse("query_not_allowed")
-        if hosts[0] not in (route.host, "%s:%d" % (route.host, route.port)):
+        if not literal:
             self._refuse("host_not_literal")
         return self._forward_headers(headers)
 
@@ -1081,14 +1105,14 @@ class LiveBroker:
 
     # ---- upstream side ----
 
-    def _call(self, ticket, facts, forward, body):
+    def _call(self, ticket, facts, target, forward, body):
         """One upstream call for one ticket. Every way out ends the ticket exactly once."""
         try:
             self._count("admitted")
             self._record("broker_allow", facts, reserved_input_tokens=ticket.input_tokens,
                          reserved_output_tokens=ticket.output_tokens)
             try:
-                status, data = self._exchange(ticket, forward, body)
+                status, data = self._exchange(ticket, target, forward, body)
             except _Refused as refusal:
                 # From begin_dial() or begin_send(), so the worker's request never went out.
                 refusal.outcome = "cancelled"
@@ -1157,10 +1181,10 @@ class LiveBroker:
             raw.close()
             raise
 
-    def _exchange(self, ticket, forward, body):
+    def _exchange(self, ticket, target, forward, body):
         """Send one request. Returns the status, and the body of a 200 reply."""
         with self._connect(ticket) as tls:
-            head = ["%s %s HTTP/1.1" % (self._route.method, self._route.path),
+            head = ["%s %s HTTP/1.1" % (self._route.method, target),
                     "Host: " + self._route.host,
                     "Content-Length: %d" % len(body),
                     "Accept-Encoding: identity", "Connection: close"]

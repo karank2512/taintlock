@@ -643,8 +643,12 @@ class RequestPolicyTests(BrokerCase):
                 path.replace("/v1/", "/v1%2f"), path.replace("/v1/", "/v1%2F"),
                 path.upper(), path + ";a", path + "#a", "/worker-chosen")]
             cases += [
-                ("query_not_allowed", dict(target=path + "?beta=true")),
-                ("query_not_allowed", dict(target=path + "?worker-chosen=1")),
+                *(("query_not_allowed", dict(target=path + "?" + query)) for query in (
+                    "worker-chosen=1", "beta=false", "beta=True", "beta", "beta=true&", "BETA=true",
+                    "beta=true&beta=true", "beta=true&worker-chosen=1", "beta%3Dtrue", "?beta=true",
+                    "beta=true#a")),
+                *([("query_not_allowed", dict(target=path + "?beta=true"))]
+                  if vendor == "codex" else []),
                 ("connect_tunnel", dict(method="CONNECT", target=host + ":443")),
                 ("connect_tunnel", dict(method="CONNECT", target="blocked.invalid:443")),
                 ("query_not_allowed", dict(target=path + "?")),
@@ -675,6 +679,79 @@ class RequestPolicyTests(BrokerCase):
         for vendor, host in HOSTS.items():
             broker = self.broker(self.upstream(vendor=vendor), vendor)
             self.assertEqual(self.call(broker, headers={"Host": host + ":443"})[0], 200)
+
+    def test_the_query_of_the_cli_goes_upstream_as_it_is(self):
+        upstream = self.upstream()
+        broker = self.broker(upstream)
+        for target in ("/v1/messages", "/v1/messages?beta=true"):
+            self.assertEqual(self.call(broker, target=target)[0], 200)
+            self.assertEqual(upstream.requests[-1][0], "POST %s HTTP/1.1" % target)
+
+    def test_a_box_port_replaces_the_accepted_host(self):
+        port = common.PORT_PROXY
+        name = "127.0.0.1:%d" % port
+        upstream = self.upstream()
+        broker = self.broker(upstream, box_port=port)
+        cases = [
+            *(("host_not_allowed", host) for host in (
+                "127.0.0.1", "127.0.0.1:%d" % common.PORT_MODEL, "127.0.0.1:443", "127.0.0.1:80",
+                "127.0.0.1.:%d" % port, "localhost:%d" % port,
+                "LOCALHOST:%d" % port, "localhost", "127.1:%d" % port, "127.0.0.2:%d" % port,
+                "0.0.0.0:%d" % port, "127.000.000.001:%d" % port, "2130706433:%d" % port,
+                "api.anthropic.com:%d" % port, "blocked.invalid:%d" % port, "api.openai.com")),
+            *(("bad_authority", host) for host in (
+                "", "127.0.0.1:", name + ".", name + ":443", "127.0.0.1:0%d" % port,
+                "[::1]:%d" % port, "[::ffff:127.0.0.1]:%d" % port, "http://" + name, "a@" + name,
+                name + ", " + name, name + "/", "127.0.0.1 :%d" % port)),
+            *(("host_not_literal", host) for host in (
+                "api.anthropic.com", "api.anthropic.com:443", "API.anthropic.com")),
+        ]
+        for reason, host in cases:
+            with self.subTest(host=host):
+                self.refused(broker, 403, "policy", reason, headers={"Host": host})
+        body = body_for("claude")
+        for double in (name, "api.anthropic.com"):
+            message = self.head(broker, "Host: " + double, length=len(body)) + body
+            self.assertIn(b"bad_authority", self.raw(broker, message))
+        self.assertIn(b"bad_authority", self.raw(
+            broker, b"POST /v1/messages HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"))
+        self.assertEqual(upstream.dials, 0)
+        # The rest of the policy is the same under this name.
+        for reason, options in (
+            ("path_not_allowed", {"target": "/v1/models"}),
+            ("method_not_allowed", {"method": "GET"}),
+            ("query_not_allowed", {"target": "/v1/messages?a=1"}),
+            ("connect_tunnel", {"method": "CONNECT", "target": name}),
+            ("target_form_refused", {"target": "http://%s/v1/messages" % name}),
+        ):
+            self.refused(broker, 403, "policy", reason, headers={"Host": name}, **options)
+        self.assertEqual(self.call(broker, headers={"Host": name})[0], 200)
+        self.assertEqual([v for k, v in upstream.requests[0][1] if k.lower() == "host"],
+                         ["api.anthropic.com"])
+        self.assertEqual(upstream.names, ["api.anthropic.com"])
+        entries = self.assert_ledger_is_clean(broker, "127.0.0.2", "blocked.invalid")
+        self.assertEqual(entries[0]["fields"]["box_port"], port)
+        self.assertEqual({e["fields"]["host"] for e in entries[1:-2]},
+                         {"other", "api.anthropic.com"})
+        # The name of the box is accepted only by a broker that was told its port.
+        plain = self.broker(self.upstream())
+        self.refused(plain, 403, "policy", "host_not_allowed", headers={"Host": name})
+        self.assertNotIn("box_port", plain.ledger.entries()[0]["fields"])
+
+    def test_a_box_port_is_a_real_port_and_for_claude_only(self):
+        upstream = self.upstream()
+        for port in (0, -1, 65536, True, False, 18080.0, "18080", b"18080", (18080,)):
+            self.assertEqual(codes_of(self.broker, upstream, box_port=port), ["box_port_invalid"])
+        for port in (1, 65535):
+            broker = self.broker(upstream, box_port=port)
+            self.assertEqual(
+                self.call(broker, headers={"Host": "127.0.0.1:%d" % port})[0], 200)
+            if port == 1:
+                self.refused(broker, 403, "policy", "host_not_allowed",
+                             headers={"Host": "127.0.0.1:00001"})
+        for port in (common.PORT_PROXY, 0, "x"):
+            self.assertEqual(codes_of(self.broker, upstream, "codex", box_port=port),
+                             ["box_port_not_supported"])
 
     def test_headers(self):
         cases = [
