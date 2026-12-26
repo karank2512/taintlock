@@ -270,9 +270,10 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
   checked as a whole. Until then the worker gets nothing, so the CLI shows no progress, and a long reply
   has to fit the request timeout. A good stream is delivered byte for byte. It must be plain
   server-sent events with one JSON object each, in this order: one `message_start`, blocks that
-  start and end one after the other, at least one `message_delta`, one final `message_stop`. `ping` and
-  comments may stand between them. Blocks hold text, thinking or a call of a local tool. An `error`
-  event, an unknown event or block, a missing end and anything after it are refused.
+  start and end one after the other, at least one `message_delta`, one `message_stop`. Blocks hold
+  text, thinking or a call of a local tool. An `error` event, an unknown event or block and a missing
+  `message_stop` are refused. So is any event after `message_stop`, except for `ping`: blank lines and
+  comments between events and `ping` events are ignored everywhere, also after `message_stop`.
 * **Tool input in a stream.** The block of a call must start with an `input` object. If no
   `input_json_delta` follows, that object is the input. If one does, the joined pieces must be exactly
   one JSON object, without repeated keys or non-finite numbers, and the `input` at the start must be
@@ -369,8 +370,10 @@ Limits:
 * After a refusal the CLI asks again, at last for the model `claude-opus-5`, which is not in the default
   list. All of that is refused too, but the message it prints can name that last refusal. The ledger has
   the first one.
-* The checks of a stream are strict on purpose. An event, block or beta that the provider adds later
-  ends the session until somebody has looked at it.
+* The checks are strict on purpose, until somebody has looked at what is new. An event or block that
+  the provider adds later makes the broker refuse the stream. That latches the budget and ends the
+  session. A beta that a later CLI names is denied before anything is reserved. That request never goes
+  out, but the budget stays open for others.
 * The broker runs as the same user as the worker. See "Not enforced".
 
 ## The scanner
