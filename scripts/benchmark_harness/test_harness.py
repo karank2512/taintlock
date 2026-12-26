@@ -2164,6 +2164,28 @@ class ScannerTests(unittest.TestCase):
                         self.assert_quarantined("drawing_in_text", name, body)
                         self.assert_quarantined(
                             "drawing_in_text", name + ".zip", self.zip([(name, body)]))
+        # Complete pictures as whole decoded JSON/TOML scalar strings, with or without leading newline.
+        whole_pictures = (
+            "P4\n8 8\n<BZZB~B<",
+            "P4 8 8\n<BZZB~B<",
+            "P4\n2 2\nAB",
+            "P1\n1 1\n0\n",
+            "P1\n2 1\n10\n",
+            "P2\n1 1\n255\n127\n",
+            "P3\n1 1\n255\n255 0 0\n",
+        )
+        for pic in whole_pictures:
+            for prefix in ("", "\n"):
+                value = prefix + pic
+                escaped = value.replace("\\", "\\\\").replace("\n", "\\n")
+                for name, body in (
+                    ("a.json", json.dumps({"note": value})),
+                    ("a.toml", 'note = "%s"\n' % escaped),
+                ):
+                    with self.subTest(pic=pic, prefix=prefix, name=name):
+                        self.assert_quarantined("drawing_in_text", name, body)
+                        self.assert_quarantined(
+                            "drawing_in_text", name + ".zip", self.zip([(name, body)]))
 
     def test_prose_and_tables_are_not_taken_for_pictures(self):
         text = (

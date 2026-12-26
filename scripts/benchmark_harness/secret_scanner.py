@@ -448,15 +448,22 @@ class Scanner:
     def _scan_parsed(self, label, documents, kind, parse):
         """Judge the values a reader of the file gets, besides the text it is written in."""
         lines = []
+        strings = []
         for document in documents:
             try:
                 value = parse(document)
-                _flatten(value, "value", lines)
+                _flatten(value, "value", lines, strings)
                 if holds_secret(value):
                     self._add(label, REJECT, "secret_assignment", kind)
             except (ValueError, RecursionError):
                 self._add(label, REJECT, "malformed_" + kind)
                 return
+        for text in strings:
+            trimmed = text.lstrip()
+            if netpbm_in(trimmed, smallest=1) == 0 or any(
+                pattern.search(trimmed) for pattern in _DRAWN.values()
+            ):
+                self._add(label, QUARANTINE, "drawing_in_text", kind)
         self._scan_text(label, "\n".join(lines), kind)
 
     # Text -----------------------------------------------------------------
@@ -766,14 +773,16 @@ def _strict_json(document):
     return json.loads(document, object_pairs_hook=_pairs, parse_constant=refuse)
 
 
-def _flatten(value, key, lines):
+def _flatten(value, key, lines, strings=None):
     if isinstance(value, dict):
         for name, child in value.items():
-            _flatten(child, name, lines)
+            _flatten(child, name, lines, strings)
     elif isinstance(value, list):
         for child in value:
-            _flatten(child, key, lines)
+            _flatten(child, key, lines, strings)
     else:
+        if strings is not None and isinstance(value, str):
+            strings.append(value)
         lines.append("%s: %s" % (key, value))
 
 
