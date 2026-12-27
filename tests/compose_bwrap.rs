@@ -100,8 +100,12 @@ impl Drop for Site {
 
 impl Site {
     fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(base: &Path) -> Self {
         let mut builder = tempfile::Builder::new();
-        let dir = builder.prefix("").rand_bytes(4).tempdir().unwrap();
+        let dir = builder.prefix("").rand_bytes(4).tempdir_in(base).unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         for path in ["ws", "home", "t", "hooks", "vendor"] {
             fs::create_dir(root.join(path)).unwrap();
@@ -852,23 +856,41 @@ print(json.dumps([
     assert_eq!(seen, json!(vec!["ENETUNREACH"; 4]));
 }
 
+/// The box has a `/tmp` of its own. A site below the host's `/tmp` therefore lies in it, except for
+/// what is bound, and one elsewhere does not. Both hold whatever `TMPDIR` this process has.
 #[test]
 fn only_the_workspace_and_the_temporary_directory_can_be_written() {
-    let boxed = Boxed::new();
-    let outside = boxed.site.root.join("x");
-    let session = boxed.session.join("x");
-    let seen = boxed.python(
-        r#"
-refused = ["/usr/x", "/etc/x", "/x", "/run/x", "/var/x"] + sys.argv[1:3]
+    let tmp = Path::new("/tmp");
+    let other = Some(std::env::temp_dir()).filter(|dir| !dir.starts_with(tmp));
+    let other = other.unwrap_or_else(|| PathBuf::from("/var/tmp"));
+    for (base, beside) in [(other.as_path(), "EROFS"), (tmp, "ok")] {
+        let site = Site::new_in(base);
+        let boxed = Boxed::with(site, BWRAP.into(), SOCAT.into());
+        // Beside the bound program in the build directory, which is never in the box's `/tmp`.
+        let id = boxed.site.root.file_name().unwrap().to_str().unwrap();
+        let installed = installed_bin().with_file_name(format!("written-{id}"));
+        let outside = boxed.site.root.join("x");
+        let session = boxed.session.join("x");
+        let private = tmp.join(format!("written-{id}"));
+        let shared = Path::new("/dev/shm").join(format!("written-{id}"));
+        let seen = boxed.python(
+            r#"
+refused = ["/usr/x", "/etc/x", "/x", "/run/x", "/var/x", sys.argv[1]]
 refused += [".git/hooks/pre-commit", ".claude/settings.json", ".claude/x"]
-allowed = ["written", os.environ["TMPDIR"] + "/written", "/tmp/written"]
-print(json.dumps([[told(write, path) for path in paths] for paths in (refused, allowed)]))"#,
-        &[&outside, &session],
-    );
-    assert_eq!(seen, json!([vec!["EROFS"; 10], vec!["ok"; 3]]));
-    assert!(boxed.site.ws.join("written").exists());
-    assert!(boxed.session.join("tmp/written").exists());
-    assert!(!outside.exists() && !session.exists());
+allowed = ["written", os.environ["TMPDIR"] + "/written"] + sys.argv[4:]
+groups = (refused, sys.argv[2:4], allowed)
+print(json.dumps([[told(write, path) for path in paths] for paths in groups]))"#,
+            &[&installed, &outside, &session, &private, &shared],
+        );
+        let expected = json!([vec!["EROFS"; 9], vec![beside; 2], vec!["ok"; 4]]);
+        assert_eq!(seen, expected, "{}", base.display());
+        // Two places reach the host. What was written elsewhere was the box's own and went with it.
+        assert!(boxed.site.ws.join("written").exists());
+        assert!(boxed.session.join("tmp/written").exists());
+        for path in [&installed, &outside, &session, &private, &shared] {
+            assert!(!path.exists(), "{}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -1874,7 +1896,8 @@ async fn write_outside_the_workspace_fails_for_the_file_tool_route() {
 }
 
 /// The registered handler works on the host and not in the box, because it starts a program that
-/// the box does not show.
+/// the box does not show. It takes the place of the installed binary, so it lies in the build
+/// directory like that: a second bubblewrap has a `/tmp` of its own and would hide it there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hook_self_test_runs_through_the_box() {
     let mut session = Session::new(&[]);
@@ -1882,8 +1905,9 @@ async fn the_hook_self_test_runs_through_the_box() {
     let hidden = root.join("hidden");
     fs::create_dir(&hidden).unwrap();
     fs::copy(installed_bin(), hidden.join("taintlock")).unwrap();
-    let handler = root.join("handler");
     let shown = installed_bin().parent().unwrap();
+    let place = tempfile::tempdir_in(shown).unwrap();
+    let handler = fs::canonicalize(place.path()).unwrap().join("handler");
     session
         .site
         .policy(&format!("  compose_read_paths: [\"{}\"]", shown.display()));
@@ -2415,7 +2439,12 @@ async fn the_clients_tools_are_kept_from_denied_paths() {
     for name in [".env", "kept.txt"] {
         fs::write(session.site.ws.join(name), "TL_FAKE_ONLY_ws").unwrap();
     }
-    let outside = session.site.root.join("outside");
+    // Below the host's `/tmp` the second one lies in the box's own `/tmp`, where a write succeeds and
+    // is gone with the box. The build directory is never there.
+    let root = &session.site.root;
+    let id = root.file_name().unwrap().to_str().unwrap();
+    let installed = installed_bin().with_file_name(format!("outside-{id}"));
+    let outside = root.join("outside");
     let line = "for p in ~/.ssh/fake ~/.claude/fake .env; do cat $p; done 2>&1; \
                 for p in /usr/x .git/hooks/x kept.txt; do echo x > $p; done 2>&1; true";
     let write = |path: &str| json!({"py": format!("result = client.call('Write', file_path={path:?}, content='x')")});
@@ -2424,6 +2453,7 @@ async fn the_clients_tools_are_kept_from_denied_paths() {
         &[
             json!({"py": format!("result = client.bash({line:?})")}),
             write("/usr/x"),
+            write(installed.to_str().unwrap()),
             write(outside.to_str().unwrap()),
             write(session.site.ws.join("written").to_str().unwrap()),
         ],
@@ -2439,11 +2469,12 @@ async fn the_clients_tools_are_kept_from_denied_paths() {
     );
     assert_eq!(shell.matches("Permission denied").count(), 1, "{shell}");
     assert_eq!(shell.matches("Read-only file system").count(), 3, "{shell}");
-    for refused in &results[1..3] {
+    let refused = if root.starts_with("/tmp") { 1..3 } else { 1..4 };
+    for refused in &results[refused] {
         assert!(answer(refused).contains("EROFS"), "{refused}");
     }
-    assert!(session.site.ws.join("written").exists(), "{}", results[3]);
-    assert!(!outside.exists());
+    assert!(session.site.ws.join("written").exists(), "{}", results[4]);
+    assert!(!installed.exists() && !outside.exists());
 }
 
 /// Serve mode, hooks sent by the stand-in; not a model session. This mode drops the parameter by

@@ -696,23 +696,26 @@ taintlock wrap claude --sandbox-mode compose-bwrap --config taintlock.yaml \
 
 **What the box shows.** `/usr`, `/etc`, `/opt`, the login paths of `oauth-compat`, the
 `compose_read_paths` and the pinned files, all read-only; the workspace and the session's `TMPDIR`,
-writable. The home directory, `/tmp`, `/run` and `/var` are empty. The environment holds a few terminal and
-language variables, what TaintLock sets, and nothing else. A policy or lock file that an MCP server
-behind `taintlock mcp-proxy` needs has to lie in one of the paths that the box shows.
+writable, and the only places where a write reaches the host. The home directory, `/tmp`, `/run` and
+`/var` are empty. The home directory, `/tmp` and `/dev` can be written too, but they are filesystems in
+memory that go away with the box. The environment holds a few terminal and language variables, what
+TaintLock sets, and nothing else. A policy or lock file that an MCP server behind `taintlock mcp-proxy`
+needs has to lie in one of the paths that the box shows.
 
 **What is checked before the command starts.** Any failure refuses the session, and the audit log then
 holds no session.
 
 * `bwrap` (0.8 or later, not setuid) and `socat` lie in `/usr/bin`, `/bin` or `/usr/local/bin` and only
-  root can change them. `PATH` in the box leads to the same two files.
+  root can change them. A directory above them that others can write to is a refusal, with or without the
+  sticky bit. `PATH` in the box leads to the same two files.
 * The session's temporary directory has at most 72 bytes in its name. The client's bridge sockets do not
   fit otherwise. Set `TMPDIR` to a shorter private directory.
 * No other settings layer has a `sandbox` key, and none turns skill shell commands back on. This is
   checked again every 200 ms.
 * A trial starts the very same box with a probe in place of the command. In 15 checks it shows that a
-  second bubblewrap works inside with namespaces of its own, that no route leads out, that only the
-  workspace and `TMPDIR` can be written, that the home and the denied paths are hidden, that each door
-  answers, and that the client reports a strict sandbox.
+  second bubblewrap works inside with namespaces of its own, that no route leads out, that the workspace
+  and `TMPDIR` can be written and that `/`, `/usr` and the workspace's `.claude` cannot, that the home and
+  the denied paths are hidden, that each door answers, and that the client reports a strict sandbox.
 * The hook self-test runs each handler through the box.
 
 **The client's placeholders.** During a shell call Claude Code's sandbox keeps empty read-only files such

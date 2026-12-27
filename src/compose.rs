@@ -239,19 +239,20 @@ pub struct ComposeTools {
 impl ComposeTools {
     /// Find both, and refuse one that anybody but root could have replaced.
     pub fn locate() -> Result<Self> {
-        Self::locate_in(&TOOL_DIRS, 0)
+        Self::locate_in(&TOOL_DIRS, 0, Path::new("/"))
     }
 
-    /// `locate` in other directories, for files of `owner`.
+    /// `locate` in other directories, for files of `owner`. Directories above `top` are not checked,
+    /// because a test cannot choose who may write to those.
     #[doc(hidden)]
-    pub fn locate_in(dirs: &[impl AsRef<Path>], owner: u32) -> Result<Self> {
+    pub fn locate_in(dirs: &[impl AsRef<Path>], owner: u32, top: &Path) -> Result<Self> {
         let find = |name: &str| {
             let mut candidates = dirs.iter().map(|dir| dir.as_ref().join(name));
             let found = candidates.find(|path| path.is_file());
             fs::canonicalize(found?).ok()
         };
         let bwrap = find("bwrap").ok_or_else(|| missing("bubblewrap (bwrap)"))?;
-        check_tool(&bwrap, "bwrap", owner)?;
+        check_tool(&bwrap, "bwrap", owner, top)?;
         if mode_of(&bwrap) & 0o4000 != 0 {
             return Err(refuse("a setuid bubblewrap is not supported"));
         }
@@ -263,7 +264,7 @@ impl ComposeTools {
             path: bwrap,
         };
         let socat = find("socat").ok_or_else(|| missing("socat"))?;
-        check_tool(&socat, "socat", owner)?;
+        check_tool(&socat, "socat", owner, top)?;
         let socat = PinnedTool {
             version: socat_version(&socat).ok_or_else(|| refuse("socat does not run"))?,
             sha256: digest_of(&socat)?,
@@ -313,20 +314,20 @@ fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).map_or(0, |meta| meta.mode())
 }
 
-/// A program that belongs to `owner`, in directories of root or `owner`, and that nobody else can
-/// change.
-fn check_tool(path: &Path, name: &str, owner: u32) -> Result<()> {
+/// A program that belongs to `owner`, in directories of root or `owner` up to `top`, and that nobody
+/// else can change. A directory that others can write to is refused with the sticky bit too.
+fn check_tool(path: &Path, name: &str, owner: u32, top: &Path) -> Result<()> {
     let ours = |path: &Path, is_dir: bool| {
         fs::symlink_metadata(path).is_ok_and(|meta| {
-            let sticky = is_dir && meta.mode() & 0o1000 != 0;
             meta.is_dir() == is_dir
                 && (meta.uid() == owner || is_dir && meta.uid() == 0)
-                && (meta.mode() & 0o022 == 0 || sticky)
+                && meta.mode() & 0o022 == 0
         })
     };
+    let mut dirs = path.ancestors().skip(1);
     let kept = ours(path, false)
         && mode_of(path) & 0o111 != 0
-        && path.ancestors().skip(1).all(|dir| ours(dir, true));
+        && dirs.all(|dir| !dir.starts_with(top) || ours(dir, true));
     if !kept {
         return Err(refuse(format!(
             "{name} is not a root-owned file that only root can change"
@@ -1970,7 +1971,7 @@ mod tests {
     fn only_a_recent_tool_that_nobody_else_can_change_is_used() {
         let me = nix::unistd::geteuid().as_raw();
         let (_keep, good) = tool_dir("bubblewrap 0.8.0", 0o755);
-        let tools = ComposeTools::locate_in(&[&good], me).unwrap();
+        let tools = ComposeTools::locate_in(&[&good], me, &good).unwrap();
         assert_eq!(tools.bwrap.path, good.join("bwrap"));
         assert_eq!(
             (&*tools.bwrap.version, &*tools.socat.version),
@@ -1979,7 +1980,7 @@ mod tests {
         assert_eq!(tools.bwrap.sha256.len(), 64);
 
         let refused = |dir: &Path, owner: u32, why: &str| {
-            let told = ComposeTools::locate_in(&[dir], owner)
+            let told = ComposeTools::locate_in(&[dir], owner, dir)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -2007,10 +2008,13 @@ mod tests {
             let (_keep, dir) = tool_dir(says, mode);
             refused(&dir, me, why);
         }
-        // Anyone could put another file into this directory.
-        let (_keep, dir) = tool_dir("bubblewrap 0.9.0", 0o755);
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-        refused(&dir, me, not_root);
+        // Anyone could put another file into these directories. The sticky bit does not keep them from
+        // adding one.
+        for mode in [0o777, 0o775, 0o1777] {
+            let (_keep, dir) = tool_dir("bubblewrap 0.9.0", 0o755);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            refused(&dir, me, not_root);
+        }
         let (_keep, dir) = tool_dir("bubblewrap 0.9.0", 0o755);
         fs::remove_file(dir.join("socat")).unwrap();
         refused(
