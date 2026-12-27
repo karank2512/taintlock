@@ -1,7 +1,7 @@
 //! Turn a verified audit log into a redacted trace, one event per record. Nothing is dropped: a
 //! record this version cannot interpret becomes a `gap` or an explicit `evidence_gap`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::audit::{scan_audit_reader, AuditRecord, AuditSurface};
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::{native_read_surface, HookVendor, DENIED_EVENT};
 use crate::pending::HELD_EVENT_TYPE;
 use crate::provenance::SOURCE_READ_EVENT;
 use crate::taint::EVALUATOR_VERSION;
@@ -99,6 +100,12 @@ pub fn import_audit(bytes: &[u8], baseline: &Config) -> Result<Trace> {
         sessions: BTreeMap::new(),
         actions: BTreeMap::new(),
         session_count: 0,
+        refused_calls: records
+            .iter()
+            .filter(|r| r.event_type == DENIED_EVENT)
+            .filter_map(|r| text(&r.details, "event_ref"))
+            .map(str::to_string)
+            .collect(),
     };
     let events: Vec<Event> = records.iter().map(|r| importer.event(r)).collect();
     importer.aliases.set_fresh('c');
@@ -123,6 +130,8 @@ struct Importer {
     sessions: BTreeMap<String, Links>,
     actions: BTreeMap<String, String>,
     session_count: usize,
+    /// Hook calls refused without a policy decision, by their random reference.
+    refused_calls: BTreeSet<String>,
 }
 
 impl Importer {
@@ -274,7 +283,39 @@ impl Importer {
             raised_state,
             session_policy: text(d, "policy_sha256")
                 .map(|h| links.policy_sha256.as_deref() == Some(h)),
+            hook_call: (channel == Channel::VendorHook)
+                .then(|| self.hook_call(r))
+                .flatten(),
         })
+    }
+
+    /// The kind of call a hook announced, if the surface, the vendor and the tool of its record
+    /// all fit together.
+    fn hook_call(&self, r: &AuditRecord) -> Option<HookCall> {
+        let d = &r.details;
+        let tool = text(d, "tool_or_method")?;
+        let (vendor, named) = text(d, "source_identity")?.split_once('/')?;
+        let vendor: HookVendor = closed(&Value::from(vendor))?;
+        let (skill, named) = match named.strip_prefix("skill/") {
+            Some(named) => (true, named),
+            None => (false, named),
+        };
+        let surface = if tool.starts_with("mcp__") {
+            AuditSurface::Mcp
+        } else {
+            native_read_surface(vendor, tool)?
+        };
+        if named != tool || surface != r.surface {
+            return None;
+        }
+        let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
+        match (surface, skill) {
+            (AuditSurface::Shell, _) if refused() => Some(HookCall::RefusedShell),
+            (AuditSurface::Shell, true) => Some(HookCall::SkillShell),
+            (AuditSurface::Shell, false) => Some(HookCall::Shell),
+            (_, true) => None,
+            (_, false) => Some(HookCall::NotShell),
+        }
     }
 
     /// Current logs repeat a recorded read under this name. In older logs it is the read.
@@ -314,6 +355,7 @@ impl Importer {
             origin_status: None,
             raised_state: None,
             session_policy: None,
+            hook_call: None,
         })
     }
 

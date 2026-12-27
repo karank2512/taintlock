@@ -22,7 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from check_redaction import (  # noqa: E402
-    BUNDLE, EVALUATOR, EVENTS, HYPOTHETICAL, SETTING, FormatError, load, need, redaction_problems, report,
+    BUNDLE, EVALUATOR, EVENTS, HOOK_CALLS, HYPOTHETICAL, SETTING, FormatError, load, need, redaction_problems, report,
 )
 
 SCHEMA = 1
@@ -61,7 +61,7 @@ def check_format(bundle):
     status = bundle["comparison"].get("status")
     need(status in ("not_requested", "refused", "compared"), "an unknown comparison status")
     keys = {"not_requested": "status", "refused": "status why", "compared": COMPARISON}[status]
-    check_keys(bundle["comparison"], keys, "the comparison")
+    check_keys(bundle["comparison"], keys, "the comparison", optional=("undetermined_calls",) if status == "compared" else ())
     need((status == "compared") == (bundle["candidate_policy"] is not None), "a candidate policy that was not compared")
     events = bundle["events"]
     need(isinstance(events, list), "no event list")
@@ -74,7 +74,9 @@ def check_format(bundle):
         body = e["event"]
         kind = body.get("type") if isinstance(body, dict) else None
         need(kind in EVENTS, "an unknown event type")
-        check_keys(body, f"type {EVENTS[kind]}", f"a {kind} event")
+        check_keys(body, f"type {EVENTS[kind]}", f"a {kind} event", optional=("hook_call",) if kind == "source" else ())
+        if "hook_call" in body:
+            need(body["channel"] == "vendor_hook" and body["hook_call"] in HOOK_CALLS.split(), "an unknown kind of hooked call")
         if kind == "sink_proposal":
             check_keys(body["recorded"], "verdict rule sink_kind state_seq", "a recorded verdict")
 
@@ -366,6 +368,21 @@ def candidate_reads(session, raises, e, revision):
     return (True if True in found.values() else None if found else False), sorted(found)
 
 
+def newly_refused_shell(bundle, session, body):
+    """Whether only the candidate refuses this call because it is a shell call. None if the export does not say."""
+    policy, start = bundle["baseline_policy"], session.start
+    rules = [p["on_untrusted_read"]["shell_network_write"] for p in (policy, bundle["candidate_policy"])]
+    if rules[0] == "deny" or rules[1] != "deny":
+        return False
+    if start is None or start["event"]["policy_sha256"] != policy["policy_sha256"]:
+        return False
+    # An MCP tool is no shell, and a completion without an announcement was never up for a decision.
+    if body["channel"] != "vendor_hook" or body["server"] is not None or body["basis"] == "orphan_completion":
+        return False
+    kind = body.get("hook_call")
+    return None if kind is None else kind in ("shell", "skill_shell")
+
+
 def verify_comparison(bundle, sessions, baseline):
     """Recompute candidate verdicts, where evidence ends, and every total."""
     c, policy, problems = bundle["comparison"], bundle["candidate_policy"], []
@@ -381,14 +398,23 @@ def verify_comparison(bundle, sessions, baseline):
         if e["event"]["type"] == "taint_mark" and e["event"]["label"] == "untrusted" and e["event"]["source_seq"] is None
     }
     calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
+    undetermined = []
     divergences, statuses, reasons, changes, firm = [], [], [], [], []
     for name, session in sessions.items():
         # Why the recorded events stopped applying: a changed or an unknown decision.
         ended = None
         for e in session.events:
             ref, body = f"evt:{e['seq']}", e["event"]
-            if ref in calls:
-                need(body["type"] == "source" and not ended, "an unrecorded sink call out of place")
+            applies = body["type"] == "source" and not ended
+            # Shell calls are found here. Which MCP calls the candidate gates is taken as given.
+            shell = applies and newly_refused_shell(bundle, session, body)
+            given = applies and ref in calls
+            if (ref in calls) != bool(shell or (given and body["channel"] == "mcp_tool")):
+                problems.append(f"{ref}: an unrecorded sink call is {'out of place' if ref in calls else 'missing'}")
+            if shell is None:
+                ended = "hook_call_not_recorded"
+                undetermined.append((e["seq"], {"event_ref": ref, "session": name, "reason": ended}))
+            elif shell or given:
                 divergences.append((e["seq"], {"event_ref": ref, "session": name, "kind": "unrecorded_sink_call"}))
                 ended = "dependent_on_divergent_path"
             if body["type"] != "sink_proposal":
@@ -433,7 +459,9 @@ def verify_comparison(bundle, sessions, baseline):
                 reasons.append(reason)
                 if reason != "not_a_policy_decision":
                     ended = ended or "dependent_on_unknown_decision"
-    ordered = [d for _, d in sorted(divergences, key=lambda d: d[0])]
+    ordered, unsettled = ([d for _, d in sorted(found, key=lambda d: d[0])] for found in (divergences, undetermined))
+    if not same(c.get("undetermined_calls", []), unsettled):
+        problems.append("the calls that may have been shell calls differ")
     counts = tally(statuses)
     verdicts = {}
     for label, verdict in (("permitted", "allow"), ("review_required", "prompt"), ("refused", "deny")):
@@ -530,6 +558,8 @@ def show(bundle, baseline):
         first = (c["first_divergence"] or {}).get("event_ref", "none")
         n = c["counts"]
         print(f"First divergence: {first} ({HYPOTHETICAL})")
+        for call in c.get("undetermined_calls", []):
+            print(f"UNKNOWN from {call['event_ref']} on in {call['session']}: it may have been a shell call that the candidate refuses")
         print(
             f"Of {c['decisions_total']} decisions: changed {n['changed']}, unchanged {n['unchanged']}, "
             f"hypothetical {n['hypothetical']}, unknown {n['unknown']}"

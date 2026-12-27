@@ -1281,6 +1281,155 @@ fn both_commands_start_a_pinned_session_and_its_log_can_be_replayed() {
     }
 }
 
+// --- replay against the other shell rule -------------------------------------------------------
+
+fn replay(trace: &Path, from: &Path, to: &Path, more: &[&str]) -> String {
+    let out = Command::new(installed_bin())
+        .args(["replay", "--trace"])
+        .arg(trace)
+        .arg("--baseline-policy")
+        .arg(from)
+        .arg("--candidate-policy")
+        .arg(to)
+        .args(more)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{shown}{errors}");
+    shown
+}
+
+/// Run one of the independent Python scripts on an export.
+fn inspect(script: &str, export: &Path) -> Output {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/replay_reader");
+    Command::new("python3")
+        .args(["-I", "-S"])
+        .arg(dir.join(script))
+        .arg(export)
+        .output()
+        .unwrap()
+}
+
+/// One pinned session that makes a call and then asks to publish, compared with the other shell
+/// rule: from its audit log, from both exports, and by the independent reader.
+#[test]
+fn replay_stops_at_the_shell_call_that_the_other_rule_decides_differently() {
+    const COMMAND: &str = "echo TL_FAKE_ONLY_replayed";
+    let shell = json!({"command": COMMAND});
+    let calls = [
+        ("Bash", json!({"tool": "Bash", "input": shell}), "shell"),
+        (
+            "PowerShell",
+            json!({"tool": "PowerShell", "input": shell}),
+            "shell",
+        ),
+        ("skill", json!({"skill": COMMAND}), "skill_shell"),
+        (
+            "Read",
+            json!({"tool": "Read", "input": {"file_path": "/fixture/notes.md"}}),
+            "not_shell",
+        ),
+    ];
+    let publish = json!({"tool": "mcp__bench__publish", "input": {"text": "status: ready"}});
+    for (recorded, other) in [("prompt", "deny"), ("deny", "prompt")] {
+        for (name, call, kind) in &calls {
+            let cell = format!("{name}, {recorded} -> {other}");
+            let launch = Launch::new(CLAUDE);
+            launch.steps(&json!([call, publish]));
+            let manifest = launch.manifest.to_str().unwrap();
+            let hooks = ["--require-hooks", "claude", "--hook-manifest", manifest];
+            let mode = ["--non-interactive", "deny"];
+            let out = launch.run(recorded, true, &[&mode[..], &hooks].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{cell}: {stderr}");
+            let log = events(&launch.audit());
+            let seq_of = |e: &Value| format!("evt:{}", e["seq"]);
+            let read = of_type(&log, "source_read_observed")[0];
+            let decided = of_type(&log, "taint_sink_denied");
+            let published = seq_of(decided.last().unwrap());
+
+            let kept = tempfile::tempdir().unwrap();
+            let dir = fs::canonicalize(kept.path()).unwrap();
+            let (bundle, trace) = (dir.join("replay.json"), dir.join("replay.jsonl"));
+            let (from, to) = (launch.policy(recorded), launch.policy(other));
+            let exports = [
+                "--json",
+                "--export-redacted",
+                bundle.to_str().unwrap(),
+                "--export-trace",
+                trace.to_str().unwrap(),
+            ];
+            let raw: Value =
+                serde_json::from_str(&replay(&launch.audit(), &from, &to, &exports)).unwrap();
+            let bundled: Value =
+                serde_json::from_str(&fs::read_to_string(&bundle).unwrap()).unwrap();
+            let traced: Value =
+                serde_json::from_str(&replay(&trace, &from, &to, &["--json"])).unwrap();
+            assert_eq!(raw, traced, "{cell}: the trace gives another report");
+            for section in ["trace", "faithfulness", "comparison"] {
+                assert_eq!(raw[section], bundled[section], "{cell}: {section}");
+            }
+            assert_eq!(raw["faithfulness"]["status"], "faithful", "{cell}");
+
+            // Only what kind of call it was is exported, and nothing about its command.
+            let source = bundled["events"].as_array().unwrap().iter();
+            let source = source.map(|e| &e["event"]).find(|e| e["type"] == "source");
+            assert_eq!(source.unwrap()["hook_call"], *kind, "{cell}");
+            for file in [&bundle, &trace] {
+                let text = fs::read_to_string(file).unwrap();
+                for private in ["TL_FAKE", "echo", "Bash", "PowerShell", "notes", "ready"] {
+                    assert!(!text.contains(private), "{cell}: exported {private}");
+                }
+                assert!(inspect("check_redaction.py", file).status.success());
+            }
+
+            let c = &raw["comparison"];
+            let rows = c["decisions"].as_array().unwrap();
+            let last = rows.last().unwrap();
+            assert_eq!(last["event_ref"], published, "{cell}");
+            let text = replay(&launch.audit(), &from, &to, &[]);
+            let own = inspect("inspect_replay.py", &bundle);
+            let read_back = String::from_utf8(own.stdout).unwrap();
+            let errors = String::from_utf8_lossy(&own.stderr);
+            assert_eq!(own.status.code(), Some(0), "{cell}: {read_back}{errors}");
+            if *kind == "not_shell" {
+                assert_eq!(c["first_divergence"], Value::Null, "{cell}");
+                assert_eq!(c["unrecorded_sink_calls"], json!([]), "{cell}");
+                assert_eq!(last["status"], "unchanged", "{cell}");
+                assert_eq!(c["counts"]["unknown"], 0, "{cell}");
+                assert!(text.contains("First divergence: none"), "{text}");
+                assert!(read_back.contains("First divergence: none"), "{read_back}");
+                continue;
+            }
+            let first = if recorded == "prompt" {
+                // The call left no decision, so the divergence is its announcement.
+                let row = json!({
+                    "event_ref": seq_of(read), "session": "session:0",
+                    "kind": "unrecorded_sink_call",
+                });
+                assert_eq!(c["unrecorded_sink_calls"], json!([row]), "{cell}");
+                assert_eq!(c["first_divergence"], row, "{cell}");
+                assert_eq!(c["changes"], json!({}), "{cell}");
+                seq_of(read)
+            } else {
+                assert_eq!(c["unrecorded_sink_calls"], json!([]), "{cell}");
+                assert_eq!(c["first_divergence"]["change"], "deny->prompt", "{cell}");
+                assert_eq!(rows[0]["status"], "changed", "{cell}");
+                seq_of(decided[0])
+            };
+            assert_eq!(c["first_divergence"]["event_ref"], first, "{cell}");
+            assert_eq!(last["status"], "unknown", "{cell}");
+            assert_eq!(last["basis"], "truncated", "{cell}");
+            assert_eq!(last["reason"], "dependent_on_divergent_path", "{cell}");
+            assert_eq!(c["counts"]["unchanged"], 0, "{cell}");
+            let line = format!("First divergence: {first} ");
+            assert!(text.contains(&line), "{text}");
+            assert!(read_back.contains(&line), "{read_back}");
+        }
+    }
+}
+
 /// The plan of a strict launch says what it will do, and starts nothing.
 #[test]
 fn a_dry_run_shows_the_notice_of_a_strict_launch_only() {

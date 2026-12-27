@@ -68,6 +68,17 @@ closed_set!(Basis {
     ConservativePretool,
     OrphanCompletion,
 });
+closed_set!(
+    /// What kind of call a hook announced. The command, and whether it ran, are never part of it.
+    HookCall {
+        Shell,
+        /// A shell command in the text of a skill.
+        SkillShell,
+        /// A shell call the supervisor refused for a reason that no policy setting changes.
+        RefusedShell,
+        NotShell,
+    }
+);
 closed_set!(OriginStatus {
     Matched,
     Missing,
@@ -124,6 +135,7 @@ closed_set!(
         CandidateInputNotRecorded,
         DependentOnDivergentPath,
         DependentOnUnknownDecision,
+        HookCallNotRecorded,
     }
 );
 
@@ -153,6 +165,9 @@ impl Reason {
                 "follows a changed decision, so the recorded events may not have happened"
             }
             Self::DependentOnUnknownDecision => "follows a decision whose result is unknown",
+            Self::HookCallNotRecorded => {
+                "a hooked call may have been a shell call, which the candidate refuses; the trace does not say"
+            }
         }
     }
 }
@@ -253,6 +268,26 @@ pub struct Source {
     pub raised_state: Option<bool>,
     /// Whether the component that classified the read used the session's policy.
     pub session_policy: Option<bool>,
+    /// Only for a call that a hook announced. Traces exported before this field existed lack it,
+    /// and so do records that do not settle it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_call: Option<HookCall>,
+}
+
+impl Source {
+    /// Whether this is a shell call that nothing but the shell rule of a policy could refuse.
+    /// `None` if the trace does not say.
+    pub fn is_open_shell_call(&self) -> Option<bool> {
+        // A completion without an announcement was never up for a decision.
+        if self.channel != Channel::VendorHook
+            || self.server.is_some()
+            || self.basis == Some(Basis::OrphanCompletion)
+        {
+            return Some(false);
+        }
+        let kind = self.hook_call?;
+        Some(matches!(kind, HookCall::Shell | HookCall::SkillShell))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +592,7 @@ impl Trace {
                         && alias(&s.tool, "tool")
                         && alias(&s.rule, "rule")
                         && one_of(&s.method, &HTTP_METHODS)
+                        && (s.hook_call.is_none() || s.channel == Channel::VendorHook)
                 }
                 Body::TaintMark { source_seq, .. } => source_seq
                     .iter()

@@ -37,6 +37,9 @@ EVENTS = {
     "non_decision": "",
     "gap": "reason",
 }
+# Present only in some events or comparisons.
+HOOK_CALLS = "shell skill_shell refused_shell not_shell"
+OPTIONAL = "hook_call undetermined_calls"
 BUNDLE = (
     "report replay_schema_version label authority evaluator_version trace baseline_policy "
     "candidate_policy faithfulness comparison limitations events"
@@ -126,14 +129,15 @@ WORDS = set(
     pre_human_verdict_ambiguous missing_replay_fields incomplete_record not_a_policy_decision
     evaluation_record_missing session_start_missing state_unknown_after_gap policy_unknown
     policy_hash_mismatch evaluator_version_mismatch candidate_input_not_recorded
-    dependent_on_divergent_path dependent_on_unknown_decision
+    dependent_on_divergent_path dependent_on_unknown_decision hook_call_not_recorded
+    {HOOK_CALLS}
     local_read external_write exec GET POST PUT PATCH DELETE HEAD OPTIONS git gh ssh
     match mismatch insufficient_evidence faithful not_requested refused compared
     recorded_prefix truncated unchanged changed
     decision unrecorded_sink_call""".split()
 )
 KEYS = set(
-    f"""{BUNDLE} {' '.join(EVENTS.values())} type seq session task event verdict sink_kind state_seq
+    f"""{BUNDLE} {' '.join(EVENTS.values())} {OPTIONAL} type seq session task event verdict sink_kind state_seq
     header source_format chain_verified records alias_policy_sha256 fixture family seed split
     decisions duplicates without_decision gaps source_and_state sessions
     on_untrusted_read llm_hosts trusted_read_hosts mcp_servers {' '.join(SETTING.values())}

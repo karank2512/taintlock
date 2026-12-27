@@ -566,8 +566,18 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
 * Every record is accounted for. Logs written before the pre-human verdict was recorded are
   listed as `insufficient_evidence`, never as agreement.
 * The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate and stops at each session's first
-  changed decision. The rest of the session depended on that decision, so it is unknown. It is
-  not evidence of avoided incidents, saved time or better completion.
+  changed decision, or at the first call that the recorded policy let through without a decision
+  and the candidate would gate. With `shell_network_write` changed from `prompt` to `deny`, that is
+  the first shell call or skill command a hook reported, also in a clean session. The rest of the
+  session depended on that decision, so it is unknown. The comparison is not evidence of avoided
+  incidents, saved time or better completion.
+* For a hooked call, a trace says only whether it was a shell call (`shell`, `skill_shell`,
+  `refused_shell` if it was refused whatever the shell rule, or `not_shell`), never its command or
+  whether it ran. If older or incomplete evidence lacks this and the candidate newly denies the shell,
+  the call is listed under `undetermined_calls` and the rest of the session is unknown
+  (`hook_call_not_recorded`).
+* In the other direction, a recorded refusal of a shell call is evaluated as `prompt`. That is the
+  rule's verdict on the recorded action. With `prompt` a hook asks nobody and lets the call run.
 * Four counts add up to all decisions: `changed` and `unchanged` (up to and including the first
   change), `hypothetical` (estimates past it; this version makes none, so always `0`) and
   `unknown`.

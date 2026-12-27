@@ -57,6 +57,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Fixed
 
+* `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
+  and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could
+  show later decisions as unchanged. Exports say of each hooked call whether it was a shell call, and
+  what follows a call in evidence without that is unknown.
 * `taintlock review` could print ten trusted reads and leave the untrusted source of a hold in the
   JSON output. Audited item and session views list every distinct untrusted source first (subject
   to the 512-character display cap), `--list` names up to three and counts the rest, and trusted

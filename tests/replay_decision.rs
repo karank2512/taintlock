@@ -1,5 +1,6 @@
 //! Offline decision replay. Inputs are the fictional generated fixtures, plus one log written
-//! by the real supervisor during `taintlock demo`. Nothing here uses the network.
+//! by the real supervisor during `taintlock demo` and small logs of hook records. Nothing here
+//! uses the network.
 #![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{json, Value};
+use taintlock::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use taintlock::config::Config;
 use taintlock::lockfile::sha256_hex;
 use taintlock::replay::{analyze, load_trace, HYPOTHETICAL};
@@ -1191,4 +1193,307 @@ fn a_log_written_by_the_real_supervisor_is_reproduced() {
     let exported = fs::read_to_string(&bundle).unwrap();
     assert!(!exported.contains(state.path().to_str().unwrap()));
     assert_eq!(sha256_hex(&fs::read(&audit).unwrap()), before);
+}
+
+// --- calls that only a hook reported ------------------------------------------------------------
+
+type Record = (AuditSurface, &'static str, Value);
+
+const HOOK_REF: &str = "hook_0123456789abcdef";
+
+/// What the supervisor logs for an admitted call that it marks: the attempt, then the mark.
+fn hook_read(surface: AuditSurface, identity: &str, tool: &str) -> Vec<Record> {
+    let read = json!({
+        "channel": "vendor_hook", "stage": "attempted_read", "event_ref": HOOK_REF,
+        "source_identity": identity, "tool_or_method": tool, "classification": "untrusted",
+        "basis": "conservative_pretool", "policy_rule": "hooks.claude.read_capable",
+        "raised_state": true, "taint_state_seq": 1,
+    });
+    let mark = json!({"source": identity, "event_ref": HOOK_REF, "taint_state_seq": 1});
+    vec![
+        (surface, "source_read_observed", read),
+        (surface, "taint_marked_untrusted", mark),
+    ]
+}
+
+/// A session recorded with `policy_name` that makes one hooked call and then asks to publish.
+fn hook_session(policy_name: &str, call: Vec<Record>) -> Vec<Record> {
+    let start = json!({
+        "policy_sha256": policy(policy_name).decision_policy_sha256().unwrap(),
+        "evaluator_version": "taintlock.eval.v1",
+    });
+    let publish = json!({
+        "target": "tracker", "method": "post_comment", "action_sha256": "a".repeat(64),
+        "pre_human_verdict": "prompt", "policy_rule": "untrusted_sink_prompt",
+        "sink_kind": "mcp_external_write", "taint_state_seq": 1,
+    });
+    let mut out = vec![(AuditSurface::Supervisor, "session_start", start)];
+    out.extend(call);
+    out.push((AuditSurface::Mcp, "taint_sink_denied", publish));
+    out
+}
+
+/// A log with a valid hash chain, one session after the other.
+fn write_log(dir: &TempDir, sessions: Vec<Vec<Record>>) -> PathBuf {
+    let path = dir.path().join("input/audit.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut log = AuditLogger::open(&path).unwrap();
+    for (n, records) in sessions.into_iter().enumerate() {
+        for (surface, event_type, details) in records {
+            log.append(AuditEvent {
+                session_id: format!("sess_{n}"),
+                surface,
+                event_type: event_type.to_string(),
+                owasp_tag: OwaspTag::None,
+                decision: AuditDecision::Info,
+                details,
+                timestamp: None,
+            })
+            .unwrap();
+        }
+    }
+    path
+}
+
+/// Compare with a denied shell. The exports must say the same, and the reader must agree.
+fn against_a_denied_shell(dir: &TempDir, input: &Path) -> (Value, Value) {
+    let (bundle, trace) = (dir.path().join("out.json"), dir.path().join("out.jsonl"));
+    let more = [
+        "--export-redacted",
+        bundle.to_str().unwrap(),
+        "--export-trace",
+        trace.to_str().unwrap(),
+    ];
+    let (report, code) = compare_with(input, "shell-deny", &more);
+    assert_eq!(code, 0, "{report}");
+    assert_reader_accepts(&bundle);
+    assert_eq!(redaction_checker(&trace).status.code(), Some(0));
+    let again = compare_with(&trace, "shell-deny", &[]);
+    assert_eq!(again, (report.clone(), code));
+    let bundle = serde_json::from_slice(&fs::read(bundle).unwrap()).unwrap();
+    (report, bundle)
+}
+
+fn hook_call(bundle: &Value) -> &Value {
+    let events = bundle["events"].as_array().unwrap();
+    let read = events.iter().find(|e| e["event"]["type"] == "source");
+    &read.unwrap()["event"]["hook_call"]
+}
+
+#[test]
+fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
+    use AuditSurface::{Mcp, Shell, Supervisor};
+    let mut refused = hook_read(Shell, "codex/shell", "shell");
+    let reason = json!({"event_ref": HOOK_REF, "reason": "remote targets are not admitted"});
+    refused.push((Shell, "hook_tool_denied", reason));
+    let mut orphan = hook_read(Supervisor, "claude/Bash", "Bash");
+    orphan[0].2["basis"] = json!("orphan_completion");
+    let cases = [
+        (hook_read(Shell, "claude/Bash", "Bash"), "shell", true),
+        (
+            hook_read(Shell, "codex/exec_command", "exec_command"),
+            "shell",
+            true,
+        ),
+        (
+            hook_read(Shell, "claude/skill/Bash", "Bash"),
+            "skill_shell",
+            true,
+        ),
+        // It was refused for a reason that no policy changes.
+        (refused, "refused_shell", false),
+        (
+            hook_read(Supervisor, "claude/Read", "Read"),
+            "not_shell",
+            false,
+        ),
+        (
+            hook_read(Mcp, "claude/mcp__other__look", "mcp__other__look"),
+            "not_shell",
+            false,
+        ),
+        // Nobody asked before this one, so there was nothing to refuse.
+        (orphan, "", false),
+    ];
+    for (call, kind, diverges) in cases {
+        let dir = tempdir().unwrap();
+        let input = write_log(&dir, vec![hook_session(RECORDED, call)]);
+        let (report, bundle) = against_a_denied_shell(&dir, &input);
+        let c = &report["comparison"];
+        assert_eq!(hook_call(&bundle).as_str().unwrap_or(""), kind);
+        assert_eq!(c["undetermined_calls"], Value::Null, "{kind}");
+        let row = &c["decisions"][0];
+        if diverges {
+            assert_eq!(c["first_divergence"]["event_ref"], "evt:1", "{kind}");
+            assert_eq!(c["first_divergence"]["kind"], "unrecorded_sink_call");
+            assert_eq!(row["reason"], "dependent_on_divergent_path", "{kind}");
+        } else {
+            assert_eq!(c["first_divergence"], Value::Null, "{kind}");
+            assert_eq!(row["status"], "unchanged", "{kind}");
+        }
+        // Without a change of the shell rule there is nothing to stop at.
+        let (same, _) = compare_with(&input, RECORDED, &[]);
+        assert_eq!(same["comparison"]["counts"]["unchanged"], 1, "{kind}");
+    }
+}
+
+#[test]
+fn evidence_that_does_not_say_whether_a_call_was_a_shell_is_unknown() {
+    use AuditSurface::{Shell, Supervisor};
+    let assert_unknown = |report: &Value| {
+        let c = &report["comparison"];
+        let row = json!({
+            "event_ref": "evt:1", "session": "session:0", "reason": "hook_call_not_recorded",
+        });
+        assert_eq!(c["undetermined_calls"], json!([row]));
+        assert_eq!(c["unrecorded_sink_calls"], json!([]));
+        assert_eq!(c["first_divergence"], Value::Null, "nothing is claimed");
+        assert_eq!(c["counts"]["unknown"], 1);
+        assert_eq!(c["decisions"][0]["reason"], "hook_call_not_recorded");
+    };
+
+    // Exports from before the field existed, of a shell call and of a read.
+    for call in [
+        hook_read(Shell, "claude/Bash", "Bash"),
+        hook_read(Supervisor, "claude/Read", "Read"),
+    ] {
+        let dir = tempdir().unwrap();
+        let input = write_log(&dir, vec![hook_session(RECORDED, call)]);
+        let trace = dir.path().join("new.jsonl");
+        compare_with(
+            &input,
+            RECORDED,
+            &["--export-trace", trace.to_str().unwrap()],
+        );
+        let mut lines: Vec<Value> = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let read = lines[2]["event"].as_object_mut().unwrap();
+        assert!(read.remove("hook_call").is_some());
+        let old = write_trace(&dir, &lines);
+        let (report, bundle) = against_a_denied_shell(&dir, &old);
+        assert_unknown(&report);
+        assert_eq!(hook_call(&bundle), &Value::Null, "nothing is made up");
+        let (baseline, candidate) = (policy_path(RECORDED), policy_path("shell-deny"));
+        let args = [
+            "--baseline-policy",
+            &baseline,
+            "--candidate-policy",
+            &candidate,
+        ];
+        let text = String::from_utf8(replay(&old, &args).stdout).unwrap();
+        assert!(text.contains("UNKNOWN   evt:1    hook_call_not"), "{text}");
+        assert!(text.contains("UNKNOWN   evt:3    hook_call_not"), "{text}");
+        assert!(!text.contains("UNCHANGED "), "{text}");
+        // The missing kind matters only when the shell rule becomes stricter.
+        let (same, _) = compare_with(&old, RECORDED, &[]);
+        assert_eq!(same["comparison"]["counts"]["unchanged"], 1);
+    }
+
+    // Log records whose fields are missing or do not fit together.
+    let mut unnamed = hook_read(Shell, "claude/Bash", "Bash");
+    unnamed[0].2["tool_or_method"] = Value::Null;
+    let mut anonymous = hook_read(Supervisor, "claude/Read", "Read");
+    anonymous[0].2["source_identity"] = Value::Null;
+    for call in [
+        unnamed,
+        anonymous,
+        hook_read(Supervisor, "claude/Bash", "Bash"),
+        hook_read(Shell, "claude/Read", "Read"),
+        hook_read(Shell, "claude/Bash", "PowerShell"),
+        hook_read(Supervisor, "claude/NewTool", "NewTool"),
+        hook_read(Supervisor, "other/Read", "Read"),
+    ] {
+        let dir = tempdir().unwrap();
+        let input = write_log(&dir, vec![hook_session(RECORDED, call)]);
+        assert_unknown(&against_a_denied_shell(&dir, &input).0);
+    }
+}
+
+#[test]
+fn a_shell_call_of_a_session_with_another_policy_is_no_divergence() {
+    let shell = || hook_read(AuditSurface::Shell, "claude/Bash", "Bash");
+    let read = hook_read(AuditSurface::Supervisor, "claude/Read", "Read");
+    let dir = tempdir().unwrap();
+    let sessions = vec![
+        hook_session(RECORDED, read),
+        hook_session("handbook-untrusted", shell()),
+    ];
+    let (report, _) = against_a_denied_shell(&dir, &write_log(&dir, sessions));
+    let c = &report["comparison"];
+    assert_eq!(c["first_divergence"], Value::Null);
+    let status = |n: usize| &c["decisions"][n]["status"];
+    assert_eq!(
+        (status(0), status(1)),
+        (&json!("unchanged"), &json!("unknown"))
+    );
+    assert_eq!(c["decisions"][1]["reason"], "policy_hash_mismatch");
+}
+
+#[test]
+fn the_reader_finds_a_hidden_shell_call_by_itself() {
+    let dir = tempdir().unwrap();
+    let call = hook_read(AuditSurface::Shell, "claude/Bash", "Bash");
+    let input = write_log(&dir, vec![hook_session(RECORDED, call)]);
+    let (_, clean) = against_a_denied_shell(&dir, &input);
+    let read = clean["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|e| e["event"]["type"] == "source")
+        .unwrap();
+    let inspect = |bundle: &Value| {
+        let path = dir.path().join("forged.json");
+        fs::write(&path, bundle.to_string()).unwrap();
+        reader(&[path.to_str().unwrap()]).status.code()
+    };
+    assert_eq!(inspect(&clean), Some(0));
+    // The kind no longer fits the comparison, in either direction.
+    for kind in ["not_shell", "refused_shell"] {
+        let mut forged = clean.clone();
+        forged["events"][read]["event"]["hook_call"] = json!(kind);
+        assert_eq!(inspect(&forged), Some(3), "{kind}");
+    }
+    let mut forged = clean.clone();
+    let event = forged["events"][read]["event"].as_object_mut().unwrap();
+    event.remove("hook_call");
+    assert_eq!(inspect(&forged), Some(3));
+    let mut forged = clean.clone();
+    forged["comparison"]["unrecorded_sink_calls"] = json!([]);
+    assert_eq!(inspect(&forged), Some(3));
+    // A comparison that never mentions the call and leaves the rest unchanged, as replay once
+    // made it, and as it is right for a read.
+    let other = tempdir().unwrap();
+    let call = hook_read(AuditSurface::Supervisor, "claude/Read", "Read");
+    let input = write_log(&other, vec![hook_session(RECORDED, call)]);
+    let (_, mut forged) = against_a_denied_shell(&other, &input);
+    assert_eq!(forged["comparison"]["counts"]["unchanged"], 1);
+    assert_eq!(inspect(&forged), Some(0));
+    for kind in ["shell", "skill_shell"] {
+        forged["events"][read]["event"]["hook_call"] = json!(kind);
+        assert_eq!(inspect(&forged), Some(3), "{kind}");
+    }
+    let event = forged["events"][read]["event"].as_object_mut().unwrap();
+    event.remove("hook_call");
+    assert_eq!(inspect(&forged), Some(3));
+
+    // Neither program accepts a kind outside the closed set or on another channel.
+    let trace: Vec<Value> = fs::read_to_string(dir.path().join("out.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (field, value) in [("hook_call", "rm -rf"), ("channel", "local_file")] {
+        let mut lines = trace.clone();
+        lines[2]["event"][field] = json!(value);
+        let edited = write_trace(&dir, &lines);
+        let out = replay(&edited, &["--policy", &policy_path(RECORDED)]);
+        assert_eq!(out.status.code(), Some(1), "{field}");
+        assert!(out.stdout.is_empty(), "{field}");
+        let mut forged = clean.clone();
+        forged["events"][read]["event"][field] = json!(value);
+        assert_eq!(inspect(&forged), Some(2), "{field}");
+    }
 }

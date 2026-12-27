@@ -16,7 +16,9 @@ use clap::Args;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::config::{Config, McpResourceRule, McpServerConfig, TaintSinkClass, TaintSourceClass};
+use crate::config::{
+    Config, McpResourceRule, McpServerConfig, TaintSinkAction, TaintSinkClass, TaintSourceClass,
+};
 use crate::error::{Result, TaintLockError};
 use crate::hook_policy::classify_mcp_pretool;
 use crate::lockfile::canonical_json_string;
@@ -464,6 +466,11 @@ impl Policy<'_> {
         }
     }
 
+    /// Whether a hook refuses every shell call under this policy.
+    fn denies_shell(&self) -> bool {
+        self.cfg.taint.on_untrusted_read.shell_network_write == TaintSinkAction::Deny
+    }
+
     fn llm_host(&self, p: &Proposal) -> Option<bool> {
         if p.surface != crate::audit::AuditSurface::Http {
             return Some(false);
@@ -854,7 +861,7 @@ pub fn analyze(
                 baseline,
                 aliases: &trace.aliases,
             };
-            let mut diff = compare(&sessions, &checked, &policy, &candidate);
+            let mut diff = compare(&sessions, &checked, &policy, &baseline_sha, &candidate);
             diff["status"] = json!("compared");
             diff["changed_settings"] = changed_settings(&baseline_view, &view, &diff["decisions"]);
             candidate_view = Some(view);
@@ -969,7 +976,8 @@ fn candidate_state(
     (label, found.into_iter().map(|(seq, _)| seq).collect())
 }
 
-/// Compare the candidate up to each session's first changed decision.
+/// Compare the candidate up to each session's first changed decision, or up to the first recorded
+/// call that the baseline let through without one and the candidate would gate.
 ///
 /// That decision is the last firm one. If the candidate changes it, the action may or may not have
 /// run, and a person asked under one policy was not asked, or was asked something else, under the
@@ -980,11 +988,13 @@ fn compare(
     sessions: &BTreeMap<&str, Session<'_>>,
     checked: &[Checked<'_>],
     baseline: &Policy<'_>,
+    baseline_sha256: &str,
     candidate: &Policy<'_>,
 ) -> Value {
     let mut rows: Vec<(u64, Value)> = Vec::new();
     let mut divergences: Vec<(u64, Value)> = Vec::new();
     let mut unrecorded: Vec<(u64, Value)> = Vec::new();
+    let mut undetermined: Vec<(u64, Value)> = Vec::new();
     let mut read_rows: Vec<(u64, Value)> = Vec::new();
     let mut tally: BTreeMap<&str, usize> = ["changed", "unchanged", "hypothetical", "unknown"]
         .map(|k| (k, 0))
@@ -999,6 +1009,9 @@ fn compare(
         && baseline.cfg.egress.llm_hosts == candidate.cfg.egress.llm_hosts
         && baseline.cfg.mcp_servers == candidate.cfg.mcp_servers;
     let unlinked_mark = sources_same.then_some(true);
+    // Under `deny` a hook refuses each shell call at its own mark, also in a clean session. Any
+    // other rule lets it run and leaves no decision.
+    let shell_newly_denied = candidate.denies_shell() && !baseline.denies_shell();
     let by_seq: BTreeMap<u64, &Checked> = checked.iter().map(|c| (c.event.seq, c)).collect();
 
     for (id, session) in sessions {
@@ -1018,6 +1031,11 @@ fn compare(
                 ));
             }
         }
+        // Every decision of a session with another policy is unknown already.
+        let shell_newly_denied = shell_newly_denied
+            && session
+                .start
+                .is_some_and(|(_, sha, _)| sha == Some(baseline_sha256));
         // Why the recorded events stopped applying, once they have.
         let mut truncated: Option<Reason> = None;
         for e in &session.events {
@@ -1034,7 +1052,22 @@ fn compare(
                     let state = candidate_state(session, &raises, unlinked_mark, revision, e.seq);
                     state.0 != Some(false)
                 };
-                if gated && truncated.is_none() && may_be_tainted() {
+                let shell = if shell_newly_denied {
+                    s.is_open_shell_call()
+                } else {
+                    Some(false)
+                };
+                if truncated.is_some() {
+                    continue;
+                }
+                if shell.is_none() {
+                    let why = Reason::HookCallNotRecorded;
+                    undetermined.push((
+                        e.seq,
+                        json!({"event_ref": event_ref(e.seq), "session": id, "reason": why}),
+                    ));
+                    truncated = Some(why);
+                } else if shell == Some(true) || (gated && may_be_tainted()) {
                     let row = json!({
                         "event_ref": event_ref(e.seq), "session": id,
                         "kind": "unrecorded_sink_call",
@@ -1146,7 +1179,7 @@ fn compare(
         rows.into_iter().map(|(_, row)| row).collect()
     };
     let divergences = sorted(divergences);
-    json!({
+    let mut out = json!({
         "estimate_label": HYPOTHETICAL,
         "first_divergence": divergences.first(),
         "first_divergence_by_session": divergences,
@@ -1158,7 +1191,11 @@ fn compare(
         "unrecorded_sink_calls": sorted(unrecorded),
         "reads": sorted(read_rows),
         "decisions": sorted(rows),
-    })
+    });
+    if !undetermined.is_empty() {
+        out["undetermined_calls"] = json!(sorted(undetermined));
+    }
+    out
 }
 
 /// Prefixes of the settings that can explain a changed verdict.
@@ -1546,6 +1583,14 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
             "   First divergence: {} in {}: a call the recorded policy did not gate would now need a decision",
             show(&first["event_ref"]),
             show(&first["session"])
+        )?;
+    }
+    for call in rows(&c["undetermined_calls"]) {
+        writeln!(
+            out,
+            "   UNKNOWN   {:<8} {}",
+            show(&call["event_ref"]),
+            explain(&call["reason"])
         )?;
     }
     for d in rows(&c["decisions"]) {

@@ -21,6 +21,11 @@ standard error.
 Each `source` event is classified again under `baseline_policy`. `faithfulness.reads` must state
 exactly the resulting `total`, `matches`, `not_compared` and `mismatches`.
 
+If the candidate denies the shell and the recorded policy does not, the reader looks for the first
+`vendor_hook` event with the `hook_call` `shell` or `skill_shell` in each session. The comparison must
+stop there. At a built-in tool's event without a `hook_call` it must stop as well, and say that the
+call may have been a shell call.
+
 ## When a read is not compared
 
 A read is `not_compared` if any of these holds. Otherwise it is a match or a mismatch.
@@ -46,6 +51,6 @@ missing evidence: the host is untrusted and the tool gets the server's default c
 ## What is taken as given
 
 The reader shows that a bundle agrees with itself, not that its events happened. How the
-candidate policy classifies each read (`comparison.reads`), its other inputs (`candidate_input`)
-and the settings listed for each decision come from the bundle. They can depend on names that an
-export leaves out.
+candidate policy classifies each read (`comparison.reads`), which MCP calls it would gate, its other
+inputs (`candidate_input`) and the settings listed for each decision come from the bundle. They can
+depend on names that an export leaves out.
