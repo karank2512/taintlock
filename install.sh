@@ -16,6 +16,9 @@ RELEASES=https://github.com/karank2512/taintlock/releases/download
 PUBLISHED_TAG=
 # Tag expected at an overridden release URL. Same version as Cargo.toml.
 TREE_TAG=v0.1.0
+MAX_REDIRECTS=5
+blank=$(printf ' \t')
+return=$(printf '\r')
 
 usage() {
     cat <<'USAGE'
@@ -30,8 +33,9 @@ Environment:
   TAINTLOCK_INSTALL_DIR        Absolute target directory (default: $HOME/.local/bin)
   TAINTLOCK_RELEASE_BASE_URL   Other release location, laid out as URL/TAG/ASSET. Must be
                                https, or http on 127.0.0.1 or localhost for tests
+                               Redirects must stay on the same https host and port
 
-Supported: Linux x86_64 and macOS arm64. Needs curl or wget, tar, and sha256sum or shasum.
+Supported: Linux x86_64 and macOS arm64. Needs curl or GNU wget, tar, and sha256sum or shasum.
 An existing taintlock file in the target directory is replaced.
 
 Releases handled by this script are UNSIGNED previews. The SHA-256 file beside a download
@@ -80,28 +84,154 @@ check_base_url() {
     esac
 }
 
-# fetch URL FILE: HTTPS stays HTTPS across redirects. Loopback HTTP uses no proxy and
-# follows no redirect, so it cannot leave this machine.
-fetch() {
+# Set origin to the scheme, host and port of an https URL.
+set_origin() {
+    origin=${1#https://}
+    origin=${origin%%[/?]*}
+    origin=https://${origin%:443}
+}
+
+# The project's releases may redirect to GitHub's download hosts. That list has only been
+# tested offline; which hosts the live service uses is UNVERIFIED. Any other release location
+# may redirect only within its own scheme, host and port.
+redirect_allowed() {
+    set_origin "$base"
+    base_origin=$origin
+    set_origin "$1"
+    if [ "$base" = "$RELEASES" ]; then
+        case $origin in
+            https://github.com | https://objects.githubusercontent.com | \
+                https://release-assets.githubusercontent.com) return 0 ;;
+        esac
+        return 1
+    fi
+    [ "$origin" = "$base_origin" ]
+}
+
+# request URL FILE: one request, never a redirect. Sets hop_status, hop_location and
+# hop_locations from the last response. Loopback HTTP uses no proxy, so it cannot leave
+# this machine.
+request() {
+    : >"$2"
+    : >"$work/headers"
+    hop_exit=0
     if have curl; then
         if [ "$loopback" -eq 1 ]; then
-            curl -gfsSL --proto '=http' --noproxy '*' --max-redirs 0 -o "$2" "$1"
+            set -- "$@" --proto '=http' --noproxy '*'
         else
-            curl -gfsSL --proto '=https' --proto-redir '=https' --connect-timeout 30 \
-                -o "$2" "$1"
+            set -- "$@" --proto '=https' --connect-timeout 30
         fi
-    elif [ "$loopback" -eq 1 ]; then
-        wget -nv --no-proxy --max-redirect=0 --tries=1 -O "$2" "$1"
+        hop_url=$1 hop_file=$2
+        shift 2
+        # --no-location overrides a curlrc that turns redirects on.
+        curl -gfsS --no-location --max-redirs 0 "$@" -D "$work/headers" -o "$hop_file" \
+            "$hop_url" || hop_exit=$?
     else
-        # wget cannot limit redirects to HTTPS, so read them from its log.
-        if ! wget -nv -S --tries=2 --timeout=30 -o "$work/wget.log" -O "$2" "$1"; then
-            cat "$work/wget.log" >&2
-            return 1
+        if [ "$loopback" -eq 1 ]; then
+            set -- "$@" --no-proxy --tries=1
+        else
+            set -- "$@" --tries=2 --timeout=30
         fi
-        if grep -i 'location: *http:' "$work/wget.log" >&2; then
-            return 1
-        fi
+        hop_url=$1 hop_file=$2
+        shift 2
+        # The log holds the response headers. Exit status 8 covers a redirect not followed.
+        wget -nv -S --max-redirect=0 "$@" -o "$work/headers" -O "$hop_file" "$hop_url" ||
+            hop_exit=$?
     fi
+
+    hop_status=
+    hop_location=
+    hop_locations=0
+    while IFS=$blank read -r field value || [ -n "$field" ]; do
+        field=${field%"$return"}
+        value=${value%"$return"}
+        case $field in
+            HTTP/*)
+                hop_status=${value%% *}
+                hop_location=
+                hop_locations=0
+                ;;
+            [Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:*)
+                hop_location=${field#*:}${value:+ $value}
+                [ "$field" != "${field%:}" ] && hop_location=$value
+                hop_locations=$((hop_locations + 1))
+                ;;
+        esac
+    done <"$work/headers"
+
+    case $hop_exit/$hop_status in
+        0/200 | 0/30[12378] | 8/30[12378]) return 0 ;;
+    esac
+    have curl || cat "$work/headers" >&2
+    return 1
+}
+
+refuse() {
+    printf 'install.sh: refused a redirect: %s\n' "$1" >&2
+    return 1
+}
+
+# next_url URL: set next from hop_location, resolved against URL, or refuse it.
+next_url() {
+    [ "$hop_locations" -eq 1 ] && [ -n "$hop_location" ] || {
+        refuse "it needs exactly one Location"
+        return 1
+    }
+    case $hop_location in
+        *[!A-Za-z0-9._~:/?\&=%+,\;@-]*)
+            refuse "its Location has unsupported characters"
+            return 1
+            ;;
+    esac
+    set_origin "$1"
+    path=${1#https://}
+    path=${path%%\?*}
+    case $path in
+        */*) path=/${path#*/} ;;
+        *) path=/ ;;
+    esac
+    case $hop_location in
+        https://*) next=$hop_location ;;
+        //*) next=https:$hop_location ;;
+        /*) next=$origin$hop_location ;;
+        \?*) next=$origin$path$hop_location ;;
+        *)
+            # A colon in the first segment makes it a URL with another scheme.
+            case ${hop_location%%[/?]*} in
+                *:*)
+                    refuse "$hop_location is not an https URL"
+                    return 1
+                    ;;
+            esac
+            next=$origin${path%/*}/$hop_location
+            ;;
+    esac
+    redirect_allowed "$next" || {
+        set_origin "$next"
+        refuse "$origin is not an allowed host for this release"
+        return 1
+    }
+}
+
+# fetch URL FILE: neither client follows redirects itself, so that every destination is
+# checked before it is contacted.
+fetch() {
+    next=$1
+    hops=0
+    while :; do
+        request "$next" "$2" || return 1
+        [ "$hop_status" != 200 ] || return 0
+        if [ "$loopback" -eq 1 ]; then
+            refuse "loopback http does not allow one"
+            return 1
+        fi
+        if [ "$hops" -ge "$MAX_REDIRECTS" ]; then
+            refuse "too many redirects"
+            return 1
+        fi
+        hops=$((hops + 1))
+        next_url "$next" || return 1
+    done
 }
 
 sha256_of() {

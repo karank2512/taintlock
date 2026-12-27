@@ -17,6 +17,7 @@ import io
 import os
 import shutil
 import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -39,6 +40,9 @@ SEMVER = VERSION if "-" in VERSION else f"{VERSION}-preview"
 ROOT = f"taintlock-{SEMVER}-linux-x86_64-unsigned"
 ASSET = f"{ROOT}.tar.gz"
 CLEAN_PATH = "/usr/bin:/bin"
+# The hosts install.sh accepts in a redirect from the project's GitHub releases.
+RELEASE_HOSTS = ("github.com", "objects.githubusercontent.com",
+                 "release-assets.githubusercontent.com")
 # Everything install.sh may call, apart from a downloader and the demo itself.
 TOOLS = ["sh", "cat", "uname", "mktemp", "rm", "mkdir", "chmod", "mv", "tar", "gzip", "sha256sum",
          "sed", "grep"]
@@ -85,8 +89,11 @@ class Handler(BaseHTTPRequestHandler):
             self.server.release_stall.wait(30)
             return
         if self.path in self.server.redirects:
-            self.send_response(302)
-            self.send_header("Location", self.server.redirects[self.path])
+            target = self.server.redirects[self.path]
+            code, locations = target if isinstance(target, tuple) else (302, [target])
+            self.send_response(code)
+            for location in locations:
+                self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -98,7 +105,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         self.server.seen.append(f"CONNECT {self.path}")
-        self.send_error(403)
+        port = self.server.tunnels.get(self.path)
+        if port is None:
+            self.send_error(403)
+            return
+        with socket.create_connection(("127.0.0.1", port)) as upstream:
+            self.send_response(200)
+            self.end_headers()
+            back = threading.Thread(target=self.relay, args=(upstream, self.connection))
+            back.start()
+            self.relay(self.connection, upstream)
+            back.join()
+        self.close_connection = True
+
+    @staticmethod
+    def relay(source, sink):
+        try:
+            while data := source.recv(65536):
+                sink.sendall(data)
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass  # either side may hang up first
 
     def log_message(self, *_args):
         pass
@@ -137,6 +164,7 @@ class InstallTest(unittest.TestCase):
     def serve(self, context=None):
         server = QuietServer(("127.0.0.1", 0), Handler)
         server.files, server.redirects, server.seen = {}, {}, []
+        server.tunnels = {}  # CONNECT authority to local port
         server.stall, server.stalled = set(), threading.Event()
         server.release_stall = threading.Event()
         if context:
@@ -412,37 +440,229 @@ class Refusals(InstallTest):
         return [(name, self.stub_path(*TOOLS, name)) for name in ("curl", "wget")
                 if shutil.which(name, path=CLEAN_PATH)]
 
-    def test_https_never_downgrades(self):
-        """HTTPS works, follows HTTPS redirects and refuses a redirect to plain HTTP."""
+    def certificate(self):
+        """A TLS context for the fixtures, and the environment that makes a client trust it."""
         if not shutil.which("openssl", path=CLEAN_PATH):
             self.skipTest("openssl is needed for a throwaway certificate")
         cert, key = self.root / "cert", self.root / "key"
+        names = ",".join(["IP:127.0.0.1", *(f"DNS:{host}" for host in (
+            *RELEASE_HOSTS, "localhost", "mirror.example"))])
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-subj", "/CN=fixture", "-addext", f"subjectAltName={names}",
                         "-keyout", key, "-out", cert], check=True, capture_output=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        tls = self.serve(context)
-        secure = f"https://127.0.0.1:{tls.server_port}"
         wgetrc = self.root / "wgetrc"
         wgetrc.write_text(f"ca_certificate = {cert}\n")
-        self.publish(release(fake_binary()))
+        return context, {"CURL_CA_BUNDLE": str(cert), "WGETRC": str(wgetrc)}
+
+    def mirror(self):
+        """An HTTPS release on 127.0.0.1, its archive also at /moved/."""
+        context, trust = self.certificate()
+        tls = self.serve(context)
+        secure = f"https://127.0.0.1:{tls.server_port}"
         self.publish(release(fake_binary()), server=tls)
-        tls.files[f"/moved/{ASSET}"] = tls.files.pop(f"/{TAG}/{ASSET}")
+        tls.files[f"/moved/{ASSET}"] = tls.files[f"/{TAG}/{ASSET}"]
+        trust.update(TAINTLOCK_RELEASE_BASE_URL=secure, no_proxy="127.0.0.1,localhost")
+        return tls, secure, context, trust
+
+    def clear_home(self):
+        shutil.rmtree(self.home)
+        self.home.mkdir()
+
+    def test_https_never_downgrades(self):
+        """The plain HTTP server holds a good release and must never be asked for it."""
+        tls, _secure, _context, trust = self.mirror()
+        self.publish(release(fake_binary()))
         for name, tools in self.downloaders():
-            trust = {"PATH": tools, "TAINTLOCK_RELEASE_BASE_URL": secure, "no_proxy": "127.0.0.1",
-                     "CURL_CA_BUNDLE": str(cert), "WGETRC": str(wgetrc)}
-            with self.subTest(name, redirect="http"):
-                tls.redirects[f"/{TAG}/{ASSET}"] = f"{self.base}/{TAG}/{ASSET}"
-                self.assert_refused(self.install("--no-demo", **trust), "could not download")
-            with self.subTest(name, redirect="https"):
-                tls.redirects[f"/{TAG}/{ASSET}"] = f"{secure}/moved/{ASSET}"
-                self.assert_installed(self.install("--no-demo", **trust), fake_binary())
-                shutil.rmtree(self.home)
-                self.home.mkdir()
+            for path in (f"/{TAG}/{ASSET}.sha256", f"/{TAG}/{ASSET}"):
+                with self.subTest(name, path=path):
+                    tls.redirects = {path: f"{self.base}{path}"}
+                    self.server.seen.clear()
+                    proc = self.install("--no-demo", PATH=tools, **trust)
+                    self.assertEqual(self.server.seen, [], "plain HTTP received a request")
+                    self.assert_refused(proc, "could not download")
             with self.subTest(name, certificate="untrusted"):
-                trust.update(CURL_CA_BUNDLE=None, WGETRC=None)
-                self.assert_refused(self.install("--no-demo", **trust), "could not download")
+                tls.redirects = {}
+                proc = self.install("--no-demo", PATH=tools,
+                                    **{**trust, "CURL_CA_BUNDLE": None, "WGETRC": None})
+                self.assert_refused(proc, "could not download")
+
+    def test_mirror_follows_redirects_on_its_own_origin(self):
+        tls, secure, _context, trust = self.mirror()
+        start = f"/{TAG}/{ASSET}"
+        tls.files[f"{start}?part=1&sig=a%2Bb%3D"] = tls.files[start]
+        chain = {f"/hop{n}": f"/hop{n + 1}" for n in range(1, 4)}
+        cases = {
+            "absolute": {start: f"{secure}/moved/{ASSET}"},
+            "same scheme": {start: f"//127.0.0.1:{tls.server_port}/moved/{ASSET}"},
+            "absolute path": {start: f"/moved/{ASSET}"},
+            "relative path": {start: f"../moved/{ASSET}"},
+            "query only": {start: "?part=1&sig=a%2Bb%3D"},
+            "relative after a query": {start: "/other/x?a=/b/c",
+                                       "/other/x?a=/b/c": f"../moved/{ASSET}"},
+            "five hops": {start: "/hop1", **chain, "/hop4": f"/moved/{ASSET}"},
+            **{str(code): {start: (code, [f"/moved/{ASSET}"])} for code in (301, 303, 307, 308)},
+        }
+        for name, tools in self.downloaders():
+            for label, redirects in cases.items():
+                with self.subTest(name, redirect=label):
+                    tls.redirects = redirects
+                    self.assert_installed(self.install("--no-demo", PATH=tools, **trust),
+                                          fake_binary())
+                    self.clear_home()
+
+    def test_mirror_refuses_other_origins_before_contact(self):
+        tls, secure, context, trust = self.mirror()
+        other = self.serve(context)
+        self.publish(release(fake_binary()), server=other)
+        start = f"/{TAG}/{ASSET}"
+        port = tls.server_port
+        targets = {
+            "other port": f"https://127.0.0.1:{other.server_port}{start}",
+            "other port without a scheme": f"//127.0.0.1:{other.server_port}{start}",
+            "other name for the same server": f"https://localhost:{port}/moved/{ASSET}",
+            "other host": f"https://other.example{start}",
+            "GitHub": f"https://github.com{start}",
+            "host with the mirror as a prefix": f"https://127.0.0.1.other.example:{port}{start}",
+            "mirror as user info": f"{secure}@other.example{start}",
+            "no port": f"https://127.0.0.1/moved/{ASSET}",
+        }
+        for name, tools in self.downloaders():
+            for label, target in targets.items():
+                for path in (f"{start}.sha256", start):
+                    with self.subTest(name, target=label, path=path):
+                        tls.redirects = {path: target}
+                        tls.seen.clear()
+                        proc = self.install("--no-demo", PATH=tools, **trust)
+                        self.assertEqual(other.seen, [])
+                        self.assertEqual(tls.seen, [f"{start}.sha256", start][:1 + (path == start)])
+                        self.assert_refused(proc, "refused a redirect")
+            with self.subTest(name, target="other host on the second hop"):
+                tls.redirects = {start: "/hop", "/hop": targets["other port"]}
+                proc = self.install("--no-demo", PATH=tools, **trust)
+                self.assertEqual(other.seen, [])
+                self.assert_refused(proc, "refused a redirect")
+
+    def test_malformed_and_endless_redirects(self):
+        tls, secure, _context, trust = self.mirror()
+        start = f"/{TAG}/{ASSET}"
+        moved = f"{secure}/moved/{ASSET}"
+        cases = {
+            "no Location": (302, []),
+            "empty Location": (302, [""]),
+            "two Locations": (302, [moved, moved]),
+            "space": (302, [f"/moved/{ASSET} x"]),
+            "backslash": (302, [f"{secure}\\@other.example/"]),
+            "fragment": (302, [f"{moved}#x"]),
+            "control character": (302, [f"/moved/\x1b{ASSET}"]),
+            "ftp": (302, ["ftp://127.0.0.1/x"]),
+            "file": (302, ["file:///etc/passwd"]),
+            "one slash": (302, [f"https:/moved/{ASSET}"]),
+            "no host": (302, ["https:///x"]),
+            "300": (300, [moved]),
+            "304": (304, [moved]),
+            "loop": (302, [start]),
+        }
+        for name, tools in self.downloaders():
+            for label, response in cases.items():
+                with self.subTest(name, redirect=label):
+                    tls.redirects = {start: response}
+                    tls.seen.clear()
+                    proc = self.install("--no-demo", PATH=tools, **trust)
+                    self.assert_refused(proc, "could not download")
+                    # The checksum, then the archive: once, or once and five redirects.
+                    self.assertEqual(len(tls.seen), 7 if label == "loop" else 2)
+            with self.subTest(name, redirect="six hops"):
+                tls.redirects = {start: "/hop1", "/hop5": f"/moved/{ASSET}",
+                                 **{f"/hop{n}": f"/hop{n + 1}" for n in range(1, 5)}}
+                tls.seen.clear()
+                proc = self.install("--no-demo", PATH=tools, **trust)
+                self.assert_refused(proc, "too many redirects")
+                self.assertNotIn(f"/moved/{ASSET}", tls.seen)
+
+    def test_default_release_redirect_hosts(self):
+        """github.com and its download hosts are played by a local server behind a local proxy.
+
+        This checks the list in install.sh, not what the real hosts do.
+        """
+        context, trust = self.certificate()
+        trust["TAINTLOCK_RELEASE_BASE_URL"] = None
+        tls = self.serve(context)
+        self.publish(release(fake_binary()), server=tls)
+        prefix = "/karank2512/taintlock/releases/download"
+        tls.files = {prefix + path: data for path, data in tls.files.items()}
+        start = f"{prefix}/{TAG}/{ASSET}"
+        cdn = f"/asset/1?sp=r&rscd=attachment%3B+filename%3D{ASSET}&sig=a%2Bb%3D"
+        tls.files[cdn] = tls.files[start]
+        self.proxy.tunnels = {f"{host}:443": tls.server_port for host in RELEASE_HOSTS}
+        first = "CONNECT github.com:443"
+        for name, tools in self.downloaders():
+            for host in RELEASE_HOSTS:
+                for authority in (host, f"{host}:443"):
+                    with self.subTest(name, allowed=authority):
+                        tls.redirects = {start: f"https://{authority}{cdn}"}
+                        proc = self.install("--no-demo", "--version", TAG, PATH=tools, **trust)
+                        seen = self.proxy.seen[:]
+                        self.proxy.seen.clear()
+                        self.assertEqual(seen, [first, first, f"CONNECT {host}:443"])
+                        self.assert_installed(proc, fake_binary())
+                        self.clear_home()
+            for origin in ("https://other.example", "https://github.com.other.example",
+                           "https://codeload.github.com", "https://xgithub.com",
+                           "https://x.objects.githubusercontent.com",
+                           "https://raw.githubusercontent.com", "https://github.com:444",
+                           "https://github.com@other.example", "http://github.com",
+                           "http://release-assets.githubusercontent.com"):
+                with self.subTest(name, refused=origin):
+                    tls.redirects = {start: f"{origin}{cdn}"}
+                    proc = self.install("--no-demo", "--version", TAG, PATH=tools, **trust)
+                    seen = self.proxy.seen[:]
+                    self.proxy.seen.clear()
+                    self.assertEqual(seen, [first, first])
+                    self.assert_refused(proc, "refused a redirect")
+            with self.subTest(name, refused="after an allowed host"):
+                tls.redirects = {start: f"https://{RELEASE_HOSTS[2]}/hop",
+                                 "/hop": f"https://other.example{cdn}"}
+                proc = self.install("--no-demo", "--version", TAG, PATH=tools, **trust)
+                seen = self.proxy.seen[:]
+                self.proxy.seen.clear()
+                self.assertEqual(seen, [first, first, f"CONNECT {RELEASE_HOSTS[2]}:443"])
+                self.assert_refused(proc, "refused a redirect")
+
+    def test_named_mirror_is_not_given_the_github_hosts(self):
+        context, trust = self.certificate()
+        trust["TAINTLOCK_RELEASE_BASE_URL"] = "https://mirror.example"
+        tls = self.serve(context)
+        self.publish(release(fake_binary()), server=tls)
+        self.proxy.tunnels = {f"{host}:443": tls.server_port
+                              for host in (*RELEASE_HOSTS, "mirror.example")}
+        for name, tools in self.downloaders():
+            for host in (*RELEASE_HOSTS, "other.example", "mirror.example:8443"):
+                with self.subTest(name, refused=host):
+                    tls.redirects = {f"/{TAG}/{ASSET}": f"https://{host}/{TAG}/{ASSET}"}
+                    proc = self.install("--no-demo", PATH=tools, **trust)
+                    seen = self.proxy.seen[:]
+                    self.proxy.seen.clear()
+                    self.assertEqual(seen, ["CONNECT mirror.example:443"] * 2)
+                    self.assert_refused(proc, "refused a redirect")
+
+    def test_client_settings_cannot_turn_redirects_back_on(self):
+        tls, _secure, context, trust = self.mirror()
+        other = self.serve(context)
+        self.publish(release(fake_binary()), server=other)
+        start = f"/{TAG}/{ASSET}"
+        settings = self.root / "settings"
+        settings.mkdir()
+        (settings / ".curlrc").write_text("location\nmax-redirs = 9\n")
+        with open(trust["WGETRC"], "a") as wgetrc:
+            wgetrc.write("max_redirect = 9\n")
+        tls.redirects = {start: f"https://127.0.0.1:{other.server_port}{start}"}
+        for name, tools in self.downloaders():
+            with self.subTest(name):
+                proc = self.install("--no-demo", PATH=tools, CURL_HOME=str(settings), **trust)
+                self.assertEqual(other.seen, [])
+                self.assert_refused(proc, "refused a redirect")
 
     def test_no_published_release(self):
         proc = self.install(TAINTLOCK_RELEASE_BASE_URL=None)

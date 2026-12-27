@@ -38,6 +38,12 @@ The [`install.sh`](../../install.sh) at the repository root downloads a tarball 
 you name a release with `--version` or point `TAINTLOCK_RELEASE_BASE_URL` at your own copy.
 `./install.sh --help` lists the options.
 
+It checks each redirect before following it, at most five per file. The project's releases may
+redirect only to `github.com`, `objects.githubusercontent.com` and
+`release-assets.githubusercontent.com`, over HTTPS. A `TAINTLOCK_RELEASE_BASE_URL` may redirect only
+within its own scheme, host and port, and not at all over loopback HTTP. This is tested offline;
+the redirects of the live GitHub hosts are UNVERIFIED.
+
 It is separate from the `install.sh` inside a bundle. It writes no receipt, replaces an
 existing `taintlock` in the target directory, and is undone by deleting that one file. Do not
 use both for the same directory: the bundle's `uninstall.sh` stops if the binary changed.
