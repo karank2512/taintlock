@@ -18,7 +18,7 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 38] = [
+const NON_DECISION_EVENTS: [&str; 39] = [
     "egress_denied",
     "hook_call_conflict",
     "hook_orphan_completion",
@@ -27,6 +27,7 @@ const NON_DECISION_EVENTS: [&str; 38] = [
     "hook_session_start",
     "hook_session_verified",
     "hook_sink_refused",
+    "hook_tool_admitted",
     "hook_tool_completed",
     "hook_tool_denied",
     "hook_tool_failed",
@@ -309,15 +310,18 @@ impl Importer {
             Some(named) => (true, named),
             None => (false, named),
         };
+        let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
         let surface = if tool.starts_with("mcp__") {
             AuditSurface::Mcp
         } else {
-            native_read_surface(vendor, tool)?
+            // A name nobody classified is refused under every policy. Without that refusal the
+            // record does not say what the tool was.
+            native_read_surface(vendor, tool)
+                .or_else(|| refused().then_some(AuditSurface::Supervisor))?
         };
         if named != tool || surface != r.surface {
             return None;
         }
-        let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
         match (surface, skill) {
             (AuditSurface::Shell, _) if refused() => Some(HookCall::RefusedShell),
             // No shell rule refuses such a call, so the other one would not have either.

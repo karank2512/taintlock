@@ -63,9 +63,9 @@ const PROJECT_LAYERS: [&str; 4] = [
 /// Arguments that turn hooks off, or that let a hook source skip review.
 const BYPASS_FLAGS: [&str; 3] = ["--bare", "--safe-mode", "--dangerously-bypass-hook-trust"];
 
-/// Variables removed from the command's environment. They switch hooks off, or make a shell, a
-/// loader or a script runtime run other code first.
-pub const REMOVED_ENV: [&str; 10] = [
+/// Variables removed from the command's environment. They switch hooks off, make a shell, a
+/// loader or a script runtime run other code first, or bring in text of another session.
+pub const REMOVED_ENV: [&str; 11] = [
     "CLAUDE_CODE_SIMPLE",
     "CLAUDE_CODE_SAFE_MODE",
     "BASH_ENV",
@@ -76,6 +76,9 @@ pub const REMOVED_ENV: [&str; 10] = [
     "DYLD_INSERT_LIBRARIES",
     "NODE_OPTIONS",
     "BUN_OPTIONS",
+    // Would let sessions share one task list, whose text `TaskGet` and `TaskList` return unmarked.
+    // UNVERIFIED: the name was not tried with a client.
+    "CLAUDE_CODE_TASK_LIST_ID",
 ];
 
 fn hook_error(what: impl std::fmt::Display) -> TaintLockError {
@@ -1042,6 +1045,11 @@ mod compose_tests {
 
     fn settings(path: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_task_list_shared_between_sessions_is_not_inherited() {
+        assert!(REMOVED_ENV.contains(&"CLAUDE_CODE_TASK_LIST_ID"));
     }
 
     #[test]

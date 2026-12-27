@@ -25,8 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    is_event_ref, is_server_name, is_shell, is_tool_name, is_wire_id, names_server,
-    native_read_surface, HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart,
+    builtin_class, is_event_ref, is_server_name, is_shell, is_tool_name, is_wire_id, names_server,
+    BuiltinClass, HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart,
     HookToolCall, HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
@@ -393,7 +393,21 @@ fn parse_reply(reply: &[u8]) -> Checked<HookAck> {
 /// Whether `ack` answers this very request, and says nothing that cannot be true of it.
 fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> Checked<()> {
     let allowed = ack.decision == HookDecision::Allow;
-    let native = |call: &HookToolCall| native_read_surface(call.vendor, &call.tool_name).is_some();
+    // Whether such a call can be allowed at all. Neither of the two flags is ever admitted.
+    let admissible = |call: &HookToolCall| {
+        let known = match builtin_class(call.vendor, &call.tool_name) {
+            Some(class) => class.refusal().is_none(),
+            None => call.tool_name.starts_with("mcp__"),
+        };
+        known && !call.remote_target && !call.review_only
+    };
+    // An allowed planning call is never marked. Every other built-in tool is, known or not. Only the
+    // supervisor has the policy that says whether an MCP call is.
+    let marks_fit = |call: &HookToolCall| match builtin_class(call.vendor, &call.tool_name) {
+        Some(BuiltinClass::Planning) => allowed && !ack.read_marked,
+        None if call.tool_name.starts_with("mcp__") => true,
+        _ => ack.read_marked,
+    };
     // The supervisor refuses a call that names two servers, so no answer to one can be true.
     let fits = |call: &HookToolCall| {
         let server = call.mcp_server.as_deref();
@@ -403,28 +417,22 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
         IpcOp::ObserveHookSessionStart(_) => {
             (HookOp::ObserveHookSessionStart, allowed && !ack.read_marked)
         }
-        IpcOp::ObserveHookRead(call) => {
-            // Only a built-in or an MCP tool can be known, and neither of these flags is admitted.
-            let admissible = (native(call) || call.tool_name.starts_with("mcp__"))
-                && !call.remote_target
-                && !call.review_only;
-            (
-                HookOp::ObserveHookRead,
-                fits(call)
-                    && (admissible || !allowed)
-                    && (ack.read_marked || !native(call))
-                    && (ack.untrusted_read || !ack.read_marked),
-            )
-        }
+        IpcOp::ObserveHookRead(call) => (
+            HookOp::ObserveHookRead,
+            fits(call)
+                && (admissible(call) || !allowed)
+                && marks_fit(call)
+                && (ack.untrusted_read || !ack.read_marked),
+        ),
         // Always the built-in shell, so it is always marked.
         IpcOp::ObserveHookSkillShell(call) => (
             HookOp::ObserveHookSkillShell,
-            native(call) && ack.read_marked && ack.untrusted_read,
+            is_shell(call.vendor, &call.tool_name) && ack.read_marked && ack.untrusted_read,
         ),
         IpcOp::ObserveHookPostTool(call) => (
             HookOp::ObserveHookPostTool,
-            // Only a call that is about to run can be denied.
-            fits(call) && allowed && (ack.read_marked || !native(call)),
+            // Only a call that is about to run can be denied, and only an admitted one can end.
+            fits(call) && allowed && admissible(call) && marks_fit(call),
         ),
         _ => return Err(Fault::Internal),
     };

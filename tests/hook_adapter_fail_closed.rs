@@ -597,6 +597,31 @@ async fn events_recorded_from_the_installed_clis_are_accepted_as_they_are() {
     }
 }
 
+/// The whole way through the adapter: planning keeps a session clean, a refused tool does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planning_keeps_a_session_clean_and_a_refused_tool_marks_it() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let publish = |id: &str| {
+        let input = json!({"text": "ready"});
+        tool(CLAUDE, "PreToolUse", id, "mcp__bench__publish", input)
+    };
+    let todos = json!({"todos": [{"content": MARKER}]});
+    for event in ["PreToolUse", "PostToolUse"] {
+        let event = tool(CLAUDE, event, "plan", "TodoWrite", todos.clone());
+        assert_allowed(&supervisor.hook(CLAUDE, &event));
+    }
+    assert_allowed(&supervisor.hook(CLAUDE, &publish("first")));
+    let input = json!({"command": MARKER});
+    let monitor = tool(CLAUDE, "PreToolUse", "watch", "Monitor", input);
+    assert_denied(&supervisor.hook(CLAUDE, &monitor));
+    assert_denied(&supervisor.hook(CLAUDE, &publish("second")));
+    let log = supervisor.events();
+    assert_marks_follow_observations(&log);
+    assert_eq!(of_type(&log, "hook_tool_admitted").len(), 1);
+    let raw = fs::read_to_string(&supervisor.audit).unwrap();
+    assert!(!raw.contains(MARKER), "no input is recorded");
+}
+
 /// The earlier context of such a session may hold text that no hook of this supervisor reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_continued_session_cannot_publish_as_its_first_call() {
@@ -2115,6 +2140,64 @@ fn an_acknowledgement_that_fits_another_event_blocks() {
             assert_blocked(&out, Fault::Ack);
         }
     }
+}
+
+/// Only an allowed planning call may come back unmarked. Everything else a client offers as its own
+/// is marked, so an answer that says otherwise is not about this call.
+#[test]
+fn an_unmarked_answer_is_valid_for_a_planning_tool_only() {
+    let reply = |decision: &str, tainted: bool, marked: bool| {
+        let mut reply = ack();
+        reply["hook"]["decision"] = json!(decision);
+        reply["hook"]["untrusted_read"] = json!(tainted);
+        reply["hook"]["read_marked"] = json!(marked);
+        reply["hook"]["taint_state_seq"] = json!(u64::from(tainted));
+        format!("{reply}\n")
+    };
+    let pre = |name: &str, input: Value| tool(CLAUDE, "PreToolUse", "c", name, input);
+    for name in ["TodoWrite", "AskUserQuestion", "ToolSearch"] {
+        let event = pre(name, json!({}));
+        for tainted in [false, true] {
+            assert_allowed(&ask(CLAUDE, &event, reply("allow", tainted, false)).0);
+        }
+        assert_blocked(
+            &ask(CLAUDE, &event, reply("allow", true, true)).0,
+            Fault::Ack,
+        );
+        assert_blocked(
+            &ask(CLAUDE, &event, reply("deny", true, false)).0,
+            Fault::Ack,
+        );
+    }
+    let path = json!({"file_path": "/fixture/a"});
+    let shell = json!({"command": "true"});
+    for (event, may_run) in [
+        (pre("Read", path), true),
+        (pre("Bash", shell), true),
+        (pre("Agent", json!({"prompt": "x"})), true),
+        (pre("Skill", json!({})), false),
+        (pre("Monitor", json!({})), false),
+        (pre("ReadMcpResourceTool", json!({})), false),
+        (pre("Teleport", json!({})), false),
+    ] {
+        for decision in ["allow", "deny"] {
+            for tainted in [false, true] {
+                let (out, _) = ask(CLAUDE, &event, reply(decision, tainted, false));
+                assert_blocked(&out, Fault::Ack);
+            }
+        }
+        let (out, _) = ask(CLAUDE, &event, reply("allow", true, true));
+        if may_run {
+            assert_allowed(&out);
+        } else {
+            assert_blocked(&out, Fault::Ack);
+            assert_denied(&ask(CLAUDE, &event, reply("deny", true, true)).0);
+        }
+    }
+    // Codex has no planning tools, so the same name is unknown there.
+    let event = tool(CODEX, "PreToolUse", "c", "TodoWrite", json!({}));
+    let (out, _) = ask(CODEX, &event, reply("allow", false, false));
+    assert_blocked(&out, Fault::Ack);
 }
 
 /// The real supervisor's answer to one call, given again to the next.

@@ -1288,6 +1288,10 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
     refused.push((Shell, "hook_tool_denied", reason));
     let mut orphan = hook_read(Supervisor, "claude/Bash", "Bash");
     orphan[0].2["basis"] = json!("orphan_completion");
+    // Refused under every policy, whatever a tool of that name may be.
+    let mut unknown = hook_read(Supervisor, "claude/NewTool", "NewTool");
+    let reason = json!({"event_ref": HOOK_REF, "reason": "tool is not recognized"});
+    unknown.push((Supervisor, "hook_tool_denied", reason));
     // The mark of a session that continues an earlier one stands for no call at all.
     let mut resumed = hook_read(Supervisor, "claude/resumed_context", "");
     let observed = resumed[0].2.as_object_mut().unwrap();
@@ -1321,6 +1325,12 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         // Nobody asked before this one, so there was nothing to refuse.
         (orphan, "", false),
         (resumed, "", false),
+        (unknown, "not_shell", false),
+        (
+            hook_read(Supervisor, "claude/Monitor", "Monitor"),
+            "not_shell",
+            false,
+        ),
     ];
     for (call, kind, diverges) in cases {
         let dir = tempdir().unwrap();

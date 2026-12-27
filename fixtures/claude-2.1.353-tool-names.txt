@@ -1,0 +1,54 @@
+# Built-in tool names of Claude Code 2.1.353, one per line.
+#
+# Collected from the type list the client ships, from strings in its binary and from tools it was
+# seen to offer. This is NOT a recording of a live session. Names marked UNVERIFIED are guesses at
+# what a hook reports. Replace this list with recorded names before relying on it.
+Read
+Edit
+Write
+NotebookEdit
+Glob
+Grep
+Bash
+PowerShell
+WebFetch
+WebSearch
+Agent
+Workflow
+TodoWrite
+TaskCreate
+TaskUpdate
+TaskGet
+TaskList
+TaskStop
+AskUserQuestion
+EnterPlanMode
+ExitPlanMode
+ToolSearch
+ScheduleWakeup
+ReportFindings
+Skill
+ListMcpResourcesTool  # UNVERIFIED
+ReadMcpResourceTool  # UNVERIFIED
+ReadMcpResourceDir  # UNVERIFIED
+RefreshMcpTools  # UNVERIFIED
+Monitor
+EnterWorktree
+ExitWorktree
+LSP
+RemoteTrigger
+CronCreate
+CronDelete
+CronList
+PushNotification
+Artifact
+Projects  # UNVERIFIED
+ReadNotifications  # UNVERIFIED
+SendMessage
+ListAgents
+ProposeSkills  # UNVERIFIED
+SavePlugin
+SendToProject
+ProposeGoal  # UNVERIFIED
+ShowOnboardingRolePicker  # UNVERIFIED
+OfferChromeSetup  # UNVERIFIED

@@ -355,8 +355,8 @@ hook here saw. The records are `source_read_observed` with `policy_rule: hooks.r
 and `resume` were recorded from an installed client. The other three names, and which session id each
 of them carries, are UNVERIFIED.
 
-**Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
-`taint_marked_untrusted`, and only then answers.
+**Before a call.** Unless a rule below says otherwise, the supervisor raises `UNTRUSTED_READ`, writes
+`source_read_observed` and `taint_marked_untrusted`, and only then answers.
 
 * Every shell command counts as a read, because parsing commands for reads would miss some. With
   `deny` it is also refused, see [above](#denying-the-shell). With `prompt` and
@@ -383,8 +383,24 @@ of them carries, are UNVERIFIED.
   trusts the name. It does not show which program answers, so route the server through
   `taintlock mcp-proxy`, which pins its tool schemas. `prompt` denies here, because nobody can
   answer within the deadline.
-* Unknown tools and Codex calls with a remote target are denied. This includes tools a newer vendor
-  version adds.
+* Claude Code's own tools are listed by name, for version 2.1.353:
+
+| Tools | Answer |
+| :--- | :--- |
+| `Read`, `Edit`, `Write`, `NotebookEdit`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `Workflow` | allowed and marked |
+| `Bash`, `PowerShell` | marked, and refused where the policy denies the shell |
+| `TodoWrite`, `TaskCreate`, `TaskUpdate`, `TaskGet`, `TaskList`, `TaskStop`, `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `ToolSearch`, `ScheduleWakeup`, `ReportFindings` | allowed and not marked, recorded as `hook_tool_admitted` |
+| `Skill` | refused and marked, until a live run shows that its shell lines stay off |
+| `Monitor`, `EnterWorktree`, `ExitWorktree`, `LSP`, which can run code that no shell hook reports | refused and marked |
+| Tools that write to a cloud service, reach other sessions or outlive this one, onboarding tools, and the tools for MCP resources | refused and marked |
+| Any other name, such as a tool of a newer version | refused and marked |
+
+* The tools for MCP resources name their server only in their input, which is not sent, so the policy
+  cannot be asked about it.
+* The names come from the client's type list and binary. No live session was recorded. The ones marked
+  UNVERIFIED in `fixtures/claude-2.1.353-tool-names.txt` may be spelled differently, and are then
+  refused as unknown.
+* Codex calls with a remote target are denied.
 * A session can hold 65,536 calls. New ones are refused after that, so a call id is never forgotten
   and cannot be used twice.
 
