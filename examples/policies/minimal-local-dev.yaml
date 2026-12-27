@@ -35,7 +35,9 @@ taint:
     external_write: prompt        # HTTP writes such as POST through the proxy
     mcp_external_write: deny      # MCP tools with `sink: external_write`
     mcp_exec: deny                # MCP tools with `sink: exec`
-    shell_network_write: prompt   # git push, gh writes and ssh; needs --enable-shims
+    # git push, gh writes and ssh; needs --enable-shims. `deny` turns off the whole shell of the
+    # agent instead, see strict-shell-deny.yaml.
+    shell_network_write: prompt
   trusted_read_hosts: []
 
 sandbox:

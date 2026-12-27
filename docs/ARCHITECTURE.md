@@ -89,6 +89,7 @@ Sinks are evaluated by one pure function shared with `taintlock replay`
 | MCP tool with `sink: external_write` | allow | `mcp_external_write` |
 | MCP tool with `sink: exec` | allow | `mcp_exec` |
 | `git push`, `gh` writes, `ssh` through shims | allow | `shell_network_write` |
+| Any shell call or skill command that a hook announces, with `shell_network_write: deny` | deny, because the call itself is marked first | deny |
 
 Each key is `deny` or `prompt`. For `prompt`, `--non-interactive` chooses what happens:
 
@@ -163,9 +164,10 @@ A complete policy is in
 ## Vendor hooks (experimental)
 
 `run --require-hooks <claude|codex>` marks a session before a built-in tool runs, using the
-vendor's own hooks. **A hook only marks reads and decides listed MCP calls.** It does not look inside
-a shell command, so it does not gate `git push`, `gh` or `ssh`. For that, add
-[`--enable-shims`](#shell-shims) or put the action behind an MCP tool with a sink.
+vendor's own hooks. **A hook marks reads and decides listed MCP calls. It does not look inside a shell
+command.** With the default `shell_network_write: prompt` it therefore does not gate `git push`, `gh`
+or `ssh`. For that, add [`--enable-shims`](#shell-shims), put the action behind an MCP tool with a
+sink, or [deny the shell](#denying-the-shell) altogether.
 
 What has been tested, always without a live model:
 
@@ -181,6 +183,7 @@ The `codex` client test therefore shows that its hooks reach the adapter. It doe
 
 ```bash
 # As files the agent cannot write, outside the workspace.
+mkdir -p -m 700 ~/.local/share/taintlock-hooks
 taintlock hook-config emit --vendor claude --vendor-bin "$(command -v claude)" \
   --output-dir ~/.local/share/taintlock-hooks
 taintlock run --require-hooks claude --audit ~/.local/share/taintlock-audit.jsonl \
@@ -194,6 +197,69 @@ from `/etc/codex/requirements.toml`, which an administrator has to install (`--i
 **What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
 path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
 is recorded with `launch: arbitrary_command` and `qualification_eligible: false`.
+
+### Denying the shell
+
+`shell_network_write: deny` turns the agent's shell off. A single command can read a secret and send
+it, and it can do so through `curl`, an interpreter or an absolute path that no shim sees. So the hook
+does not judge commands. It refuses all of them, from the first call of a clean session on, `ls`
+included. File tools and listed MCP tools keep their own rules.
+
+```bash
+mkdir -p -m 700 ~/.local/share/taintlock-hooks
+taintlock hook-config emit --vendor claude --deny-shell --vendor-bin "$(command -v claude)" \
+  --output-dir ~/.local/share/taintlock-hooks
+taintlock wrap claude --audit ~/.local/share/taintlock-audit.jsonl \
+  --require-hooks ~/.local/share/taintlock-hooks/hook-manifest.json
+```
+
+* **What may start.** Only the pinned `claude` binary, with a hook configuration made with
+  `--deny-shell`. `run`, `wrap` and the library refuse anything else before it starts, `--enable-shims`
+  alone and `--hook-arbitrary-command` included. `--non-interactive` makes no difference, because the
+  policy asks nobody. Codex is refused as well: its managed hooks were never tried.
+* **What the operator sees.** A notice on standard error before the command starts, also from
+  `wrap --dry-run`. The default `prompt` starts as before and prints nothing about it.
+* **What the agent sees.** A fixed text that the policy disables every shell call and that another try
+  or another shell will not help. It repeats nothing from the call.
+* **What is recorded.** For each call the read, its mark and one `taint_sink_denied` with the path
+  `hook://claude/<tool>`, or `hook://claude/skill/<tool>` for a skill's command. There is no command in
+  it and no payload digest, because nobody saw a payload. No end is expected for the call. If one is
+  reported, the call ran after all, and the session is invalidated.
+* **What the session claims.** `session_start` holds the rule (`shell_network_write`), how the command
+  was started (`launch`) and the plan (`shell_enforcement`):
+
+| `shell_enforcement` | Rule | Meaning |
+| :--- | :--- | :--- |
+| `shell_denied` | `deny` | the hooks refuse every shell call the pinned vendor reports |
+| `path_shims_partial` | `prompt` | the shims ask about `git`, `gh` and `ssh` found through `PATH`, and nothing else |
+| `none` | `prompt` | nothing asks about what a shell sends |
+
+Whether the hooks held up is recorded apart from that, when the session ends.
+
+A refusal by the hook comes before the command exists. A refusal by a [shim](#shell-shims) comes from a
+process that already runs, and shows as exit code `126`.
+
+How far this was checked:
+
+| With `claude` 2.1.353 | Offline, scripted model | Live model |
+| :--- | :--- | :--- |
+| `PreToolUse` refusal stops `curl`, `python3`, `gh` and `git push` | yes | no |
+| `PreSkillShellCommand` refusal stops a user's skill command | yes | no |
+| `disableSkillShellExecution` alone stops it | yes | no |
+| Skills that come with the program or from an administrator | no | no |
+
+What it does not cover:
+
+* **Calls the client does not report.** The refusal is an answer to a hook. A client that skips a hook,
+  or ignores the answer, runs its shell. The sandbox and the proxy are then the only limits.
+* **Commands that are not the agent's.** What the client starts on its own account, such as a command
+  from its settings or an MCP server, is no tool call. Which hooks report it was not examined.
+* **Web tools.** `WebFetch` and `WebSearch` are no shells. They are marked as reads and allowed, and a
+  URL can carry data out. No rule covers them yet.
+* **Later effects.** The agent can still edit a script, a build file or a Git hook that someone runs
+  after the session.
+
+### What the hooks pin and check
 
 **What is pinned.** The canonical path and digest of the vendor executable and of `taintlock`, and
 the generated hook file. Nothing else is bound to the session: not the interpreter behind a script
@@ -258,7 +324,8 @@ prompts and results are not sent or logged.
 | Result | Exit code | Output |
 | :--- | :--- | :--- |
 | Recorded, call may continue | `0` | none, so the vendor's own permission rules still apply |
-| Denied by policy | `0` | one fixed JSON denial on standard output |
+| Denied by policy | `0` | a JSON denial on standard output, with one of two fixed reasons |
+| Skill command denied by policy | `2` | the fixed reason for a denied shell on standard error |
 | Anything else: bad input, no supervisor, wrong answer, 2 second deadline | `2` | a fixed reason on standard error, if it can still be written |
 
 * The deadline covers the whole process, including the output. If nobody reads the output, the
@@ -272,6 +339,7 @@ prompts and results are not sent or logged.
 `taint_marked_untrusted`, and only then answers.
 
 * Every shell command counts as a read, because parsing commands for reads would miss some. With
+  `deny` it is also refused, see [above](#denying-the-shell). With `prompt` and
   `--enable-shims`, a `git push` that the agent runs through its shell tool is therefore checked in
   a session that is already marked, even as the first call. Without shims nothing checks it.
 * Claude Code runs shell lines in the text of a skill or custom command (`` !`command` ``) itself.
@@ -359,6 +427,8 @@ in the session's temporary directory and disappear with it.
   only the network and filesystem confinement still applies.
 
 ## Pending workflow (simulated)
+
+This needs `shell_network_write: prompt`. With `deny` there is no shell call to hold.
 
 With `--non-interactive deny` a gated shell command exits `126` and nothing is kept. With
 `hold` it is refused in the same way, but the shim exits `75` and an inspectable record is

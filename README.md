@@ -118,11 +118,12 @@ outbound writes: `deny` or `prompt`. `allow` after an untrusted read is not a va
 
 | Policy key | Covers |
 | :--- | :--- |
-| `shell_network_write` | `git push`, `gh` writes and `ssh`, through optional `PATH` shims (`--enable-shims`) |
+| `shell_network_write: prompt` (default) | `git push`, `gh` writes and `ssh`, through optional `PATH` shims (`--enable-shims`) |
+| `shell_network_write: deny` | every shell call Claude Code reports, harmless ones included, from the first one on. It is refused before it runs. Starts only with [pinned hooks](docs/ARCHITECTURE.md#denying-the-shell) |
 | `external_write` | HTTP `POST`, `PUT`, `PATCH` and `DELETE` through the proxy, except to `llm_hosts` |
 | `mcp_external_write`, `mcp_exec` | MCP tools you classify as external writes or execution |
 
-Local work such as edits, builds, `git diff` and `git commit` is not gated. The mark is
+With `prompt`, local work such as edits, builds, `git diff` and `git commit` is not gated. The mark is
 conservative, so expect some false stops: any untrusted read gates later writes, related or not.
 
 Start from a commented policy in [examples/policies/](examples/policies/):
@@ -131,15 +132,17 @@ Start from a commented policy in [examples/policies/](examples/policies/):
   decision needed for shell writes after an untrusted read
 * [mcp-resource-rules.yaml](examples/policies/mcp-resource-rules.yaml): one MCP tool, with
   trusted docs and untrusted external issues
-* [strict-shell-deny.yaml](examples/policies/strict-shell-deny.yaml): refuse, never hold
+* [strict-shell-deny.yaml](examples/policies/strict-shell-deny.yaml): no shell at all for
+  the agent, and nothing is held. Needs `--require-hooks claude`
 
 The vendor templates in [profiles/](profiles/) are for offline validation and dry runs.
 
 ### 3. Hold it, review it in the morning
 
 With `--non-interactive hold`, a **shell** write that would prompt is held for review
-(exit `75`) as a pending record. A `deny` decision still blocks it immediately (exit `126`)
-without creating a pending record. Gated HTTP and MCP writes are denied, not held.
+(exit `75`) as a pending record. A write that the shim refuses exits `126` and leaves no pending
+record. Gated HTTP and MCP writes are denied, not held. With `shell_network_write: deny` the hook
+refuses the agent's call earlier, so no shim runs and there is no exit code.
 
 ```bash
 taintlock run --enable-shims --non-interactive hold \
@@ -197,7 +200,12 @@ that is unknown, and the report says so. The Python
   filesystem confinement applies.
 * **Required hooks are not proof.** They fail closed inside TaintLock, but a tool call the
   vendor never reports is not seen, and without root the hook files belong to the same user as
-  the agent. They mark a session. They do not gate `git`, `gh` or `ssh` without shims.
+  the agent. With the default `prompt` they mark a session and do not gate `git`, `gh` or `ssh`
+  without shims.
+* **A denied shell is as good as the client's reports.** `shell_network_write: deny` refuses the
+  shell calls and skill commands that Claude Code announces through its hooks. That was checked
+  offline with one build and a scripted model, not in a live session. Web tools are not shells:
+  `WebFetch` and `WebSearch` are marked as reads and not refused.
 * **Only outbound writes are gated.** A `GET` can carry data in its URL to an allowlisted host,
   and `tunnel_hosts` traffic is opaque. Keep both lists short.
 * **Linux grants the whole workspace.** Landlock does not carve out `.env`, `.git/hooks`,

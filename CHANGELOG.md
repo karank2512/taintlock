@@ -26,6 +26,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   binary pinned with `hook-config emit --vendor-bin` starts, unless `--hook-arbitrary-command` is
   given. A session with a tool call that never completed is recorded as `hook_session_incomplete`
   and fails.
+* `shell_network_write: deny` refuses every shell call and every skill shell command that Claude Code
+  reports through its hooks, before it runs. `hook-config emit --deny-shell` also turns skill
+  commands off in the client. Checked offline with one build and a scripted model.
+* Hook events `PostToolUseFailure` and `PreSkillShellCommand` of Claude Code.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
@@ -39,6 +43,11 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Changed
 
+* A policy with `shell_network_write: deny` starts only with verified hooks of a pinned Claude Code
+  binary. Before, `run` accepted it with shims, which cover `git`, `gh` and `ssh` found through
+  `PATH`, or with nothing at all. `prompt`, the default, works as before.
+* `session_start` records the shell rule, how the command was launched and what enforces the rule.
+* Hook configurations for Claude Code register two more events. Generate them again.
 * The README is shorter and puts platform support and limits before the reference material.
   Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 * A failed audit write through the supervisor socket or the HTTP proxy now closes every gate of the

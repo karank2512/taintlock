@@ -26,6 +26,8 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
   only the adapter was tested, with hooks in a user file trusted by hash. `--require-hooks codex`
   needs a root-managed `/etc/codex/requirements.toml` and has not been tried with the real client.
   Hooks mark reads. Gating `git`, `gh` and `ssh` needs `--enable-shims` or an MCP sink.
+* **Denying the shell.** `shell_network_write: deny` refuses every shell call and skill command that
+  Claude Code reports. Still open: a live session, skills that ship with the client, and Codex.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 
@@ -46,6 +48,7 @@ disposable account, covering login, token renewal, reads, a hold and recovery fr
 
 * Write protection for the pending store, mock sink, policy and audit log.
 * Protecting workspace files such as `.env` and `.git/hooks` on Linux.
+* A rule for a vendor's web tools (`WebFetch`, `WebSearch`), which hooks mark but do not gate.
 * Better defaults for home-directory toolchains and Git configuration under Landlock.
 * Windows, which needs a separate confinement design.
 

@@ -1,13 +1,26 @@
-# Strict policy: after an untrusted read, refuse every gated outbound action.
+# Strict policy: the agent gets no shell, and every other gated action is refused after an
+# untrusted read.
 #
-# `deny` never asks and never creates a pending record, so there is nothing to approve later,
-# even under `--non-interactive hold`. A refused shell command exits 126. Use `prompt` instead
-# if you want to review held actions.
+# `shell_network_write: deny` refuses every shell call that Claude Code reports, from the first
+# one on and before it runs, `ls` and `git status` included. One command can read and send, so
+# there is no harmless kind to let through. The agent can still use its file tools. For most work
+# the default `prompt` is the better choice: it leaves the shell on and asks about `git push`,
+# `gh` writes and `ssh` through --enable-shims.
 #
-# Copy to your project root as `taintlock.yaml`, then:
+# `deny` never asks and never creates a pending record, so there is nothing to approve later.
+#
+# It starts only with verified hooks of a pinned Claude Code binary. Shims alone, another command
+# and Codex are refused, because nothing would stop their shell. Copy this file to your project
+# root as `taintlock.yaml`, then:
 #
 #   taintlock validate --config taintlock.yaml
-#   taintlock run --enable-shims --non-interactive deny -- <command>
+#   mkdir -p -m 700 ~/.local/share/taintlock-hooks
+#   taintlock hook-config emit --vendor claude --deny-shell \
+#     --vendor-bin "$(command -v claude)" --output-dir ~/.local/share/taintlock-hooks
+#   taintlock wrap claude --audit ~/.local/share/taintlock-audit.jsonl \
+#     --require-hooks ~/.local/share/taintlock-hooks/hook-manifest.json
+#
+# Checked offline with one build of Claude Code and a scripted model, never with a live one.
 version: 1
 
 profile:
@@ -27,9 +40,8 @@ taint:
     external_write: deny
     mcp_external_write: deny
     mcp_exec: deny
-    # Covers `git push`, `gh` writes and `ssh`, and only when the session runs with
-    # --enable-shims. The shims are found through PATH: calling /usr/bin/git directly skips
-    # them, and OS confinement is then the only remaining limit.
+    # Every shell call and every shell command in a skill, as far as Claude Code reports them. It
+    # does not wait for an untrusted read. Web tools have no rule here: they are marked as reads.
     shell_network_write: deny
   trusted_read_hosts: []
 
