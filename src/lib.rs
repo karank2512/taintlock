@@ -22,6 +22,7 @@ pub mod replay;
 pub mod reposcan;
 pub mod sandbox;
 pub mod scrubber;
+pub mod shell_door;
 pub mod shims;
 pub mod taint;
 pub mod timeutil;

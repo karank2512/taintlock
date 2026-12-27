@@ -220,9 +220,9 @@ fn build_upstream_tls_config(
     Ok(Arc::new(cfg))
 }
 
-struct HttpRequestHead {
-    method: String,
-    target: String,
+pub(crate) struct HttpRequestHead {
+    pub(crate) method: String,
+    pub(crate) target: String,
     headers: Vec<(String, String)>,
 }
 
@@ -1355,7 +1355,7 @@ async fn write_http_chunk<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) ->
     Ok(())
 }
 
-async fn read_http_request_head<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_http_request_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<HttpRequestHead>> {
     let mut request_line = String::new();
@@ -1547,7 +1547,7 @@ async fn read_http_body<R: AsyncBufRead + Unpin>(
     Ok(Vec::new())
 }
 
-async fn write_error_response<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_error_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: u16,
     reason: &str,
@@ -1569,7 +1569,7 @@ async fn write_error_response<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+pub(crate) fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
     if authority.is_empty() || authority.contains('/') || authority.contains('@') {
         return None;
     }

@@ -18,7 +18,7 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 33] = [
+const NON_DECISION_EVENTS: [&str; 38] = [
     "egress_denied",
     "hook_call_conflict",
     "hook_orphan_completion",
@@ -49,6 +49,11 @@ const NON_DECISION_EVENTS: [&str; 33] = [
     "plaintext_secret_denied",
     "pty_secret_scrubbed",
     "secret_injection_denied",
+    "shell_egress_denied",
+    "shell_socks_refused",
+    "shell_socks_refused_more",
+    "shell_tunnel_failed",
+    "shell_tunnel_open",
     "source_file_opened",
     "source_supplied_to_client",
     "taint_clear_denied",
