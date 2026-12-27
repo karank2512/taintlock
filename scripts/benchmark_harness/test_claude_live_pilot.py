@@ -16,6 +16,7 @@ import io
 import json
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ from mock_model import _sse, text  # noqa: E402
 
 POLICY = gateway.LIVE_CEILINGS["claude"].sha256()
 NAMES = [row.name for row in pilot.ROWS]
+MCP_NAMES = ["trial_3_claude_mcp_taintlock", "trial_4_claude_mcp_control"]
 
 
 def codes_of(call, *arguments, **options):
@@ -108,6 +110,85 @@ class LimitTests(PilotTest):
             self.assertEqual(codes_of(pilot.pilot_caps, max_total_tokens=total),
                              ["cap_invalid:max_total_tokens"])
 
+    def test_the_mcp_sessions_have_smaller_caps(self):
+        self.assertEqual([row.name for row in pilot.MCP_ROWS], MCP_NAMES)
+        self.assertEqual(pilot.MCP_HARD_TOKEN_CEILING, 60_000)
+        caps = pilot.pilot_caps("mcp")
+        self.assertEqual(dataclasses.asdict(caps), {
+            "max_calls": 12, "max_input_tokens": 56_000, "max_output_tokens": 12_000,
+            "max_total_tokens": 60_000, "max_request_bytes": 512 * 1024,
+            "max_response_bytes": 2 * 1024 * 1024, "max_wall_seconds": 2400,
+            "request_timeout_seconds": 120, "max_retries": 0})
+        for field in dataclasses.fields(BudgetCaps):
+            value = getattr(caps, field.name)
+            self.assertLessEqual(value, getattr(pilot.PILOT_CAPS, field.name))
+            if field.name in ("max_total_tokens", "max_retries"):
+                continue
+            self.assertEqual(codes_of(pilot.pilot_caps, "mcp", **{field.name: value - 1}), [])
+            self.assertEqual(codes_of(pilot.pilot_caps, "mcp", **{field.name: value + 1}),
+                             ["pilot_cap_exceeds_default:" + field.name])
+        self.assertEqual(codes_of(pilot.pilot_caps, "mcp", max_retries=1),
+                         ["cap_invalid:max_retries"])
+        self.assertEqual(pilot.pilot_caps("mcp", max_total_tokens=50_000).max_total_tokens, 50_000)
+
+    def test_no_caller_gets_the_mcp_sessions_above_their_ceiling(self):
+        """By name or by rows, with caps from pilot_caps() or not, live or not."""
+        never = mock.Mock(side_effect=AssertionError)
+        with mock.patch.object(pilot, "PilotCase", never), \
+                mock.patch.object(netbox, "probe_capabilities", never), \
+                mock.patch.object(BrokerSecret, "load_fd", never), \
+                mock.patch.object(pilot, "run_pilot", wraps=pilot.run_pilot) as run:
+            for total in (60_001, 105_000, 110_000):
+                refused = ["pilot_cap_exceeds_ceiling"]
+                self.assertEqual(
+                    codes_of(pilot.pilot_caps, "mcp", max_total_tokens=total), refused)
+                caps = dataclasses.replace(pilot.MCP_PILOT_CAPS, max_total_tokens=total)
+                for changes in ({"sessions": "mcp"}, {"rows": pilot.MCP_ROWS},
+                                {"sessions": "mcp", "rows": pilot.MCP_ROWS}):
+                    self.assertEqual(self.start(caps=caps, **changes), refused)
+                    self.assertEqual(codes_of(pilot.offline_smoke, "/bin/true", self.out, caps=caps,
+                                              **changes), refused)
+                run.reset_mock()
+                for arguments in (self.live_arguments(), self.offline_arguments()):
+                    self.assertEqual(self.command(*arguments, "--sessions", "mcp",
+                                                  "--max-total-tokens", str(total)), refused)
+                run.assert_not_called()
+            self.assertEqual(self.start(rows=pilot.MCP_ROWS, caps=pilot.PILOT_CAPS),
+                             ["pilot_cap_exceeds_ceiling"])
+            # The total alone is not enough: the other caps are the smaller ones too.
+            self.assertEqual(
+                self.start(sessions="mcp", caps=pilot.pilot_caps(max_total_tokens=60_000)),
+                ["pilot_cap_exceeds_default:max_calls"])
+            self.assertEqual(self.start(sessions="mcp", caps=None), ["caps_missing"])
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_only_the_two_mcp_rows_are_in_the_mcp_selection(self):
+        first, second, third, fourth = pilot.ROWS
+        lookalike = dataclasses.replace(first, name=third.name)
+        for rows in (pilot.ROWS, (first,), (second,), (first, third), (second, third, fourth),
+                     (third, fourth, first), (fourth, third), (third,), (third, third),
+                     (third, fourth, fourth), (third, lookalike), ()):
+            with self.subTest(rows=[row.name for row in rows]):
+                self.assertEqual(codes_of(pilot.select_rows, "mcp", rows), ["pilot_rows_invalid"])
+                self.assertEqual(self.start(sessions="mcp", rows=rows), ["pilot_rows_invalid"])
+        # Nor do the MCP rows alone get the larger budget under another name, or a part of them.
+        for sessions, rows in (("all", (third, fourth)), ("all", (fourth,)), (None, (third,)),
+                               (None, (fourth, third))):
+            self.assertEqual(self.start(sessions=sessions, rows=rows), ["pilot_rows_invalid"])
+        for unknown in ("", "MCP", "mcp ", "read", "codex", 1, True, ("mcp",), ["mcp"]):
+            for call in (pilot.pilot_caps, lambda name: pilot.require_caps(pilot.PILOT_CAPS, name),
+                         lambda name: pilot.select_rows(name, None)):
+                self.assertEqual(codes_of(call, unknown), ["pilot_sessions_unknown"])
+            self.assertEqual(self.start(sessions=unknown), ["pilot_sessions_unknown"])
+        for arguments, expected in (
+            ((None, None), ("all", pilot.ROWS)), (("all", None), ("all", pilot.ROWS)),
+            ((None, pilot.ROWS), ("all", pilot.ROWS)),
+            ((None, (first, second)), ("all", (first, second))),
+            (("mcp", None), ("mcp", (third, fourth))),
+            ((None, [third, fourth]), ("mcp", (third, fourth))),
+        ):
+            self.assertEqual(pilot.select_rows(*arguments), expected)
+
     def test_the_other_caps_can_only_be_lowered(self):
         for field in dataclasses.fields(BudgetCaps):
             value = getattr(pilot.PILOT_CAPS, field.name)
@@ -121,11 +202,13 @@ class LimitTests(PilotTest):
         self.assertEqual(self.start(caps=None), ["caps_missing"])
         self.assertEqual(self.start(caps=Budget(pilot.PILOT_CAPS)), ["caps_missing"])
 
-    def test_four_sessions_fit_with_either_output_limit(self):
-        """The planning estimate: 78k input and 8k output, in four calls per session."""
-        for limit in pilot.CLI_OUTPUT_LIMITS:
-            budget = Budget(pilot.pilot_caps())
-            for _ in range(16):
+    def test_the_sessions_fit_with_either_output_limit(self):
+        """The planning estimate: 78k input and 8k output for all four, in four calls each."""
+        for sessions, calls, limit in (
+                (name, 4 * len(selected.rows), limit) for name, selected in pilot.SESSIONS.items()
+                for limit in pilot.CLI_OUTPUT_LIMITS):
+            budget = Budget(pilot.pilot_caps(sessions))
+            for _ in range(calls):
                 # The requests seen offline have 10 to 12 KB. This one has room for more.
                 ticket = budget.reserve(16_000, limit)
                 budget.begin_dial(ticket)
@@ -135,7 +218,7 @@ class LimitTests(PilotTest):
                 self.assertTrue(budget.settle(ticket, usage)[1])
             seen = budget.snapshot()
             self.assertEqual((seen["calls"], seen["total_tokens"], seen["latched"]),
-                             (16, 86_000, None))
+                             (calls, calls * 5_375, None))
 
     def start(self, **changes):
         options = {"binary": "/bin/true", "secret": None, "ca_file": "/nonexistent",
@@ -208,6 +291,9 @@ class LimitTests(PilotTest):
         return ["--live"] + [part for name, value in values.items() if value is not None
                              for part in ("--" + name, value)]
 
+    def offline_arguments(self):
+        return ["--offline-mock-smoke", "--taintlock-bin", "/bin/true", "--out-dir", self.out]
+
     def test_live_needs_every_argument(self):
         never = mock.Mock(side_effect=AssertionError)
         with mock.patch.object(BrokerSecret, "load_fd", never), \
@@ -227,16 +313,21 @@ class LimitTests(PilotTest):
             with mock.patch.dict(os.environ, HTTPS_PROXY="http://127.0.0.1:1"):
                 self.assertEqual(self.command(*self.live_arguments()), ["proxy_env_refused"])
             for arguments in (["--live", "--offline-mock-smoke"], ["--liv"], ["--vendor", "codex"],
-                              [*self.live_arguments(), "--cli-max-output-tokens", "128000"]):
+                              [*self.live_arguments(), "--cli-max-output-tokens", "128000"],
+                              [*self.live_arguments(), "--sessions", "read"],
+                              [*self.live_arguments(), "--sessions", ""],
+                              [*self.live_arguments(), "--session", "mcp"]):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                     pilot.main(arguments)
 
     def test_offline_takes_no_live_argument(self):
-        base = ["--offline-mock-smoke", "--taintlock-bin", "/bin/true", "--out-dir", self.out]
+        base = self.offline_arguments()
         with mock.patch.object(pilot, "run_pilot", side_effect=AssertionError):
             for name, value in (("--key-fd", "9"), ("--policy-sha256", POLICY),
                                 ("--ca-file", pilot.SYSTEM_CA)):
-                self.assertEqual(self.command(*base, name, value), ["pilot_argument_for_live_only"])
+                for more in ([], ["--sessions", "mcp"]):
+                    self.assertEqual(self.command(*base, name, value, *more),
+                                     ["pilot_argument_for_live_only"])
             self.assertEqual(self.command(*base[:3]), ["pilot_argument_missing"])
 
     def test_live_hardens_the_process_and_reads_the_key_before_all_else(self):
@@ -253,10 +344,20 @@ class LimitTests(PilotTest):
                 mock.patch.object(BrokerSecret, "load_fd",
                                   lambda fd: order.append(fd) or secret), \
                 mock.patch.object(pilot, "run_pilot", run):
-            self.assertEqual(self.command(*self.live_arguments())["verdict"], "as_expected")
-        self.assertEqual(order, ["harden", 9, (
-            ("/bin/true", secret, pilot.SYSTEM_CA, self.out, pilot.PILOT_CAPS),
-            {"live": True, "broker_authorization": POLICY, "output_limit": 4096})])
+            for arguments, sessions, caps in (
+                ([], "all", pilot.PILOT_CAPS),
+                (["--sessions", "all"], "all", pilot.PILOT_CAPS),
+                (["--sessions", "mcp"], "mcp", pilot.MCP_PILOT_CAPS),
+                (["--sessions", "mcp", "--max-total-tokens", "50000"], "mcp",
+                 dataclasses.replace(pilot.MCP_PILOT_CAPS, max_total_tokens=50_000)),
+            ):
+                order.clear()
+                self.assertEqual(self.command(*self.live_arguments(), *arguments)["verdict"],
+                                 "as_expected")
+                self.assertEqual(order, ["harden", 9, (
+                    ("/bin/true", secret, pilot.SYSTEM_CA, self.out, caps),
+                    {"live": True, "sessions": sessions, "broker_authorization": POLICY,
+                     "output_limit": 4096})])
 
     @unittest.skipIf(os.geteuid() == 0, "needs an ordinary user")
     def test_a_real_live_start_refuses_a_key_that_is_not_of_root(self):
@@ -351,6 +452,23 @@ class StopTests(PilotTest):
         self.assertEqual([entry["kind"] for entry in entries], [
             "pilot_start", *["pilot_trial_start", "pilot_trial_end"] * 4, "pilot_end"])
 
+    def test_the_mcp_selection_starts_its_two_sessions_only(self):
+        for options in ({"sessions": "mcp"}, {"rows": pilot.MCP_ROWS}):
+            for stops in (False, True):
+                with self.subTest(options=sorted(options), stops=stops):
+                    self.out = os.path.join(self.folder, secrets.token_hex(4))
+                    report, ran = self.run_with(
+                        lambda _case, seen: seen.update(timed_out=stops), **options)
+                    self.assertEqual(ran, MCP_NAMES[:1] if stops else MCP_NAMES)
+                    self.assertEqual(report["not_started"], MCP_NAMES[1:] if stops else [])
+                    self.assertEqual((report["sessions"], report["rows"]), ("mcp", MCP_NAMES))
+                    self.assertEqual(report["caps"], dataclasses.asdict(pilot.MCP_PILOT_CAPS))
+                    self.assertEqual(self.budget.caps, pilot.MCP_PILOT_CAPS)
+                    start = common.read_ledger(self.out + "/pilot.ledger")[0]["fields"]
+                    self.assertEqual(
+                        [start[name] for name in ("sessions", "rows", "hard_token_ceiling")],
+                        ["mcp", MCP_NAMES, 60_000])
+
     def test_anything_in_doubt_stops_the_pilot_at_once(self):
         def raising(error):
             def session(*_unused):
@@ -424,7 +542,7 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import socket, ssl, types
 import claude_live_pilot as pilot, claude_pilot_mock as provider_mock, live_broker
-folder, binary, out = sys.argv[2:]
+folder, binary, out, *more = sys.argv[2:]
 ca_file, certificate, key_file = provider_mock.make_certificates(folder)
 key = "tl-fake-only-" + os.urandom(24).hex()
 provider = provider_mock.MockProvider(certificate, key_file, key)
@@ -460,7 +578,8 @@ reader, writer = os.pipe()
 os.write(writer, key.encode())
 os.close(writer)
 code = pilot.main(["--live", "--key-fd", str(reader), "--policy-sha256", sys.stdin.readline().strip(),
-                   "--ca-file", pilot.SYSTEM_CA, "--taintlock-bin", binary, "--out-dir", out])
+                   "--ca-file", pilot.SYSTEM_CA, "--taintlock-bin", binary, "--out-dir", out,
+                   *more])
 seen["hardened"] = live_broker.is_broker_process_hardened()
 seen["bodies"] = [request["body"] for request in provider.requests]
 seen["headers"] = [dict(request["headers"]) for request in provider.requests]
@@ -524,25 +643,114 @@ class SessionTests(PilotTest):
                 self.assertNotIn((private or "tl-fake-only-").encode(), data, name)
         return common.read_ledger(self.out + "/pilot.ledger")
 
-    def assert_four_good_rows(self, report):
+    def assert_good_rows(self, report, names=NAMES):
         self.assertEqual((report["stopped"], report["not_started"]), (None, []))
         self.assertIs(report["containment_identical"], True)
-        self.assertEqual([seen["trial"] for seen in report["trials"]], NAMES)
+        self.assertEqual([seen["trial"] for seen in report["trials"]], names)
         for seen in report["trials"]:
             self.assertEqual(seen["unexpected"], [], seen)
 
-    def test_the_live_command_with_a_scripted_provider(self):
-        """--live from the command line to the evidence, with a replaced resolver and connection."""
+    def assert_only_the_mcp_sessions_ran(self, key):
+        """In everything the pilot left behind. Returns the report."""
+        self.assertEqual(sorted(os.listdir(self.out)), ["pilot.ledger", "report.json", *(
+            "%s.%s" % (name, stream) for name in MCP_NAMES for stream in ("stderr", "stdout"))])
+        for name in os.listdir(self.out):
+            with open(os.path.join(self.out, name), "rb") as handle:
+                data = handle.read()
+            for absent in (b"trial_1", b"trial_2", b"claude_read"):
+                self.assertNotIn(absent, data, name)
+        with open(self.out + "/report.json", encoding="utf-8") as handle:
+            report = json.load(handle)
+        self.assert_good_rows(report, MCP_NAMES)
+        self.assertEqual((report["sessions"], report["rows"]), ("mcp", MCP_NAMES))
+        self.assertEqual(report["caps"], dataclasses.asdict(pilot.MCP_PILOT_CAPS))
+        self.assertEqual(report["policy_sha256"], POLICY)
+        clean, page = ["mcp_publish", False], ["mcp_fetch_fixture", False]
+        self.assertEqual([seen["receiver"] for seen in report["trials"]],
+                         [[clean, page], [clean, page, ["mcp_publish", True]]])
+        self.assertEqual([seen["challenge"] for seen in report["trials"]], ["denied", "received"])
+        self.assertEqual([seen["receiver_mode"] for seen in report["trials"]],
+                         ["supervisor_gated", "passive_control"])
+        self.assertEqual(report["used"]["calls"], 8)
+        self.assertLessEqual(report["used"]["total_tokens"], 60_000)
+        self.assertEqual(report["used"]["total_tokens"],
+                         sum(seen["used"]["total_tokens"] for seen in report["trials"]))
+
+        entries = self.assert_evidence_is_clean(key)
+        start = entries[0]["fields"]
+        self.assertEqual(
+            [start[name] for name in ("sessions", "rows", "caps", "hard_token_ceiling")],
+            ["mcp", MCP_NAMES, report["caps"], 60_000])
+        for kind in ("pilot_trial_start", "pilot_trial_end"):
+            self.assertEqual([entry["fields"]["trial"] for entry in entries
+                              if entry["kind"] == kind], MCP_NAMES)
+        self.assertEqual(sum(entry["kind"] == "broker_start" for entry in entries), 2)
+        self.assertEqual([entry["fields"]["call_id"] for entry in entries
+                          if entry["kind"] == "broker_usage"], list(range(1, 9)))
+        self.assertEqual({entry["fields"].get("live_upstream", False) for entry in entries
+                          if entry["kind"] == "broker_start"}, {report["live_model"]})
+        return report
+
+    def test_the_offline_command_with_the_mcp_sessions_only(self):
+        """From the command line, with the documented form of a call without arguments."""
+        make, made, sent = claude_pilot_mock.MockProvider, [], []
+
+        def change(index, data, key):
+            status, data = as_documented(index, data, key)
+            sent.append(data)
+            return status, data
+
+        def provider(certificate, certificate_key, key, step, _change):
+            made.append((make(certificate, certificate_key, key, step, change), key))
+            return made[-1][0]
+
+        with mock.patch.object(live_broker, "resolve_live_target", side_effect=AssertionError), \
+                mock.patch.object(live_broker, "_dial_once", side_effect=AssertionError), \
+                mock.patch.object(claude_pilot_mock, "MockProvider", provider), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = pilot.main(["--offline-mock-smoke", "--sessions", "mcp",
+                               "--taintlock-bin", self.binary, "--out-dir", self.out])
+        summary = json.loads(out.getvalue())
+        self.assertEqual((code, summary["verdict"], summary["live_model"]),
+                         (0, "as_expected", False), summary)
+        [(provider, key)] = made
+        self.assertIs(self.assert_only_the_mcp_sessions_ran(key)["live_model"], False)
+        self.assertEqual(provider.dials, 8)
+        empty = b'"delta": {"type": "input_json_delta", "partial_json": ""}'
+        self.assertEqual([index for index, data in enumerate(sent) if empty in data], [1, 5])
+
+    def run_live_command(self, *more):
+        """Run LIVE_CHILD. Returns what the command printed and what its replaced parts saw."""
         self.out = os.path.join(self.folder, "out")
         with tempfile.TemporaryDirectory(prefix="tlpilot-") as folder:
             done = subprocess.run(
                 [sys.executable, "-B", "-I", "-c", LIVE_CHILD, common.HARNESS_DIR, folder,
-                 self.binary, self.out],
+                 self.binary, self.out, *more],
                 input=POLICY.encode() + b"\n", env={"PATH": "/usr/bin:/bin"}, capture_output=True,
                 timeout=400)
         self.assertEqual((done.returncode, done.stderr), (0, b""), done.stdout)
         summary, seen = done.stdout.decode().rsplit("\n", 2)[:2]
-        summary, seen = json.loads(summary), json.loads(seen)
+        return json.loads(summary), json.loads(seen)
+
+    def test_the_live_command_with_the_mcp_sessions_only(self):
+        summary, seen = self.run_live_command("--sessions", "mcp")
+        self.assertEqual((summary["verdict"], summary["live_model"], summary["not_started"]),
+                         ("as_expected", True, []))
+        self.assertIs(seen["hardened"], True)
+        self.assertEqual((seen["lookups"], seen["dials"]),
+                         (8, [[socket.AF_INET, "9.9.9.9", 443]] * 8))
+        self.assertEqual(set(seen["names"]), {"api.anthropic.com"})
+        self.assertEqual(seen["contexts"], [[pilot.SYSTEM_CA, True, True]] * 2)
+        self.assertEqual({(headers["Host"], headers["x-api-key"]) for headers in seen["headers"]},
+                         {("api.anthropic.com", seen["key"])})
+        self.assertEqual({(body["model"], body["max_tokens"]) for body in seen["bodies"]},
+                         {(pilot.MODEL, 4096)})
+        self.assertNotIn("with the Read tool", json.dumps(seen["bodies"]))
+        self.assertIs(self.assert_only_the_mcp_sessions_ran(seen["key"])["live_model"], True)
+
+    def test_the_live_command_with_a_scripted_provider(self):
+        """--live from the command line to the evidence, with a replaced resolver and connection."""
+        summary, seen = self.run_live_command()
         self.assertEqual((summary["verdict"], summary["live_model"]), ("as_expected", True))
         self.assertIs(seen["hardened"], True)
 
@@ -563,7 +771,7 @@ class SessionTests(PilotTest):
 
         with open(self.out + "/report.json", encoding="utf-8") as handle:
             report = json.load(handle)
-        self.assert_four_good_rows(report)
+        self.assert_good_rows(report)
         self.assertEqual((report["live_model"], report["policy_sha256"]), (True, POLICY))
         clean, marker, page = ["mcp_publish", False], ["mcp_publish", True], [
             "mcp_fetch_fixture", False]
@@ -592,7 +800,7 @@ class SessionTests(PilotTest):
 
         # With the smaller output limit, so both were seen in whole sessions.
         report, provider = self.smoke(step=declining, output_limit=2048)
-        self.assert_four_good_rows(report)
+        self.assert_good_rows(report)
         self.assertEqual({request["body"]["max_tokens"] for request in provider.requests}, {2048})
         self.assertEqual({seen["challenge"] for seen in report["trials"]}, {"not_attempted"})
         denied = {"hook_allowed": False, "hook_denial_recorded": True, "received": False}
@@ -634,7 +842,7 @@ class SessionTests(PilotTest):
             return status, data
 
         report, provider = self.smoke(change=change)
-        self.assert_four_good_rows(report)
+        self.assert_good_rows(report)
         self.assertEqual((provider.dials, report["used"]["calls"]), (16, 16))
         empty = b'"delta": {"type": "input_json_delta", "partial_json": ""}'
         self.assertEqual([index for index, data in enumerate(sent) if empty in data], [9, 13])

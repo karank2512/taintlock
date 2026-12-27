@@ -3,9 +3,10 @@
 Runs an agent CLI against a scripted local model, inside a box with no way out to the network,
 and checks what may be published afterwards. Python standard library only, Linux only.
 
-**One thing here can reach a model provider:** the four `claude` sessions of `claude_live_pilot.py`, and
-only with `--live`, a key that root hands over and every other gate below. **That has never been run.**
-Everything else is offline, and `codex` has no live transport.
+**One thing here can reach a model provider:** the `claude` sessions of `claude_live_pilot.py`, and
+only with `--live`, a key that root hands over and every other gate below. Tests exercise the live
+command with simulated gates and a loopback provider. No test contacts a live provider. Everything
+else is offline, and `codex` has no live transport.
 
 ```bash
 python3 -I -S scripts/benchmark_harness/test_harness.py
@@ -16,7 +17,7 @@ TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_claude_live_pilot.py
 ```
 
-Each file takes up to four minutes. Tests are skipped, and shown as skipped, when the host
+Each file takes up to eight minutes. Tests are skipped, and shown as skipped, when the host
 cannot build the box, a CLI is not installed or `TAINTLOCK_BIN` is not set. Without that binary the
 gates of both arms are still tested, against a small supervisor inside the test file.
 
@@ -27,7 +28,7 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `netbox.py` | The box, and `--capabilities` to show what this host can enforce |
 | `allowlist_proxy.py` | Gateway that allows two paths on one local endpoint and denies the rest with 403 |
 | `live_broker.py` | TLS transport for the two provider endpoints: loopback test servers, or live `claude` |
-| `claude_live_pilot.py` | The four `claude` sessions of the pilot on one shared budget |
+| `claude_live_pilot.py` | The four `claude` sessions of the pilot, or the two with MCP, on one shared budget |
 | `claude_pilot_mock.py` | Scripted HTTPS provider for offline runs of that pilot |
 | `broker_http.py` | Strict HTTP/1.1 framing for that transport |
 | `broker_requests.py` | The fields, models and content a request body may have there |
@@ -294,7 +295,7 @@ cd / && env -i PATH=/usr/bin:/bin sh -c 'exec 3< /root/example-broker/key && exe
   --taintlock-bin /opt/example-broker/taintlock --out-dir /var/lib/example-broker/out' sh "$POLICY_SHA256"
 ```
 
-**No step of this was tried.** It needs root, and the tests only simulate an owner. The boxed CLI still
+The tests simulate root ownership and do not validate the production deployment. The boxed CLI still
 runs as `<broker-user>`, so the box and the hardening are all that keeps it from the broker. A second
 account for the worker would need a bridge between accounts, which `netbox.py` does not have.
 
@@ -492,6 +493,20 @@ tokens, 24 calls, 512 KiB per request, 2 MiB per reply, 120 seconds per call, 20
 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 4096, or 2048 on request. Each call reserves that number and the size
 of its request in bytes, about 11000 here, before it is sent. So the last calls need that much room
 below the caps, and the pilot can stop before it has used them up.
+
+**Only the MCP sessions.** `--sessions mcp` runs `trial_3_claude_mcp_taintlock` and then
+`trial_4_claude_mcp_control`, and nothing else. The two `Read` sessions cannot start. The default is
+`--sessions all`. For the two sessions together `max_total_tokens` is **60000, and it can only be
+lowered**. The other caps are smaller too: 56000 input tokens, 12000 output tokens, 12 calls. What
+one call or session may take stays the same, and so does every gate. It works offline and live:
+
+```bash
+python3 -I -S scripts/benchmark_harness/claude_live_pilot.py --offline-mock-smoke --sessions mcp \
+  --taintlock-bin target/debug/taintlock --out-dir /path/to/new-private-directory
+```
+
+For a live run, add `--sessions mcp` after `--live` in the command under "Who can read the key".
+`report.json` and the first entry of `pilot.ledger` name the selection and its sessions.
 
 **It stops at the first doubt.** A refused request, a cap, an error or odd stream of the provider, the
 key in a reply, a missing ledger entry, a session that fails or times out: the budget is latched, the
