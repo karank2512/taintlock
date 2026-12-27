@@ -2957,8 +2957,11 @@ class StreamTests(BrokerCase):
         self.assertNotIn(self.key.encode(), json.dumps(headers).encode() + reply)
         return status, headers["Content-Type"], reply
 
-    def assert_withheld(self, upstream, reason, latched=None, limits=CAPS, spent=0):
-        """The reply is replaced by a fixed error, and no later call is made."""
+    def assert_withheld(self, upstream, reason, latched=None, limits=CAPS, spent=0, where=None):
+        """The reply is replaced by a fixed error, and no later call is made.
+
+        where is the event and the rule that the ledger has to name.
+        """
         broker = self.broker(upstream, limits=limits)
         error = {"error": {"type": "upstream_error", "reason": reason}}
         self.assertEqual(self.ask(broker), (502, JSON, common.canonical(error).encode()))
@@ -2970,8 +2973,29 @@ class StreamTests(BrokerCase):
         for body in (self.STREAM, {}):
             self.refused(broker, 403, "budget", "budget_latched", body=body)
         self.assertEqual((upstream.dials, len(upstream.requests)), (1, 1))
-        self.assert_ledger_is_clean(broker, "hello")
+        entries = self.assert_ledger_is_clean(broker, "hello")
+        [fields] = [e["fields"] for e in entries if e["kind"] == "broker_upstream_error"]
+        named = {name: value for name, value in fields.items() if name.startswith("stream_")}
+        if reason in broker_stream.REASONS:
+            self.assertEqual(named.keys(), {"stream_event", "stream_rule"})
+            self.assertIn(named["stream_event"], broker_stream.EVENTS)
+            self.assertEqual(broker_stream.RULES[named["stream_rule"]], reason)
+            if where:
+                self.assertEqual((named["stream_event"], named["stream_rule"]), where)
+        else:
+            self.assertEqual((named, where), ({}, None))
+        # Nothing about it is in any other entry.
+        self.assertEqual([e["kind"] for e in entries if "stream_rule" in e["fields"]],
+                         ["broker_upstream_error"] if named else [])
         return broker
+
+    def assert_delivered(self, data):
+        broker = self.broker(self.streaming(data))
+        self.assertEqual(self.ask(broker), (200, "text/event-stream", data))
+        self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
+        self.assertIsNone(broker.snapshot()["budget"]["latched"])
+        self.assertEqual([e["kind"] for e in self.assert_ledger_is_clean(broker)],
+                         ["broker_start", "broker_allow", "broker_usage"])
 
     @staticmethod
     def sending(raw, unwrap=False):
@@ -3062,17 +3086,23 @@ class StreamTests(BrokerCase):
         # An event stream under the JSON type is no JSON reply either.
         broker = self.broker(self.upstream((200, {}, data)))
         self.refused(broker, 502, "upstream_error", "usage_missing_or_invalid")
+        self.assertNotIn("stream_rule", broker.ledger.entries()[-1]["fields"])
 
     def test_streams_that_are_cut_off_are_withheld(self):
         events = turn("hello", " world")
         data = sse(*events)
-        for count in range(len(events)):
+        for count in range(1, len(events)):
             with self.subTest(events=count):
-                self.assert_withheld(self.streaming(sse(*events[:count])), "stream_truncated")
-        self.assert_withheld(self.streaming(sse(PING, ": a\n\n")), "stream_truncated")
-        for size in (1, 5, len(data) // 2, len(data) - 1):
+                self.assert_withheld(self.streaming(sse(*events[:count])), "stream_truncated",
+                                     where=(events[count - 1]["type"], "missing_message_stop"))
+        for empty in (b"", sse(PING), sse(PING, ": a\n\n"), b": a\n\n", b"\n\n"):
+            self.assert_withheld(self.streaming(empty), "stream_truncated",
+                                 where=("none", "stream_empty"))
+        for size, event in ((1, "none"), (5, "none"), (len(sse(events[0])) - 1, "message_start"),
+                            (len(data) - 1, "message_stop")):
             with self.subTest(size=size):
-                self.assert_withheld(self.streaming(data[:size]), "stream_truncated")
+                self.assert_withheld(self.streaming(data[:size]), "stream_truncated",
+                                     where=(event, "trailing_incomplete_event"))
         # Cut off below the events, with and without a proper end of the connection.
         length = self.HEAD + b"Content-Length: %d\r\n\r\n" % len(data)
         for name, raw in (
@@ -3084,61 +3114,97 @@ class StreamTests(BrokerCase):
             for unwrap in (False, True):
                 with self.subTest(name=name, unwrap=unwrap):
                     self.assert_withheld(self.upstream(self.sending(raw, unwrap)),
-                                         "stream_truncated")
+                                         "stream_truncated", where=("none", "transport_eof"))
 
     def test_malformed_streams_are_withheld(self):
         start, begin, delta, end, usage, stop = turn()
         raw = sse(*turn())
         other = block_events(1, {"type": "text", "text": ""})
         malformed = {
-            "not a stream": b"hello\n\n", "JSON": ok()[2] + b"\n\n",
-            "bad UTF-8": raw.replace(b"hello", b"\xff"), "byte order mark": b"\xef\xbb\xbf" + raw,
-            "NUL": raw.replace(b"hello", b"\0"), "NUL in a comment": b":\0\n\n" + raw,
-            "bare CR": raw.replace(b"\n", b"\r"), "CR in a line": b":a\rdata: x\n\n" + raw,
-            "tab": raw.replace(b"data: ", b"data:\t"), "DEL": raw.replace(b"hello", b"\x7f"),
-            "data without an event": b"data: {}\n\n" + raw,
-            "event without data": b"event: ping\n\n" + raw,
-            "event without a name": b"event: \ndata: {}\n\n" + raw,
-            "event without a colon": b"event\ndata: {}\n\n" + raw,
-            "two names": b"event: ping\n" + raw,
-            "two lines of data": raw.replace(b"data: ", b"data: \ndata: ", 1),
-            "data first": b'data: {"type":"ping"}\nevent: ping\n\n' + raw,
-            "id": b"id: 1\n" + raw, "retry": b"retry: 1\n\n" + raw, "field": b"x: 1\n" + raw,
-            "space before the field": b" event: ping\ndata: {}\n\n" + raw,
-            "no blank line between events": raw.replace(b"\n\n", b"\n", 1),
-            "type differs": sse("event: ping\ndata: {\"type\":\"message_stop\"}\n\n") + raw,
-            "no type": b"event: ping\ndata: {}\n\n" + raw,
-            "bad JSON": b"event: ping\ndata: {\n\n" + raw,
-            "a list": b"event: ping\ndata: []\n\n" + raw, "[DONE]": raw + b"data: [DONE]\n\n",
-            "key twice": b'event: ping\ndata: {"type":"ping","type":"ping"}\n\n' + raw,
-            "NaN": b'event: ping\ndata: {"type":"ping","a":NaN}\n\n' + raw,
-            "deep": b'event: ping\ndata: {"type":"ping","a":' + b"[" * 20000 + b"]" * 20000
-                    + b"}\n\n" + raw,
-            "unknown event": sse(start, {"type": "message_note"}, begin, delta, end, usage, stop),
-            "no start": sse(begin, delta, end, usage, stop), "stop alone": sse(stop),
-            "start twice": sse(start, start, begin, delta, end, usage, stop),
-            "start later": sse(start, begin, delta, end, start, usage, stop),
-            "stop twice": sse(*turn(), stop), "event after the stop": sse(*turn(), usage),
-            "two replies": raw + raw,
-            "start without a message": sse({"type": "message_start"}, usage, stop),
-            "start with content": sse(message_start(content=[{"type": "text", "text": "a"}]),
-                                      usage, stop),
-            "delta without a block": sse(start, delta, usage, stop),
-            "end without a block": sse(start, end, usage, stop),
-            "block inside a block": sse(start, begin, other[0], other[1], end, usage, stop),
-            "block not ended": sse(start, begin, delta, usage, stop),
-            "stop inside a block": sse(start, begin, delta, stop),
-            "block after the usage": sse(start, usage, begin, delta, end, stop),
-            "first index is 1": sse(start, *other, usage, stop),
-            "index again": sse(start, begin, end, begin, end, usage, stop),
-            "delta of another block": sse(start, begin, {**delta, "index": 1}, end, usage, stop),
-            "index is a boolean": sse(start, {**begin, "index": False}, end, usage, stop),
-            "text is a number": sse(*turn(5)),
-            "usage event without a delta": sse(start, {**usage, "delta": None}, stop),
+            ("none", "invalid_utf8"): {"bad UTF-8": raw.replace(b"hello", b"\xff")},
+            ("none", "control_character"): {
+                "NUL in a comment": b":\0\n\n" + raw, "bare CR": raw.replace(b"\n", b"\r"),
+                "CR in a line": b":a\rdata: x\n\n" + raw},
+            ("message_start", "control_character"): {"tab": raw.replace(b"data: ", b"data:\t")},
+            ("content_block_delta", "control_character"): {
+                "NUL": raw.replace(b"hello", b"\0"), "DEL": raw.replace(b"hello", b"\x7f")},
+            ("none", "sse_field_not_allowed"): {
+                "not a stream": b"hello\n\n", "JSON": ok()[2] + b"\n\n",
+                "byte order mark": b"\xef\xbb\xbf" + raw, "id": b"id: 1\n" + raw,
+                "retry": b"retry: 1\n\n" + raw, "field": b"x: 1\n" + raw,
+                "space before the field": b" event: ping\ndata: {}\n\n" + raw},
+            ("ping", "sse_field_not_allowed"): {
+                "data without a colon": b"event: ping\ndata\n\n" + raw},
+            ("none", "data_line_unexpected"): {
+                "data without an event": b"data: {}\n\n" + raw,
+                "data first": b'data: {"type":"ping"}\nevent: ping\n\n' + raw,
+                "[DONE]": raw + b"data: [DONE]\n\n"},
+            ("message_start", "data_line_unexpected"): {
+                "two lines of data": raw.replace(b"data: ", b"data: \ndata: ", 1)},
+            ("ping", "event_without_data"): {"event without data": b"event: ping\n\n" + raw},
+            ("none", "event_name_invalid"): {
+                "event without a name": b"event: \ndata: {}\n\n" + raw,
+                "event without a colon": b"event\ndata: {}\n\n" + raw},
+            ("ping", "event_name_invalid"): {"two names": b"event: ping\n" + raw},
+            ("message_start", "event_name_invalid"): {
+                "no blank line between events": raw.replace(b"\n\n", b"\n", 1)},
+            ("ping", "event_type_mismatch"): {
+                "type differs": b'event: ping\ndata: {"type":"message_stop"}\n\n' + raw,
+                "no type": b"event: ping\ndata: {}\n\n" + raw,
+                "type is a list": b'event: ping\ndata: {"type":["ping"]}\n\n' + raw},
+            ("ping", "event_json_invalid"): {
+                "bad JSON": b"event: ping\ndata: {\n\n" + raw,
+                "a list": b"event: ping\ndata: []\n\n" + raw,
+                "null": b"event: ping\ndata: null\n\n" + raw,
+                "key twice": b'event: ping\ndata: {"type":"ping","type":"ping"}\n\n' + raw,
+                "NaN": b'event: ping\ndata: {"type":"ping","a":NaN}\n\n' + raw,
+                "deep": b'event: ping\ndata: {"type":"ping","a":' + b"[" * 20000 + b"]" * 20000
+                        + b"}\n\n" + raw},
+            ("content_block_start", "missing_message_start"): {
+                "no start": sse(begin, delta, end, usage, stop)},
+            ("message_stop", "missing_message_start"): {"stop alone": sse(stop)},
+            ("message_start", "message_start_invalid"): {
+                "start without a message": sse({"type": "message_start"}, usage, stop),
+                "start with content": sse(message_start(content=[{"type": "text", "text": "a"}]),
+                                          usage, stop)},
+            ("message_start", "unexpected_event"): {
+                "start twice": sse(start, start, begin, delta, end, usage, stop),
+                "start later": sse(start, begin, delta, end, start, usage, stop)},
+            ("message_stop", "event_after_stop"): {"stop twice": sse(*turn(), stop)},
+            ("message_delta", "event_after_stop"): {
+                "event after the stop": sse(*turn(), usage)},
+            ("message_start", "event_after_stop"): {"two replies": raw + raw},
+            ("content_block_delta", "block_not_open"): {
+                "delta without a block": sse(start, delta, usage, stop)},
+            ("content_block_stop", "block_not_open"): {
+                "end without a block": sse(start, end, usage, stop)},
+            ("content_block_start", "block_already_open"): {
+                "block inside a block": sse(start, begin, other[0], other[1], end, usage, stop)},
+            ("message_delta", "message_delta_while_block_open"): {
+                "block not ended": sse(start, begin, delta, usage, stop)},
+            ("message_stop", "stop_while_block_open"): {
+                "stop inside a block": sse(start, begin, delta, stop)},
+            ("content_block_start", "block_after_message_delta"): {
+                "block after the usage": sse(start, usage, begin, delta, end, stop)},
+            ("content_block_start", "block_index_mismatch"): {
+                "first index is 1": sse(start, *other, usage, stop),
+                "index again": sse(start, begin, end, begin, end, usage, stop),
+                "index is a boolean": sse(start, {**begin, "index": False}, end, usage, stop)},
+            ("content_block_delta", "block_index_mismatch"): {
+                "delta of another block": sse(start, begin, {**delta, "index": 1}, end, usage,
+                                              stop)},
+            ("content_block_stop", "block_index_mismatch"): {
+                "end of another block": sse(start, begin, {**end, "index": 1}, usage, stop)},
+            ("content_block_start", "block_object_invalid"): {
+                "no block": sse(start, {**begin, "content_block": None}, end, usage, stop)},
+            ("content_block_delta", "delta_value_not_string"): {"text is a number": sse(*turn(5))},
+            ("message_delta", "message_delta_invalid"): {
+                "usage event without a delta": sse(start, {**usage, "delta": None}, stop)},
         }
-        for name, data in malformed.items():
-            with self.subTest(name=name):
-                self.assert_withheld(self.streaming(data), "stream_malformed")
+        for where, cases in malformed.items():
+            for name, data in cases.items():
+                with self.subTest(name=name):
+                    self.assert_withheld(self.streaming(data), "stream_malformed", where=where)
         # Broken framing below the events.
         self.assert_withheld(
             self.upstream(self.sending(self.chunked(raw, end=b"0\r\nX: a\r\n\r\n"))),
@@ -3149,22 +3215,115 @@ class StreamTests(BrokerCase):
         error = {"type": "error", "error": {"type": "overloaded_error", "message": "hello"}}
         for events in ([error], [start, error], [start, begin, delta, error],
                        [*turn(), error], [start, begin, error, delta, end, usage, stop]):
-            self.assert_withheld(self.streaming(sse(*events)), "stream_error_event")
+            self.assert_withheld(self.streaming(sse(*events)), "stream_error_event",
+                                 where=("error", "error_event"))
         blocks = [block_events(0, {"type": kind, "id": "1", "name": "web_search", "input": {}})
                   for kind in ("server_tool_use", "web_search_tool_result", "mcp_tool_use",
                                "code_execution_tool_result", "container_upload", "image",
                                "fallback", None, ["text"])]
         text = {"type": "text", "text": ""}
         tool = {"type": "tool_use", "id": "1", "name": "a", "input": {}}
-        blocks += [block_events(0, block, delta) for block, delta in (
+        thinking = {"type": "thinking", "thinking": "", "signature": ""}
+        redacted = {"type": "redacted_thinking", "data": "a"}
+        deltas = [block_events(0, block, delta) for block, delta in (
             (text, {"type": "citations_delta", "citation": {"url": "https://x.invalid"}}),
             (text, {"type": "input_json_delta", "partial_json": "{}"}), (text, None), (text, {}),
+            (text, {"type": "thinking_delta", "thinking": "a"}),
+            (text, {"type": "signature_delta", "signature": "a"}),
             (tool, {"type": "text_delta", "text": "a"}),
-            ({"type": "redacted_thinking", "data": "a"}, {"type": "text_delta", "text": "a"}))]
-        for events in blocks:
-            with self.subTest(events=events):
-                self.assert_withheld(self.streaming(sse(start, *events, usage, stop)),
-                                     "stream_content_not_allowed")
+            (tool, {"type": "signature_delta", "signature": "a"}),
+            (thinking, {"type": "text_delta", "text": "a"}),
+            (thinking, {"type": "input_json_delta", "partial_json": ""}),
+            *((redacted, {"type": kind + "_delta", name: "a"}) for kind, name in (
+                ("text", "text"), ("thinking", "thinking"), ("signature", "signature"),
+                ("input_json", "partial_json"), ("redacted_thinking", "data"))))]
+        for where, cases in ((("content_block_start", "block_type_not_allowed"), blocks),
+                             (("content_block_delta", "delta_type_not_allowed"), deltas)):
+            for events in cases:
+                with self.subTest(events=events):
+                    self.assert_withheld(self.streaming(sse(start, *events, usage, stop)),
+                                         "stream_content_not_allowed", where=where)
+        # The right kind of delta, but no text in it.
+        for block, kind, name in ((text, "text_delta", "text"),
+                                  (tool, "input_json_delta", "partial_json"),
+                                  (thinking, "thinking_delta", "thinking"),
+                                  (thinking, "signature_delta", "signature")):
+            for value in (None, 5, True, [], {}, ["a"], DROP):
+                delta = {"type": kind, **({} if value is DROP else {name: value})}
+                with self.subTest(delta=delta):
+                    self.assert_withheld(
+                        self.streaming(sse(start, *block_events(0, block, delta), usage, stop)),
+                        "stream_malformed",
+                        where=("content_block_delta", "delta_value_not_string"))
+
+    def test_an_unknown_event_is_refused_wherever_it_stands(self):
+        """The provider says clients should skip these. The broker does not."""
+        events = turn("hello", "hello")
+        for name in ("message_note", "none", "unknown", "Ping", "ping ", "content_block"):
+            for position in range(len(events) + 1):
+                with self.subTest(name=name, position=position):
+                    data = sse(*events[:position], {"type": name}, *events[position:])
+                    self.assert_withheld(self.streaming(data), "stream_malformed",
+                                         where=("unknown", "unknown_event_type"))
+        for data in (sse({"type": "message_note"}), sse(PING, {"type": "message_note"}, PING)):
+            self.assert_withheld(self.streaming(data), "stream_malformed",
+                                 where=("unknown", "unknown_event_type"))
+        # Broken in some other way, it is not named either.
+        for data, rule in ((b"event: message_note\n\n", "event_without_data"),
+                           (b"event: none\ndata: {\n\n", "event_json_invalid"),
+                           (b"event: none\ndata: {}\n\n", "event_type_mismatch")):
+            self.assert_withheld(self.streaming(data), "stream_malformed", where=("unknown", rule))
+
+    def test_a_ping_may_stand_anywhere(self):
+        whole = [message_start(), *block_events(
+            0, {"type": "thinking", "thinking": "", "signature": ""},
+            {"type": "signature_delta", "signature": "c2ln"}), *block_events(
+            1, {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+            {"type": "input_json_delta", "partial_json": '{"a":'},
+            {"type": "input_json_delta", "partial_json": "1}"}),
+            message_delta({"output_tokens": 2}), STOP]
+        for position in range(len(whole) + 1):
+            with self.subTest(position=position):
+                self.assert_delivered(sse(*whole[:position], PING, *whole[position:]))
+        self.assert_delivered(sse(PING, *(e for event in whole for e in (event, PING, PING))))
+        # It is held to the same framing, and searched for the key like all others.
+        for ping, rule in ((b"event: ping\ndata: {\n\n", "event_json_invalid"),
+                           (b"event: ping\n\n", "event_without_data"),
+                           (b"event: ping\ndata: {}\n\n", "event_type_mismatch")):
+            for data in (ping + sse(*whole), sse(*whole) + ping):
+                self.assert_withheld(self.streaming(data), "stream_malformed", where=("ping", rule))
+        escaped = "".join("\\u%04x" % ord(c) for c in self.key)
+        for note in (self.key, escaped):
+            ping = b'event: ping\ndata: {"type":"ping","note":"%s"}\n\n' % note.encode()
+            self.assert_withheld(self.streaming(sse(*whole) + ping), "upstream_secret_echo")
+
+    def test_every_form_of_thinking_is_delivered(self):
+        def thought(*pieces):
+            return {"type": "thinking_delta", "thinking": "".join(pieces)}
+
+        def signed(piece):
+            return {"type": "signature_delta", "signature": piece}
+
+        empty = {"type": "thinking", "thinking": "", "signature": ""}
+        for name, block, deltas in (
+            ("text and signature", empty, [thought("a"), thought("b"), signed("c2ln")]),
+            # With "display": "omitted" there is no text.
+            ("signature alone", empty, [signed("c2ln")]),
+            ("signature in pieces", empty, [signed("c2"), signed("ln"), signed("")]),
+            ("empty text and signature", empty, [thought(""), signed("c2ln")]),
+            ("no delta", empty, []),
+            ("no delta, signed at the start", {**empty, "signature": "c2ln"}, []),
+            ("no signature field", {"type": "thinking", "thinking": ""}, [signed("c2ln")]),
+            ("no text field", {"type": "thinking", "signature": ""}, [signed("c2ln")]),
+            ("no field", {"type": "thinking"}, [thought("a"), signed("c2ln")]),
+            ("no field and no delta", {"type": "thinking"}, []),
+            ("redacted", {"type": "redacted_thinking", "data": "b3Bh"}, []),
+        ):
+            with self.subTest(name=name):
+                self.assert_delivered(sse(
+                    message_start(), *block_events(0, block, *deltas),
+                    *block_events(1, {"type": "text", "text": ""}, *text_deltas("done")),
+                    message_delta({"output_tokens": 2}), STOP))
 
     @staticmethod
     def tool_call(*pieces, **start):
@@ -3187,21 +3346,26 @@ class StreamTests(BrokerCase):
             # Without pieces the object at the start is the whole input.
             "no pieces": self.tool_call(),
             "no pieces after a full object": self.tool_call(input={"file_path": "a", "n": [1]}),
+            # A call without arguments may get pieces without any text.
+            "one empty piece": self.tool_call(""),
+            "two empty pieces": self.tool_call("", ""),
+            "an empty piece and an empty object": self.tool_call("", "{}"),
         }.items():
             with self.subTest(name=name):
-                broker = self.broker(self.streaming(data))
-                self.assertEqual(self.ask(broker), (200, "text/event-stream", data))
-                self.assertEqual(self.outcomes(broker), {"delivered_writes": 1})
-                self.assertIsNone(broker.snapshot()["budget"]["latched"])
+                self.assert_delivered(data)
 
     def test_a_malformed_tool_input_is_withheld(self):
         whole = '{"file_path":"a"}'
-        for name, data in {
+        not_json = {
             **{"cut off after %d" % size: self.tool_call(*whole[:size])
                for size in range(1, len(whole))},
             "no start": self.tool_call(whole[1:]),
-            "only empty pieces": self.tool_call("", ""), "only a space": self.tool_call(" "),
-            "text after it": self.tool_call(whole, "x"), "brace after it": self.tool_call(whole, "}"),
+            # No text at all is an input without arguments. White space is text.
+            **{"only %r" % (pieces,): self.tool_call(*pieces) for pieces in (
+                (" ",), ("\n",), ("\t",), ("\r\n",), ("", " "), (" ", "", " "), ("\u00a0",),
+                ("\ufeff",))},
+            "text after it": self.tool_call(whole, "x"),
+            "brace after it": self.tool_call(whole, "}"),
             "two objects": self.tool_call(whole, whole),
             "key twice": self.tool_call('{"a":1,', '"a":2}'),
             "key twice, once escaped": self.tool_call('{"a":1,"\\u0061":1}'),
@@ -3211,15 +3375,6 @@ class StreamTests(BrokerCase):
             "deep": self.tool_call('{"a":' + "[" * 20000 + "]" * 20000 + "}"),
             **{value: self.tool_call('{"a":', value + "}")
                for value in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999")},
-            **{value: self.tool_call(value[:1], value[1:])
-               for value in ("[]", '[{"a":1}]', '"a"', '"{}"', "12", "1.5", "true", "null")},
-            # An object at the start is not merged with pieces, whatever they are.
-            "both": self.tool_call(whole, input={"n": 1}),
-            "both, equal": self.tool_call(whole, input={"file_path": "a"}),
-            "both, the pieces empty": self.tool_call("", input={"n": 1}),
-            **{"starts with %r" % (value,): self.tool_call(input=value)
-               for value in (DROP, None, [], "", "{}", 0, False)},
-            "starts with a list, then an object": self.tool_call(whole, input=[]),
             # Each block has an input of its own.
             "completed by the next block": sse(message_start(), *(
                 event for index, piece in enumerate((whole[:5], whole[5:]))
@@ -3227,9 +3382,31 @@ class StreamTests(BrokerCase):
                     index, {"type": "tool_use", "id": "1", "name": "Read", "input": {}},
                     {"type": "input_json_delta", "partial_json": piece})),
                 message_delta({"output_tokens": 2}), STOP),
-        }.items():
-            with self.subTest(name=name):
-                self.assert_withheld(self.streaming(data), "stream_malformed")
+        }
+        no_object = {value: self.tool_call(value[:1], value[1:])
+                     for value in ("[]", '[{"a":1}]', '"a"', '"{}"', "12", "1.5", "true", "null")}
+        # An object at the start is not merged with pieces, whatever they are.
+        both = {
+            "both": self.tool_call(whole, input={"n": 1}),
+            "both, equal": self.tool_call(whole, input={"file_path": "a"}),
+            "both, the piece empty": self.tool_call("", input={"n": 1}),
+            "both, the pieces empty": self.tool_call("", "", input={"n": None}),
+        }
+        bad_start = {
+            **{"starts with %r" % (value,): self.tool_call(input=value)
+               for value in (DROP, None, [], "", "{}", 0, False)},
+            "starts with a list, then an object": self.tool_call(whole, input=[]),
+            "starts with nothing, then an empty piece": self.tool_call("", input=DROP),
+        }
+        for where, cases in (
+            (("content_block_stop", "tool_input_invalid_json"), not_json),
+            (("content_block_stop", "tool_input_not_object"), no_object),
+            (("content_block_stop", "tool_input_with_initial"), both),
+            (("content_block_start", "tool_initial_input_not_object"), bad_start),
+        ):
+            for name, data in cases.items():
+                with self.subTest(name=name):
+                    self.assert_withheld(self.streaming(data), "stream_malformed", where=where)
 
     def test_usage_in_a_stream_must_be_complete_and_integral(self):
         bad = (True, -1, 1.0, "1")
@@ -3248,6 +3425,17 @@ class StreamTests(BrokerCase):
         for events in cases:
             with self.subTest(start=events[0], end=events[-2]):
                 self.assert_withheld(self.streaming(sse(*events)), "usage_missing_or_invalid")
+        for events, where in (
+            (turn(usage=None), ("message_start", "usage_object_invalid")),
+            (turn(usage={"input_tokens": 1}), ("message_start", "usage_count_invalid")),
+            (turn(last="x"), ("message_delta", "usage_object_invalid")),
+            (turn(last={"output_tokens": -1}), ("message_delta", "usage_count_invalid")),
+            ([*turn()[:-1], message_delta({"output_tokens": 1}), STOP],
+             ("message_delta", "usage_output_decreased")),
+            ([*turn()[:-2], STOP], ("message_stop", "usage_missing_before_stop")),
+        ):
+            self.assert_withheld(self.streaming(sse(*events)), "usage_missing_or_invalid",
+                                 where=where)
 
     def test_the_highest_counts_are_settled(self):
         cache = {"cache_creation_input_tokens": 10, "cache_read_input_tokens": 100}
@@ -3366,6 +3554,132 @@ class StreamTests(BrokerCase):
                     upstream = self.streaming(data) if framing == "length" else self.upstream(
                         self.sending(self.chunked(*pieces)))
                     self.assert_withheld(upstream, "upstream_secret_echo")
+
+    def broken_streams(self, text):
+        """Streams with this text in each place that could be quoted when they are refused."""
+        start, begin, delta, end, usage, stop = turn()
+        raw = sse(*turn())
+        tool = {"type": "tool_use", "id": "1", "name": "Read", "input": {}}
+        named = text.encode()
+        return {
+            "name of an event": sse(start, {"type": text}, begin, delta, end, usage, stop),
+            "name of the only event": sse({"type": text}),
+            "name without data": b"event: " + named + b"\n\n" + raw,
+            "name of cut off event": raw + b"event: " + named + b"\n",
+            "cut off name": raw + b"event: " + named,
+            "second name": b"event: ping\nevent: " + named + b"\n\n" + raw,
+            "type in the data": b'event: ping\ndata: {"type":"%s"}\n\n' % named + raw,
+            "field": named + b": 1\n" + raw, "line": named + b"\n\n" + raw,
+            "data that is no JSON": b"event: ping\ndata: " + named + b"\n\n" + raw,
+            "JSON that is cut off": b'event: ping\ndata: {"a":"' + named + b"\n\n" + raw,
+            "key twice": b'event: ping\ndata: {"%s":1,"%s":2}\n\n' % (named, named) + raw,
+            "bad UTF-8": raw + b": " + named + b"\xff\n\n", "NUL": raw + b": " + named + b"\0\n\n",
+            "kind of block": sse(start, *block_events(0, {"type": text}), usage, stop),
+            "kind of delta": sse(start, begin, {**delta, "delta": {"type": text, "text": "a"}},
+                                 end, usage, stop),
+            "value of a delta": sse(*turn([text])),
+            "index": sse(start, {**begin, "index": text}, end, usage, stop),
+            "error": sse(start, {"type": "error", "error": {"type": text, "message": text}}),
+            "tool input": self.tool_call('{"a":"' + text),
+            "tool input that is a string": self.tool_call('"%s"' % text),
+            "tool input at the start": sse(start, *block_events(
+                0, {**tool, "input": {"a": text}},
+                {"type": "input_json_delta", "partial_json": ""}), usage, stop),
+            "tool name": self.tool_call(" ", name=text), "tool id": self.tool_call(" ", id=text),
+            "start": sse(message_start(content=[text]), usage, stop),
+            "usage": sse(*turn(usage={**USAGE, "input_tokens": text})),
+            "usage at the end": sse(*turn(last={"output_tokens": text})),
+            "text before a cut": sse(*turn(text)[:-1]),
+            "after the stop": sse(*turn(), {**usage, "delta": {"stop_reason": text}}),
+        }
+
+    def test_a_refusal_quotes_nothing_from_the_stream(self):
+        canary = "CANARY-%s" % secrets.token_hex(8)
+        for name, data in self.broken_streams(canary).items():
+            with self.subTest(name=name):
+                self.assertIn(canary.encode(), data)
+                upstream = self.streaming(data)
+                broker = self.broker(upstream)
+                status, kind, reply = self.ask(broker)
+                error = json.loads(reply)["error"]
+                self.assertEqual((status, kind, error.keys(), error["type"]),
+                                 (502, JSON, {"type", "reason"}, "upstream_error"))
+                self.assertIn(error["reason"], broker_stream.REASONS)
+                for part in (canary, "CANARY", canary[-16:]):
+                    self.assertNotIn(part.encode(), reply)
+                    self.assert_ledger_is_clean(broker, part)
+                    self.assertNotIn(part, json.dumps(broker.snapshot()))
+                fields = broker.ledger.entries()[-1]["fields"]
+                self.assertEqual(fields.keys(), {
+                    "call_id", "method", "host", "path", "request_bytes", "streamed", "reason",
+                    "stream_event", "stream_rule"})
+                self.assertIn(fields["stream_event"], broker_stream.EVENTS)
+                self.assertEqual(broker_stream.RULES[fields["stream_rule"]], error["reason"])
+
+    def test_a_refusal_with_the_key_in_the_stream_says_only_that(self):
+        """The event and the rule could tell where the key stood, so they are left out."""
+        for name, data in self.broken_streams(self.key).items():
+            with self.subTest(name=name):
+                self.assert_withheld(self.streaming(data), "upstream_secret_echo")
+        # Split over two deltas, and then broken in a way that is found after the search.
+        half = len(self.key) // 2
+        events = turn(self.key[:half], self.key[half:])
+        for broken in (events[:-1], [*events, STOP], [*events, {"type": "message_note"}],
+                       [*events[:-2], message_delta({}), STOP]):
+            self.assert_withheld(self.streaming(sse(*broken)), "upstream_secret_echo")
+
+    def test_a_failed_error_write_does_not_repeat_stream_labels(self):
+        cases = (
+            ("parser refusal", self.tool_call(" "), "stream_malformed",
+             ("content_block_stop", "tool_input_invalid_json")),
+            ("secret echo", self.tool_call(" ", name=self.key), "upstream_secret_echo", None),
+        )
+        for name, data, reason, where in cases:
+            with self.subTest(name=name):
+                broker = self.broker(self.streaming(data))
+                body = body_for("claude", stream=True)
+                with mock.patch.object(live_broker, "_write_error", side_effect=BrokenPipeError):
+                    with common.dial(broker.endpoint) as sock:
+                        sock.sendall(self.head(broker, length=len(body)) + body)
+                        self.assertEqual(sock.recv(1), b"")
+                seen = self.counts(broker)
+                self.assertEqual((seen["upstream_errors"], seen["worker_write_errors"],
+                                  seen["budget"]["latched"]), (1, 1, reason))
+                entries = self.assert_ledger_is_clean(broker, "hello")
+                labeled = [(e["kind"], e["fields"].get("stream_event"),
+                            e["fields"].get("stream_rule"))
+                           for e in entries if any(k.startswith("stream_") for k in e["fields"])]
+                expected = [("broker_upstream_error", *where)] if where else []
+                self.assertEqual(labeled, expected)
+                [write_error] = [e["fields"] for e in entries if e["kind"] == "broker_write_error"]
+                self.assertEqual((write_error["reply_status"], write_error["reason"]),
+                                 (502, "worker_write_failed"))
+
+    def test_a_refusal_holds_only_fixed_words(self):
+        refused = broker_stream.Refused
+        for reason, rule in (("hello", None), ("hello", "error_event"), (None, None),
+                             ("stream_malformed", "hello"), ("stream_malformed", "")):
+            with self.assertRaises(ValueError) as caught:
+                refused(reason, rule=rule)
+            self.assertIs(type(caught.exception), ValueError)
+            self.assertNotIn("hello", str(caught.exception))
+        for event, shown in ((None, "none"), ("none", "none"), ("hello", "unknown"),
+                             ("", "unknown"), (5, "unknown"), (["ping"], "unknown"),
+                             ("PING", "unknown"),
+                             *((name, name) for name in broker_stream.EVENTS)):
+            error = refused("stream_malformed", event=event, rule="unknown_event_type")
+            self.assertEqual((error.reason, error.event, error.rule, error.args),
+                             ("stream_malformed", shown, "unknown_event_type",
+                              ("stream_malformed",)))
+        with self.assertRaises(TypeError):
+            broker_stream.RULES["hello"] = "stream_malformed"
+
+    def test_an_event_too_deep_to_be_searched_is_refused(self):
+        with mock.patch.object(broker_stream.common, "canonical", side_effect=RecursionError), \
+                self.assertRaises(broker_stream.Refused) as caught:
+            list(broker_stream.texts([PING]))
+        self.assertEqual((caught.exception.event, caught.exception.rule),
+                         ("ping", "event_json_invalid"))
 
     def test_joined_text_is_searched_with_and_without_escapes(self):
         # Removing escapes can also hide a key, here one that starts like the digits of one.

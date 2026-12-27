@@ -11,7 +11,7 @@ Whatever ends a call in doubt, refuses one, or breaks a session stops the pilot.
 repeated. codex has no live transport and no row here.
 
 --offline-mock-smoke runs the same four rows against claude_pilot_mock.py, with a fake key.
-Nothing in this repository has ever run --live.
+No test runs --live.
 """
 
 import argparse

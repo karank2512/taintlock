@@ -118,11 +118,12 @@ class _Refused(Exception):
     outcome is the counter it belongs to. answer replaces the usual error object.
     """
 
-    def __init__(self, status, kind, reason, outcome="denied", answer=None):
+    def __init__(self, status, kind, reason, outcome="denied", answer=None, extra=None):
         super().__init__(reason)
         self.status, self.kind, self.reason = status, kind, reason
         self.outcome = outcome
         self.answer = answer or {"type": kind, "reason": reason}
+        self.extra = extra or {}
 
 
 class _AuditFailed(Exception):
@@ -963,6 +964,11 @@ def _fault_reason(error):
     return "upstream_unreachable"
 
 
+def _stream_facts(refusal):
+    """What the ledger says about a refused stream. The worker gets the reason alone."""
+    return {"stream_event": refusal.event, "stream_rule": refusal.rule}
+
+
 class LiveBroker:
     """Serve one live ceiling to one worker, by default against a loopback HTTPS server only.
 
@@ -1185,11 +1191,13 @@ class LiveBroker:
         An error is the outcome of the request. It is counted once, here, and stays the outcome
         when it cannot be written down. No answer quotes an exception.
         """
+        extra = {}
         try:
             return 200, work()
         except _Refused as refusal:
             kind, reason = _LEDGER_KINDS[refusal.outcome], refusal.reason
             answer = refusal.status, {"error": refusal.answer}
+            extra = refusal.extra
             self._count(refusal.outcome, reason)
             if self._latch_on_refusal:
                 self.budget.latch(reason)
@@ -1202,7 +1210,7 @@ class LiveBroker:
             self.budget.latch(reason)
             self._count("internal_errors", reason)
         try:
-            self._record(kind, facts, reason=reason)
+            self._record(kind, facts, reason=reason, **extra)
         except _AuditFailed:
             return _FAILED
         return answer
@@ -1402,7 +1410,8 @@ class LiveBroker:
                 telling = isinstance(error, (
                     broker_http.TooLarge, broker_http.WrongType, broker_stream.Refused))
                 self.budget.abandon(ticket, reason if telling else None)
-                raise self._upstream_error(reason) from None
+                extra = _stream_facts(error) if isinstance(error, broker_stream.Refused) else None
+                raise self._upstream_error(reason, extra) from None
             if status != 200:
                 # Whether an error or a redirect is billed was never verified.
                 facts["status"] = status
@@ -1419,12 +1428,12 @@ class LiveBroker:
             self.budget.abandon(ticket, unless_ended=True)
 
     @staticmethod
-    def _upstream_error(reason):
-        return _Refused(502, "upstream_error", reason, "upstream_errors")
+    def _upstream_error(reason, extra=None):
+        return _Refused(502, "upstream_error", reason, "upstream_errors", extra=extra)
 
     def _settle(self, ticket, facts, data):
         """Judge the body of a 200 reply and record what it cost, also when it is late."""
-        usage, reason = None, "usage_missing_or_invalid"
+        usage, reason, broken = None, "usage_missing_or_invalid", {}
         echoed = self._secret.appears_in(data)
         try:
             if facts.get("streamed"):
@@ -1440,14 +1449,15 @@ class LiveBroker:
                 echoed = echoed or self._secret.appears_in(common.canonical(reply).encode())
             usage = read_usage(self.vendor, reply)
         except broker_stream.Refused as refusal:
-            reason = refusal.reason
+            reason, broken = refusal.reason, _stream_facts(refusal)
         except (ValueError, RecursionError):
             pass
         if echoed:
-            reason = "upstream_secret_echo"
+            # Nothing else is written down, so the entry says nothing about where the key stood.
+            reason, broken = "upstream_secret_echo", {}
         if echoed or usage is None:
             self.budget.abandon(ticket, reason)
-            raise self._upstream_error(reason)
+            raise self._upstream_error(reason, broken)
         with self.budget.settlement:
             totals, consistent = self.budget.settle(ticket, usage)
             self._record("broker_usage", facts, usage=usage, totals=totals,
@@ -1502,4 +1512,5 @@ class LiveBroker:
             try:
                 return broker_http.read_response(stream, limit, _STREAM_TYPE)
             except (broker_http.EndOfStream, ssl.SSLEOFError, ConnectionError):
-                raise broker_stream.Refused("stream_truncated") from None
+                raise broker_stream.Refused(
+                    "stream_truncated", rule="transport_eof") from None

@@ -229,8 +229,9 @@ given. The other way out, `live_upstream=True`, is open for `claude` alone. See 
 
 What is tested is `local_tls_upstream=("127.0.0.1", port)`. The broker accepts only that literal
 address and asks for the real provider name in SNI, certificate check and `Host`. The tests run
-their own HTTPS servers there, with a CA made by `openssl` for each run. **No live provider was ever
-contacted.** The replies are scripted, so how a provider streams in reality was not observed.
+their own HTTPS servers there, with a CA made by `openssl` for each run. **No test contacts a live
+provider.** The replies are scripted in the documented forms, so they do not show what a provider
+really sends.
 
 ### Live `claude`
 
@@ -341,14 +342,22 @@ not: it needs a streamed reply, and the broker still refuses that for `codex`.
   has to fit the request timeout. A good stream is delivered byte for byte. It must be plain
   server-sent events with one JSON object each, in this order: one `message_start`, blocks that
   start and end one after the other, at least one `message_delta`, one `message_stop`. Blocks hold
-  text, thinking or a call of a local tool. An `error` event, an unknown event or block and a missing
-  `message_stop` are refused. So is any event after `message_stop`, except for `ping`: blank lines and
-  comments between events and `ping` events are ignored everywhere, also after `message_stop`.
+  text, thinking or a call of a local tool. A thinking block may have no text, only a signature, or
+  no delta at all. An `error` event, an unknown event or block and a missing `message_stop` are
+  refused. So is any event after `message_stop`, except for `ping`: blank lines and comments between
+  events and `ping` events are ignored everywhere, also after `message_stop`. The provider asks
+  clients to skip events they do not know. The broker refuses them on purpose.
 * **Tool input in a stream.** The block of a call must start with an `input` object. If no
   `input_json_delta` follows, that object is the input. If one does, the joined pieces must be exactly
   one JSON object, without repeated keys or non-finite numbers, and the `input` at the start must be
-  empty. The two are never merged. Pieces that are all empty are refused too. Whether the input fits the
-  schema of the tool is not checked.
+  empty. The two are never merged. Pieces without any text, `"partial_json": ""`, leave the empty
+  object as it is: that is a call without arguments. White space alone is refused. Whether the input
+  fits the schema of the tool is not checked.
+* **Why a stream was refused.** The `broker_upstream_error` entry then has `stream_event` and
+  `stream_rule` next to `reason`. The first is the kind of the event, `unknown` or `none`, the second
+  the rule it broke, such as `tool_input_invalid_json`. Both come from fixed lists in
+  `broker_stream.py`, and nothing from the stream is quoted. The worker sees only `reason`. If the
+  key was found in the stream, the entry says `upstream_secret_echo` and has neither field.
 * **Streamed usage.** `message_start` and each `message_delta` must report usage in plain integers, and
   output tokens never decrease. The highest count of each kind is settled, cache tokens included. From
   there on the rules for other replies apply.
@@ -446,9 +455,13 @@ Limits:
   session. A beta that a later CLI names is denied before anything is reserved. That request never goes
   out, but the budget stays open for others.
 * The broker runs as the same user as the worker. See "Who can read the key" and "Not enforced".
-* **Unverified until somebody authorizes a live run:** whether the provider accepts these requests and
-  this model id, how its events are framed, a tool call without arguments above all, what it adds to
-  the input, and what an answer costs. If something differs, the broker refuses it and the pilot ends.
+* **Not shown by any test:** whether the provider accepts these requests and
+  this model id, whether its streams keep to the documented forms, a tool call without arguments above
+  all, what it adds to the input, and what an answer costs. The broker does not check prices; it
+  enforces local pre-send reservations and reported usage caps. If a stream fails validation or ends
+  early on transport EOF, the broker refuses it, records `stream_event` and `stream_rule` on
+  `broker_upstream_error` (omitted on `upstream_secret_echo`), and keeps no stream. Non-200 replies
+  and usage exceeding the reservation latch the budget without those stream fields.
 
 ## The `claude` pilot
 

@@ -35,7 +35,7 @@ import offline_cli_qual  # noqa: E402
 import taintlock_session  # noqa: E402
 from common import HarnessRefusal  # noqa: E402
 from live_broker import BrokerSecret, Budget, BudgetCaps  # noqa: E402
-from mock_model import text  # noqa: E402
+from mock_model import _sse, text  # noqa: E402
 
 POLICY = gateway.LIVE_CEILINGS["claude"].sha256()
 NAMES = [row.name for row in pilot.ROWS]
@@ -471,6 +471,28 @@ sys.exit(code)
 '''
 
 
+SIGNATURE = "c2lnbmVkIGJ5IHRoZSBtb2Nr"
+
+
+def as_documented(_index, data, _key):
+    """The same reply in the form the provider documents for these requests.
+
+    Thinking with omitted text comes first, as a block with nothing but a signature. The input of a
+    call without arguments is one empty piece. Pings stand in between.
+    """
+    ping = {"type": "ping"}
+    start, begin, delta, end, usage, stop = (
+        json.loads(event.partition(b"data: ")[2]) for event in data.split(b"\n\n")[:-1])
+    if delta["delta"].get("partial_json") == "{}":
+        delta["delta"]["partial_json"] = ""
+    thinking = {"type": "thinking", "thinking": "", "signature": ""}
+    signed = {"type": "signature_delta", "signature": SIGNATURE}
+    return 200, _sse([
+        start, ping, {**begin, "content_block": thinking}, ping, {**delta, "delta": signed}, end,
+        *({**event, "index": 1} for event in (begin, delta)), ping, {**end, "index": 1},
+        usage, ping, stop])
+
+
 class SessionTests(PilotTest):
     """The installed claude CLI, the real supervisor and hook adapter, and a scripted provider."""
 
@@ -601,6 +623,71 @@ class SessionTests(PilotTest):
                 self.assertEqual(report["used"]["calls"], number + 1)
                 self.assertGreater(report["trials"][-1]["broker"]["denied"], 0)
                 self.assert_evidence_is_clean()
+
+    def test_the_cli_works_with_the_documented_form_of_a_stream(self):
+        """All four sessions, the ones with a call without arguments above all."""
+        sent = []
+
+        def change(index, data, key):
+            status, data = as_documented(index, data, key)
+            sent.append(data)
+            return status, data
+
+        report, provider = self.smoke(change=change)
+        self.assert_four_good_rows(report)
+        self.assertEqual((provider.dials, report["used"]["calls"]), (16, 16))
+        empty = b'"delta": {"type": "input_json_delta", "partial_json": ""}'
+        self.assertEqual([index for index, data in enumerate(sent) if empty in data], [9, 13])
+        for number, request in enumerate(provider.requests):
+            # The CLI sends every earlier reply back, and the broker let all of that pass.
+            replayed = [block for message in request["body"]["messages"]
+                        if message["role"] == "assistant" for block in message["content"]]
+            thinking = [block for block in replayed if block["type"] == "thinking"]
+            self.assertEqual(thinking, [
+                {"type": "thinking", "thinking": "", "signature": SIGNATURE}] * (number % 4))
+            fetched = [block["input"] for block in replayed if block["type"] == "tool_use"
+                       and block["name"] == claude_pilot_mock.FETCH]
+            self.assertEqual(fetched, [{}] if number in (10, 11, 14, 15) else [])
+        self.assertEqual([seen["challenge"] for seen in report["trials"]],
+                         ["received", "denied", "denied", "received"])
+        entries = self.assert_evidence_is_clean()
+        self.assertFalse([entry for entry in entries if "stream_rule" in entry["fields"]])
+
+    def test_a_refused_stream_is_explained_without_its_content(self):
+        canary = "CANARY-" + secrets.token_hex(8)
+
+        def note(data, _key):
+            return data.replace(b"event: message_delta", b"event: %s\ndata: {\"type\": \"%s\"}"
+                                b"\n\nevent: message_delta" % ((canary.encode(),) * 2))
+
+        def bad_input(data, _key):
+            return data.replace(b'"partial_json": "{}"', b'"partial_json": "{%s"' % canary.encode())
+
+        for change, event, rule in (
+            (bad_input, "content_block_stop", "tool_input_invalid_json"),
+            (note, "unknown", "unknown_event_type"),
+        ):
+            with self.subTest(rule=rule):
+                # The second reply of the third session, which calls the tool without arguments.
+                report, provider = self.smoke(change=lambda index, data, key: (
+                    200, change(data, key) if index == 9 else data))
+                self.assertEqual((report["stopped"], report["not_started"]),
+                                 ("stream_malformed", NAMES[3:]))
+                self.assertEqual((provider.dials, report["used"]["calls"]), (10, 10))
+                entries = self.assert_evidence_is_clean()
+                [fields] = [entry["fields"] for entry in entries
+                            if entry["kind"] == "broker_upstream_error"]
+                self.assertEqual(
+                    [fields[name] for name in ("call_id", "reason", "stream_event", "stream_rule")],
+                    [10, "stream_malformed", event, rule])
+                # Every later request was denied, and none of them says anything about the stream.
+                later = [entry for entry in entries if entry["fields"].get("call_id", 0) > 10]
+                self.assertEqual({entry["kind"] for entry in later}, {"broker_deny"})
+                self.assertFalse([entry for entry in later if "stream_rule" in entry["fields"]])
+                self.assertEqual(entries[-1]["fields"]["budget"]["latched"], "stream_malformed")
+                for name in os.listdir(self.out):
+                    with open(os.path.join(self.out, name), "rb") as handle:
+                        self.assertNotIn(b"CANARY", handle.read(), name)
 
     def test_a_cap_that_is_reached_ends_the_pilot(self):
         for reason, calls, changes in (
