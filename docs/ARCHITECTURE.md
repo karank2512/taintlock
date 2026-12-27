@@ -244,6 +244,7 @@ taintlock wrap claude --config strict-shell-deny.yaml \
 | `shell_denied` | `deny` | the hooks refuse every shell call the pinned vendor reports |
 | `path_shims_partial` | `prompt` | the shims ask about `git`, `gh` and `ssh` found through `PATH`, and nothing else |
 | `none` | `prompt` | nothing asks about what a shell sends |
+| `compose_sandbox` | either | planned, with [compose mode](#compose-mode-planned): the shell would run in the client's sandbox and reach the network only through TaintLock's shell door |
 
 Whether the hooks held up is recorded apart from that, when the session ends.
 
@@ -648,6 +649,48 @@ denials leave no audit record. See
 * Vendor hook and approval interfaces can fail open on timeouts, errors or malformed output. A
   local hook does not prove enforcement by the vendor's client. See
   [vendor hooks](#vendor-hooks-experimental).
+
+## Compose mode (planned)
+
+**Not built yet.** `--sandbox-mode compose-bwrap` will be opt-in, for Linux and Claude Code only. Without
+it nothing changes. The [threat model](../THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) comes first
+and says what the mode would give and give up. macOS is UNVERIFIED and will be refused.
+
+```text
+taintlock run --sandbox-mode compose-bwrap      supervisor, on the host network
+  |- agent door     127.0.0.1:<ephemeral>       today's proxy, unchanged
+  |- agent bridge   <session>/box/a.sock  ->  agent door
+  |- shell door     <session>/box/s.sock
+  |- SOCKS stub     <session>/box/k.sock        refuses everything
+  `- bwrap          user, mount, net, pid, ipc and uts namespaces of its own
+       `- taintlock __box-init                  binds 127.0.0.1:28771, :28772, :28773 in the box
+            |   28771 -> a.sock     28772 -> s.sock     28773 -> k.sock
+            `- claude --settings <pinned>       HTTPS_PROXY=http://127.0.0.1:28771
+                 |- file tools, hooks, MCP servers     confined by the outer box
+                 `- shell commands -> the client's own bwrap
+                      HTTP proxy  -> client's socat -> 28772 -> shell door
+                      SOCKS proxy -> client's socat -> 28773 -> SOCKS stub
+```
+
+The ports would be fixed, because the box has a network namespace of its own and the settings file is
+pinned by its digest.
+
+**The shell rule.** What the same rule would mean in both modes:
+
+| `shell_network_write` | Default mode with hooks (today, unchanged) | Compose mode |
+| :--- | :--- | :--- |
+| `prompt` | The shell runs and is marked. Nothing asks about what it sends, or the shims ask about three programs. | The shell would run and be marked. Its only network route would be the shell door. Every tunnel would ask the operator, or be refused with `--non-interactive deny`. |
+| `deny` | Every shell call is refused before it runs. | The shell would run and be marked. Every tunnel would be refused: an offline shell. |
+
+**The log.** Default sessions would keep today's records. A compose session would add:
+
+| Record | Added |
+| :--- | :--- |
+| `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, the ports, the shell hosts, counts of the mounts and masks, and the result of the trial before the start |
+| `session_end` | `enforcement_mode` and `compose` with counts of allowed and refused tunnels, refused SOCKS connections and placeholder files |
+| `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
+| `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only |
+| `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which would end the session |
 
 ## Local harnesses
 

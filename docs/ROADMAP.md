@@ -28,6 +28,10 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
   Hooks mark reads. Gating `git`, `gh` and `ssh` needs `--enable-shims` or an MCP sink.
 * **Denying the shell.** `shell_network_write: deny` refuses every shell call and skill command that
   Claude Code reports. Still open: a live session, skills that ship with the client, and Codex.
+* **A shell under a strict rule.** An opt-in [compose mode](ARCHITECTURE.md#compose-mode-planned) for Linux
+  would let the agent keep an offline shell under `shell_network_write: deny`. The threat model is
+  written, the code is not. Open even once it is built: a session driven by a live model, and macOS,
+  which is UNVERIFIED and will be refused.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 

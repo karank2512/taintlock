@@ -16,6 +16,7 @@ TaintLock separates execution into two privilege domains on the developer's loca
    * Receives only opaque session-bound secret handles (`tl_sec_<32hex>`) in environment variables, never real secret bytes.
    * Trusts the ephemeral session CA strictly through child process environment variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`) without modifying the host system trust store.
    * Applies platform-specific outbound network rules: on macOS, configured Seatbelt rules (exercised in offline fixture tests) deny outbound network connections except `localhost:<proxy_port>` and the supervisor IPC Unix socket; on Linux, Landlock targets TCP `connect` port restriction to `proxy_port` only under ABI v4 (Linux 6.7+, without UDP or non-TCP raw-socket blocking and with standalone host verification incomplete; Linux `< 6.7` requires a separate network namespace to block direct TCP bypasses).
+   * An opt-in compose mode (`--sandbox-mode compose-bwrap`, Linux only) is planned. It would replace Landlock with a bubblewrap namespace box and let Claude Code's own sandbox run inside it for shell commands. It would be off by default. Section 5 says what it would give and what it would give up.
 
 ## 2. In-Scope Threats
 
@@ -74,7 +75,7 @@ TaintLock is designed to mitigate five concrete local coding-agent attack classe
 
 TaintLock does not claim to defend against the following threats:
 
-1. **Host kernel vulnerabilities or sandbox-escape zero-days:** Local OS confinement relies on macOS Seatbelt and Linux Landlock. For untrusted hostile malware, run inside an isolated microVM or hardened container.
+1. **Host kernel vulnerabilities or sandbox-escape zero-days:** Local OS confinement relies on macOS Seatbelt and Linux Landlock and, in the planned compose mode, would rely on unprivileged user, mount, network and PID namespaces set up by bubblewrap. For untrusted hostile malware, run inside an isolated microVM or hardened container.
 2. **Unsupervised code executed outside TaintLock:** If the user later runs agent-edited scripts or tests outside `taintlock run`, TaintLock cannot confine that separate execution.
 3. **Covert exfiltration of non-secret workspace source code over the allowlisted LLM endpoint:** When an agent is permitted to send workspace code to `api.anthropic.com` or `api.openai.com`, TaintLock scrubs vaulted secrets but cannot semantically distinguish legitimate source context from prompt-injected non-secret prose sent to the same inference API.
 4. **Linux kernels older than 6.7 without network namespaces:** Landlock filesystem rules target Linux 5.15+, while TCP connect restrictions target Landlock ABI v4 (Linux 6.7+). On Linux `< 6.7`, custom binaries that ignore `HTTPS_PROXY` can bypass proxy enforcement unless isolated in a network namespace.
@@ -85,3 +86,52 @@ TaintLock does not claim to defend against the following threats:
 9. **Pending-store kernel write confinement and unsupported platforms:** The local `taintlock pending` workflow uses a local **SIMULATED** JSONL mock sink only (no external tool execution or network delivery). Path checks verify directory placement, not Seatbelt or Landlock write-confinement of the pending store or simulated mock sink. Standalone Linux package and live host Landlock confinement verification remain incomplete/unverified, and Windows is roadmap-only (not supported; requires a separate future confinement design and independent verification, not a POSIX shell-script port).
 10. **Tool calls a vendor does not report, and same-user changes to hook files:** `run --require-hooks` fails closed for the events it receives, but it cannot detect a tool call for which the vendor runs no hook. Without root, the pinned hook files belong to the same user as the supervised command: the sandbox blocks writes to them but not `chmod`, any process of that user outside the sandbox can replace them, and a change undone between two checks is not seen. Every process in the session inherits the token that sends hook events, so a session start receipt shows that a hook ran, not that all later calls are reported. Plugins and remotely managed vendor settings are not inspected.
 11. **What a denied shell leaves open:** `shell_network_write: deny` is enforced by the vendor client acting on a hook's answer. It was checked offline with Claude Code 2.1.353 and a scripted model: `PreToolUse` refusals for shell calls, and `PreSkillShellCommand` refusals and the `disableSkillShellExecution` setting for a skill in the user's directory. No live session was run, and skills that ship with the client or come from an administrator were not tried. The setting's own description does not name those two sources, so for them only the hook stands. Commands the client starts on its own account (from its settings, or to launch MCP servers) are no tool calls, and which hooks report them was not examined. Vendor web tools (`WebFetch`, `WebSearch`) are marked as reads and not refused, although a URL can carry data. Files the agent edits can take effect when someone runs them later. Codex is refused under this rule, because its managed hooks were never tried.
+12. **What compose mode would leave open:** The opt-in mode of section 5 would not defend against kernel bugs in user namespaces, would not turn the vendor sandbox into a boundary that TaintLock vouches for, and would not be shown to hold for a model-driven session or on macOS. Section 5.3 lists what it would give up against the default, section 5.4 what it would not do, and section 5.5 what has and has not been checked.
+
+## 5. Compose Mode (Opt-in, Linux Only)
+
+**Status: planned, not built.** No session can start in this mode yet. This section is written before the code so that the code can be judged against it. Nothing here changes a session that does not ask for the mode.
+
+### 5.1 What it would be
+
+* The agent would run inside an outer bubblewrap box: its own user, mount, network, PID and IPC namespaces. No Landlock would be applied in this mode.
+* Shell commands would run one level further in, inside the sandbox that Claude Code builds itself (a second bubblewrap with its own namespaces). TaintLock would force that sandbox on and strict through a pinned settings file.
+* TaintLock would check all of this itself before the command starts and refuse to start if any check fails. It would not take the client's own report as enough.
+* The mode would need verified hooks of a pinned Claude Code binary (`--require-hooks claude`).
+
+### 5.2 What it would give on Linux
+
+* The shell could run under `shell_network_write: deny`. In default mode that rule removes the shell altogether.
+* The shell would have one network route: a TaintLock listener that serves shell traffic only, never a model host, and never adds a vaulted secret. After the session has read anything untrusted, TaintLock would close that route (`deny`) or ask (`prompt`). The kernel would enforce "only that route" through the vendor's network namespace, with the outer namespace behind it. Every reported shell call counts as an untrusted read, so in practice the route would be closed or questioned from the first call on.
+* The agent process, MCP servers and hooks would have no network route except TaintLock's listeners. That would cover TCP, UDP and abstract Unix sockets.
+* Writes outside the workspace and the session's temporary directory would be refused by the kernel for the shell and for the file tools.
+* `sandbox.deny_read` and `sandbox.deny_write` entries inside the workspace would be enforced on Linux for the first time, for paths that exist when the session starts.
+* Tests that bind and connect on loopback would work in the shell.
+* A process that leaves its session or process group would still die with the box.
+* No project settings file could appear during the session: the workspace's `.claude` directory would be read-only.
+
+### 5.3 What it would give up, against the default on Linux
+
+* **Landlock and its "no new privileges" start.** Confinement would rest on namespaces. The agent tree could create user namespaces, because nesting needs that. Unprivileged user namespaces have a history of kernel privilege bugs.
+* **A host requirement that widens the host.** On Ubuntu 24.04 and later bubblewrap needs an AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. With the profile that the vendor's message recommends, any local program can obtain a user namespace by starting through `bwrap`. That is a property of the host, not only of the session.
+* **A dependency on a vendor component.** The shell boundary would be Claude Code's sandbox. Its vendor does not call it a security boundary. TaintLock would depend on the client honouring its settings, checked for one build (2.1.353). A bug there would be TaintLock's to disclose.
+* **A throwaway home.** The home directory in the box would be an empty temporary filesystem. Writes there would succeed and be discarded, where the default refuses them. Claude Code's own state would not persist across sessions unless a path is bound, and bound paths would be read-only.
+* **Reads by the agent's own file tools.** A path bound for the agent (for example `~/.claude` in `oauth-compat`) would be hidden from the shell by the vendor's deny list, but the agent's `Read` tool could read it. The same holds in default mode.
+* **Side effects in the workspace.** TaintLock would create `.claude` if it is missing and remove it afterwards if it is still empty. Claude Code's sandbox creates directories under `.git` and, during each shell call, empty read-only placeholder files such as `.bashrc`, `.gitconfig` and `.mcp.json`. A session killed in the middle of a call leaves them behind. TaintLock would remove the ones it can identify at the next clean end and name the rest.
+* **Shims and SSH.** `--enable-shims` would be refused. SOCKS would be refused, so tools that only speak SOCKS would have no network.
+
+### 5.4 What it would not do, in any mode
+
+* It would not stop data going to the model provider through the agent.
+* It would not inspect what an allowed tunnel carries. Tunnels from the shell would be opaque. A tunnel that is open would stay open when the session is marked.
+* It would not make the shell door "shell only" in the strict sense. The agent process could reach it too. What would hold is the reverse: the shell could reach nothing else.
+* It would not hide a Unix socket file that lies under a bound path (the workspace, a `compose_read_paths` entry).
+* It would not keep the shell from the supervisor's own socket by itself. The session token is in the environment of every process, as before. Claude Code's sandbox blocks the creation of Unix sockets with a seccomp filter. TaintLock would rely on that and not add its own.
+* TaintLock never says that this mode "stops exfiltration" or is a "secure sandbox".
+
+### 5.5 What was checked, and what was not
+
+* Checked offline on one Ubuntu 24.04 host (x86_64, kernel 6.8, bubblewrap 0.9.0, socat 1.8.0.0, Claude Code 2.1.353), with stand-ins for TaintLock's part: the namespace box, and the nested vendor sandbox through `claude mcp serve`.
+* **Not checked:** a session driven by a model; an interactive terminal session in the box; sign-in and token renewal; what a model-driven session does with `dangerouslyDisableSandbox`; `excludedCommands` merged from another settings layer; other kernels and distributions; hosts without the AppArmor profile; TaintLock started from a process that is itself under AppArmor (a snap, some containers); a setuid bubblewrap, which would be refused.
+* **macOS is UNVERIFIED.** Nothing in this mode was run on a Mac. `--sandbox-mode compose-bwrap` would be refused there. Nested Seatbelt is expected to fail and was not tried.
+* **Codex** would be refused in this mode.

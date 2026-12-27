@@ -30,6 +30,8 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   reports through its hooks, before it runs. `hook-config emit --deny-shell` also turns skill
   commands off in the client. Checked offline with one build and a scripted model.
 * Hook events `PostToolUseFailure` and `PreSkillShellCommand` of Claude Code.
+* A threat model for an opt-in compose mode on Linux, written before the code. It says what a bubblewrap
+  box around Claude Code and its own sandbox would give and what it would give up. Nothing is built yet.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
