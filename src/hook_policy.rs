@@ -19,7 +19,7 @@ use crate::hook_adapter::HookEvent;
 use crate::lockfile::{sha256_hex, validate_raw_sha256_hex};
 use crate::provenance::{
     classify_tool_read, new_ref, Classification, HOOK_CHANNEL, ORPHAN_BASIS, PRETOOL_BASIS,
-    PROVENANCE_SCHEMA, READ_INTENT_STAGE, SOURCE_READ_EVENT,
+    PROVENANCE_SCHEMA, READ_INTENT_STAGE, RESUMED_BASIS, SOURCE_READ_EVENT,
 };
 use crate::taint::{GateClosure, SinkAction, SinkEvaluation, SinkKind, TaintEngine};
 
@@ -798,6 +798,9 @@ impl<'a> HookObserver<'a> {
         })
     }
 
+    /// A vendor session that continues an earlier one brings that context along, and this supervisor
+    /// saw nothing of it. Unless the same vendor session was announced here before, it is marked.
+    /// That goes for every start but `startup`, also for `clear`, whose context should be empty.
     pub fn session_start(&self, start: &HookSessionStart) -> HookResult<HookAck> {
         self.admit(&start.session_id, &start.request_id)?;
         if !is_wire_id(&start.vendor_session) {
@@ -811,9 +814,16 @@ impl<'a> HookObserver<'a> {
         if ledger.sessions.len() >= MAX_VENDOR_SESSIONS && !ledger.sessions.contains(&session) {
             return Err(refuse(429, "too many vendor sessions"));
         }
+        let surface = AuditSurface::Supervisor;
+        let identity = format!("{}/resumed_context", start.vendor.as_str());
+        let continued =
+            start.source != HookStartSource::Startup && !ledger.sessions.contains(&session);
+        // As for a call, the mark comes first, then the records, then the answer.
+        let marked = continued.then(|| self.engine.mark_untrusted_read(surface, identity.as_str()));
         let event_ref = self.event_ref()?;
-        self.recorder()?.append(
-            AuditSurface::Supervisor,
+        let mut log = self.recorder()?;
+        log.append(
+            surface,
             SESSION_START_EVENT,
             AuditDecision::Info,
             json!({
@@ -826,6 +836,36 @@ impl<'a> HookObserver<'a> {
                 "vendor_session_sha256": sha256_hex(start.vendor_session.as_bytes()),
             }),
         )?;
+        if let Some(seq) = marked {
+            log.append(
+                surface,
+                SOURCE_READ_EVENT,
+                AuditDecision::Info,
+                json!({
+                    "schema": PROVENANCE_SCHEMA,
+                    "channel": HOOK_CHANNEL,
+                    "stage": "context_resumed",
+                    "event_ref": event_ref,
+                    "source_identity": identity,
+                    "classification": TaintSourceClass::Untrusted,
+                    "basis": RESUMED_BASIS,
+                    "policy_rule": "hooks.resumed_context",
+                    "raised_state": true,
+                    "policy_sha256": self.engine.policy_sha256(),
+                    "taint_state_seq": seq,
+                }),
+            )?;
+            log.append(
+                surface,
+                "taint_marked_untrusted",
+                AuditDecision::Info,
+                json!({
+                    "source": identity, "taint_state_seq": seq,
+                    "event_ref": event_ref, "channel": HOOK_CHANNEL,
+                }),
+            )?;
+        }
+        drop(log);
         // Writing the record took time. The receipt counts only if it is still in time now.
         self.engine.open_after_session_start().map_err(closed)?;
         ledger.sessions.insert(session);
@@ -2075,6 +2115,89 @@ mod tests {
         f.hooks().session_start(&start()).unwrap_err();
         assert_eq!(f.log(), before);
         assert_eq!(f.engine.hook_status().outstanding, 1);
+    }
+
+    // --- vendor sessions that continue an earlier one ---
+
+    fn starting(vendor_session: &str, source: HookStartSource) -> HookSessionStart {
+        HookSessionStart {
+            vendor_session: vendor_session.into(),
+            source,
+            ..start()
+        }
+    }
+
+    const CONTINUED: [HookStartSource; 4] = [
+        HookStartSource::Resume,
+        HookStartSource::Fork,
+        HookStartSource::Compact,
+        HookStartSource::Clear,
+    ];
+
+    #[test]
+    fn a_resumed_or_forked_vendor_session_starts_marked() {
+        for source in CONTINUED {
+            let f = Fixture::new();
+            let ack = f.hooks().session_start(&starting("old", source)).unwrap();
+            assert!(ack.untrusted_read && f.engine.is_untrusted(), "{source:?}");
+            assert!(!ack.read_marked, "no call was announced");
+            assert_eq!(ack.taint_state_seq, 1);
+            assert_eq!(f.engine.gate_closure(), None);
+
+            let log = f.log();
+            let records: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let kinds: Vec<_> = records.iter().map(|r| &r["event_type"]).collect();
+            let expected = [
+                SESSION_START_EVENT,
+                SOURCE_READ_EVENT,
+                "taint_marked_untrusted",
+            ];
+            assert_eq!(kinds, expected, "{source:?}");
+            let observed = &records[1]["details"];
+            assert_eq!(observed["policy_rule"], "hooks.resumed_context");
+            assert_eq!(observed["basis"], "resumed_context");
+            assert_eq!(observed["raised_state"], true);
+            for record in &records {
+                assert_eq!(record["details"]["event_ref"], ack.event_ref.as_str());
+            }
+            assert!(!log.contains("\"old\""), "only a digest of the id is kept");
+        }
+    }
+
+    #[test]
+    fn a_vendor_session_this_supervisor_has_seen_is_not_marked_again() {
+        let f = Fixture::new();
+        f.hooks()
+            .session_start(&starting("own", HookStartSource::Startup))
+            .unwrap();
+        for source in CONTINUED {
+            let ack = f.hooks().session_start(&starting("own", source)).unwrap();
+            assert!(!ack.untrusted_read, "{source:?}");
+        }
+        // The id of the other vendor's session is another session.
+        let codex = HookSessionStart {
+            vendor: HookVendor::Codex,
+            ..starting("own", HookStartSource::Resume)
+        };
+        assert!(f.hooks().session_start(&codex).unwrap().untrusted_read);
+        f.hooks().session_start(&codex).unwrap();
+        assert_eq!(f.log().matches("taint_marked_untrusted").count(), 1);
+    }
+
+    #[test]
+    fn a_resumed_session_that_cannot_be_recorded_keeps_its_mark() {
+        let f = Fixture::new();
+        let hooks = HookObserver {
+            audit: None,
+            ..f.hooks()
+        };
+        let refused = hooks.session_start(&starting("old", HookStartSource::Resume));
+        assert_eq!(refused.unwrap_err().status, 503);
+        assert!(f.engine.is_untrusted());
+        assert_eq!(f.engine.gate_closure(), Some(GateClosure::AuditFailed));
     }
 
     // --- compose mode ---

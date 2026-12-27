@@ -597,6 +597,37 @@ async fn events_recorded_from_the_installed_clis_are_accepted_as_they_are() {
     }
 }
 
+/// The earlier context of such a session may hold text that no hook of this supervisor reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continued_session_cannot_publish_as_its_first_call() {
+    for vendor in [CLAUDE, CODEX] {
+        for (source, clean) in [
+            ("startup", true),
+            ("resume", false),
+            ("fork", false),
+            ("compact", false),
+            ("clear", false),
+        ] {
+            let supervisor = Supervisor::start(Some(vendor)).await;
+            let mut begun = start(vendor);
+            begun["source"] = json!(source);
+            assert_allowed(&supervisor.hook(vendor, &begun));
+            let input = json!({"text": "ready"});
+            let publish = tool(vendor, "PreToolUse", "call_1", "mcp__bench__publish", input);
+            let answer = supervisor.hook(vendor, &publish);
+            if clean {
+                assert_allowed(&answer);
+            } else {
+                assert_denied(&answer);
+            }
+            let log = supervisor.events();
+            assert_marks_follow_observations(&log);
+            let marks = of_type(&log, "taint_marked_untrusted").len();
+            assert_eq!(marks, usize::from(!clean), "{source}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_tools_are_denied_with_the_fixed_answer() {
     for vendor in [CLAUDE, CODEX] {

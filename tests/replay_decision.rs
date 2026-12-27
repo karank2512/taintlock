@@ -1288,6 +1288,12 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
     refused.push((Shell, "hook_tool_denied", reason));
     let mut orphan = hook_read(Supervisor, "claude/Bash", "Bash");
     orphan[0].2["basis"] = json!("orphan_completion");
+    // The mark of a session that continues an earlier one stands for no call at all.
+    let mut resumed = hook_read(Supervisor, "claude/resumed_context", "");
+    let observed = resumed[0].2.as_object_mut().unwrap();
+    observed.remove("tool_or_method");
+    observed.insert("basis".into(), json!("resumed_context"));
+    observed.insert("stage".into(), json!("context_resumed"));
     let cases = [
         (hook_read(Shell, "claude/Bash", "Bash"), "shell", true),
         (
@@ -1314,6 +1320,7 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         ),
         // Nobody asked before this one, so there was nothing to refuse.
         (orphan, "", false),
+        (resumed, "", false),
     ];
     for (call, kind, diverges) in cases {
         let dir = tempdir().unwrap();
@@ -1322,6 +1329,8 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         let c = &report["comparison"];
         assert_eq!(hook_call(&bundle).as_str().unwrap_or(""), kind);
         assert_eq!(c["undetermined_calls"], Value::Null, "{kind}");
+        let attempted = &report["faithfulness"]["reads"]["attempted_via_vendor_hook"];
+        assert_eq!(attempted.is_null(), kind.is_empty(), "{kind}");
         let row = &c["decisions"][0];
         if diverges {
             assert_eq!(c["first_divergence"]["event_ref"], "evt:1", "{kind}");

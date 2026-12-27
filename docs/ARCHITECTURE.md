@@ -347,6 +347,14 @@ prompts and results are not sent or logged.
   other requests. It does not authenticate the supervisor to the adapter, because every process in
   the session holds the same token.
 
+**When a vendor session starts.** Only a `startup` begins clean. A start that reports `resume`,
+`fork`, `compact` or `clear` marks the session as untrusted before it is acknowledged, unless the same
+vendor session already reported a start to this supervisor. Its earlier context may hold text that no
+hook here saw. The records are `source_read_observed` with `policy_rule: hooks.resumed_context`, and
+`taint_marked_untrusted`. A start without a source, or with any other one, is refused. Only `startup`
+and `resume` were recorded from an installed client. The other three names, and which session id each
+of them carries, are UNVERIFIED.
+
 **Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
 `taint_marked_untrusted`, and only then answers.
 

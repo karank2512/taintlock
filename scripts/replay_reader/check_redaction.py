@@ -122,7 +122,7 @@ WORDS = set(
     allow prompt deny local http mcp shell sandbox supervisor
     mcp_tool mcp_resource local_file vendor_hook trusted untrusted sensitive
     tool_policy server_default resource_rule missing_metadata_default host_allowlist host_default
-    conservative_pretool orphan_completion
+    conservative_pretool orphan_completion resumed_context
     matched missing invalid unmatched human admin mcp_proxy_read_copy mcp_proxy_denial_copy
     not_consulted allowed_once cleared_and_allowed not_approved held unknown
     not_recorded pending_record local_receipt_verified unrecognized_event records_missing
