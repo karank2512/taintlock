@@ -366,7 +366,10 @@ fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<Tool
             basis: PRETOOL_BASIS,
             policy_rule: format!("hooks.{}.read_capable", vendor.as_str()),
             mcp: None,
-            sink: None,
+            // One command can read and send, and no hook sees how. Only `deny` decides it here:
+            // under `prompt` the shims ask about the programs they cover.
+            sink: (surface == AuditSurface::Shell && engine.denies_shell())
+                .then_some(SinkKind::ShellNetworkWrite),
             denied: None,
         });
     }
@@ -431,17 +434,22 @@ fn mcp_action(
     }
 }
 
-/// A shell command in the text of a skill. Its command is not known here, so nothing in this
-/// describes one, and there is no payload to give a digest of.
-fn skill_shell_action(vendor: HookVendor, tool: &str) -> SinkAction {
+/// Any shell call of a vendor, also one from the text of a skill. Its command is not known here,
+/// so nothing in this describes one, and there is no payload to give a digest of.
+fn shell_action(vendor: HookVendor, tool: &str, skill: bool) -> SinkAction {
     let vendor = vendor.as_str();
+    let (origin, what) = if skill {
+        ("skill/", "skill command for")
+    } else {
+        ("", "call of")
+    };
     SinkAction {
         surface: AuditSurface::Shell,
         kind: SinkKind::ShellNetworkWrite,
         target: vendor.to_string(),
         method: tool.to_string(),
-        path: format!("hook://{vendor}/skill/{tool}"),
-        summary: format!("{vendor} skill command in '{tool}'"),
+        path: format!("hook://{vendor}/{origin}{tool}"),
+        summary: format!("{vendor} {what} shell tool '{tool}'"),
         payload_sha256: None,
     }
 }
@@ -669,7 +677,7 @@ fn closed(closure: GateClosure) -> HookRefusal {
     match closure {
         GateClosure::AuditFailed => refuse(503, "audit unavailable"),
         GateClosure::SessionStartMissing => refuse(409, "session start came after its deadline"),
-        _ => refuse(409, "session is invalidated"),
+        _ => refuse(409, INVALID),
     }
 }
 
@@ -921,15 +929,7 @@ impl<'a> HookObserver<'a> {
             return Err(refuse(429, "too many tool calls in this session"));
         }
 
-        let mut class = classify(self.engine, call.vendor, &call.tool_name);
-        // Only `deny` decides a shell here: under `prompt` the shims ask about the programs they
-        // cover.
-        if let Some(class) = class
-            .as_mut()
-            .filter(|_| skill && self.engine.denies_shell())
-        {
-            class.sink = Some(SinkKind::ShellNetworkWrite);
-        }
+        let class = classify(self.engine, call.vendor, &call.tool_name);
         let origin = if skill { "/skill" } else { "" };
         let identity = format!("{}{origin}/{}", call.vendor.as_str(), call.tool_name);
         let marked = class.as_ref().filter(|c| c.untrusted).map(|c| {
@@ -956,7 +956,7 @@ impl<'a> HookObserver<'a> {
             let kind = c.sink?;
             Some(match &c.mcp {
                 Some((server, tool)) => mcp_action(server, tool, kind, call.payload_sha256.clone()),
-                None => skill_shell_action(call.vendor, &call.tool_name),
+                None => shell_action(call.vendor, &call.tool_name, skill),
             })
         });
         if let Some(class) = &class {
@@ -1362,6 +1362,7 @@ impl<'a> HookObserver<'a> {
 const GATED: &str = "sink is gated";
 const CHANGED: &str = "the taint revision changed";
 const CLEARED: &str = "taint was cleared after this call was admitted";
+const INVALID: &str = "session is invalidated";
 const UNMARKED_SHELL: &str = "taint was cleared before this shell call was decided";
 
 /// Log the intent to read and, when it raised taint, the mark. The observation comes first, as on
@@ -1821,27 +1822,50 @@ mod tests {
 
     /// The state changes between the mark of a shell call and the decision about it.
     #[test]
-    fn a_denied_skill_command_is_never_allowed_whatever_changes_meanwhile() {
+    fn a_denied_shell_is_never_allowed_whatever_changes_meanwhile() {
         type Change = fn(&TaintEngine);
         let clear: Change = |engine| {
             engine.clear_taint_supervisor_internal();
         };
         let close: Change = |engine| engine.close_gates(GateClosure::HookConfigChanged);
-        for (point, change, status, event) in [
-            (Point::Decision, clear, 409, DENIED_EVENT),
-            (Point::Ack, clear, 409, "taint_sink_denied"),
-            (Point::Decision, close, 409, "taint_sink_denied"),
-            (Point::Ack, close, 409, "taint_sink_denied"),
-        ] {
-            let f = std::sync::Arc::new(strict());
-            let other = std::sync::Arc::clone(&f);
-            pause_at(point, move || change(&other.engine));
-            let refused = f.hooks().pre_skill_shell(&shell("a", "Bash")).unwrap_err();
-            assert_eq!(refused.status, status);
-            let log = f.log();
-            assert_eq!(log.matches(event).count(), 1, "{log}");
-            assert!(!log.contains("taint_sink_allowed"), "{log}");
-            assert_eq!(log.lines().count(), 3, "{log}");
+        let claude = CLAUDE_SHELLS.map(|name| (HookVendor::Claude, name, false));
+        let skills = CLAUDE_SHELLS.map(|name| (HookVendor::Claude, name, true));
+        let codex = CODEX_SHELLS.map(|name| (HookVendor::Codex, name, false));
+        for (vendor, name, skill) in [&claude[..], &skills, &codex].concat() {
+            for (point, change, reason, event) in [
+                (Point::Decision, clear, CLEARED, DENIED_EVENT),
+                (Point::Ack, clear, CLEARED, "taint_sink_denied"),
+                (Point::Decision, close, INVALID, "taint_sink_denied"),
+                (Point::Ack, close, INVALID, "taint_sink_denied"),
+            ] {
+                let f = std::sync::Arc::new(strict());
+                let other = std::sync::Arc::clone(&f);
+                pause_at(point, move || change(&other.engine));
+                let shell = HookToolCall {
+                    vendor,
+                    ..shell("a", name)
+                };
+                let announce = || match skill {
+                    true => f.hooks().pre_skill_shell(&shell),
+                    false => f.hooks().pre_tool(&shell),
+                };
+                let refused = announce().unwrap_err();
+                assert_eq!(refused.reason, reason, "{name}");
+                let log = f.log();
+                assert_eq!(log.matches(event).count(), 1, "{name}: {log}");
+                assert!(!log.contains("taint_sink_allowed"), "{name}: {log}");
+                assert_eq!(log.lines().count(), 3, "{name}: {log}");
+                assert_eq!(f.engine.hook_status(), HookStatus::default());
+
+                // Asked again, the call is still refused, also once another read is marked.
+                f.engine.mark_untrusted_read(AuditSurface::Http, "x");
+                let again = announce().map(|ack| ack.decision);
+                match reason {
+                    CLEARED => assert_eq!(again, Ok(HookDecision::Deny)),
+                    _ => assert_eq!(again.unwrap_err().reason, INVALID),
+                }
+                assert_eq!(f.log(), log, "{name}");
+            }
         }
     }
 

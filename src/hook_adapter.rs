@@ -55,8 +55,14 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// refusal for a fault that another attempt or another shell could get around.
 pub const SHELL_DENIED: &str = "TaintLock policy disables every shell call in this session (shell_network_write: deny); do not retry it or use another shell";
 
-/// The only text ever written to stdout.
-pub(crate) const DENY_OUTPUT: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
+const DENIED: &str = "TaintLock policy denied this call";
+
+/// The only text ever written to stdout, with one of the two fixed reasons above.
+fn denial(reason: &str) -> String {
+    format!(
+        r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"{reason}"}}}}"#
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum HookEvent {
@@ -165,9 +171,36 @@ impl Fault {
 /// How a refusal by the policy is told to the vendor. The adapter derives it from the event it
 /// handles, never from text it was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Denial {
+pub(crate) enum Denial {
     Tool,
+    Shell,
     SkillShell,
+}
+
+impl Denial {
+    fn of(op: &IpcOp) -> Self {
+        match op {
+            IpcOp::ObserveHookSkillShell(_) => Self::SkillShell,
+            // A remote call or a recorded review is refused under every policy.
+            IpcOp::ObserveHookRead(call)
+                if is_shell(call.vendor, &call.tool_name)
+                    && !call.remote_target
+                    && !call.review_only =>
+            {
+                Self::Shell
+            }
+            _ => Self::Tool,
+        }
+    }
+
+    /// The line on stdout, or `None` if this refusal is an exit code and a line on stderr.
+    pub(crate) fn output(self) -> Option<String> {
+        match self {
+            Self::Tool => Some(denial(DENIED)),
+            Self::Shell => Some(denial(SHELL_DENIED)),
+            Self::SkillShell => None,
+        }
+    }
 }
 
 type Checked<T> = std::result::Result<T, Fault>;
@@ -240,17 +273,19 @@ pub fn run(args: &HookAdapterArgs) -> u8 {
     };
     match outcome {
         Ok(None) => 0,
-        Ok(Some(Denial::SkillShell)) => {
-            let _ = writeln!(io::stderr(), "{SHELL_DENIED}");
-            EXIT_BLOCK
-        }
-        Ok(Some(Denial::Tool)) => {
-            let mut stdout = io::stdout().lock();
-            match writeln!(stdout, "{DENY_OUTPUT}").and_then(|()| stdout.flush()) {
-                Ok(()) => 0,
-                Err(_) => block(Fault::Output),
+        Ok(Some(denied)) => match denied.output() {
+            Some(line) => {
+                let mut stdout = io::stdout().lock();
+                match writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+                    Ok(()) => 0,
+                    Err(_) => block(Fault::Output),
+                }
             }
-        }
+            None => {
+                let _ = writeln!(io::stderr(), "{SHELL_DENIED}");
+                EXIT_BLOCK
+            }
+        },
         Err(fault) => block(fault),
     }
 }
@@ -263,10 +298,9 @@ fn exchange(vendor: HookVendor, event: HookEvent) -> Checked<Option<Denial>> {
     let op = parse_event(vendor, event, &input, &session.id, &request_id)?;
     let ack = session.send(&op)?;
     verify_ack(&op, &ack, &session.id, &request_id)?;
-    Ok(match (ack.decision, event) {
-        (HookDecision::Allow, _) => None,
-        (HookDecision::Deny, HookEvent::PreSkillShellCommand) => Some(Denial::SkillShell),
-        (HookDecision::Deny, _) => Some(Denial::Tool),
+    Ok(match ack.decision {
+        HookDecision::Allow => None,
+        HookDecision::Deny => Some(Denial::of(&op)),
     })
 }
 

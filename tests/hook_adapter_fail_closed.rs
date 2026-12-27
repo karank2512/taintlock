@@ -36,7 +36,10 @@ const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permi
 const CLAUDE: HookVendor = HookVendor::Claude;
 const CODEX: HookVendor = HookVendor::Codex;
 
-fn policy(workspace: &Path, audit: &Path, verdict: &str) -> String {
+/// `shell` is the rule for the shell, `verdict` that for every other sink. `deny` for the shell
+/// refuses every shell call and every launch that these tests make, so they use it only where they
+/// are about that. `tests/shell_deny_a2.rs` holds the rest.
+fn policy(workspace: &Path, audit: &Path, verdict: &str, shell: &str) -> String {
     format!(
         r#"version: 1
 profile:
@@ -52,7 +55,7 @@ taint:
     external_write: {verdict}
     mcp_external_write: {verdict}
     mcp_exec: {verdict}
-    shell_network_write: {verdict}
+    shell_network_write: {shell}
   sensitive_paths: []
   trusted_read_hosts: []
 sandbox:
@@ -268,13 +271,13 @@ struct Supervisor {
 
 impl Supervisor {
     async fn start(required: Option<HookVendor>) -> Self {
-        Self::with_policy(required, "deny").await
+        Self::with_shell_rule(required, "prompt").await
     }
 
-    async fn with_policy(required: Option<HookVendor>, verdict: &str) -> Self {
+    async fn with_shell_rule(required: Option<HookVendor>, shell: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let audit = dir.path().join("audit.jsonl");
-        let cfg = Config::from_yaml_str(&policy(dir.path(), &audit, verdict)).unwrap();
+        let cfg = Config::from_yaml_str(&policy(dir.path(), &audit, "deny", shell)).unwrap();
         let engine = Arc::new(TaintEngine::new(&cfg).unwrap());
         if let Some(vendor) = required {
             engine.require_hooks(vendor);
@@ -906,7 +909,8 @@ async fn a_reported_failure_ends_exactly_the_call_it_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_skill_command_is_refused_when_the_policy_denies_the_shell() {
     for tool_name in ["Bash", "PowerShell"] {
-        let supervisor = Supervisor::announced(CLAUDE).await;
+        let supervisor = Supervisor::with_shell_rule(Some(CLAUDE), "deny").await;
+        assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
         assert!(!supervisor.engine.is_untrusted());
         // The first event of the session, and a repeated one.
         for _ in 0..2 {
@@ -937,7 +941,7 @@ async fn a_skill_command_is_refused_when_the_policy_denies_the_shell() {
 /// `prompt` lets a skill command run as before. It counts as a read from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_skill_command_is_marked_and_admitted_under_prompt() {
-    let supervisor = Supervisor::with_policy(Some(CLAUDE), "prompt").await;
+    let supervisor = Supervisor::start(Some(CLAUDE)).await;
     let command = skill_command("a", "Bash");
     assert_blocked(&supervisor.hook(CLAUDE, &command), Fault::Refused);
     assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
@@ -950,7 +954,7 @@ async fn a_skill_command_is_marked_and_admitted_under_prompt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_skill_command_that_breaks_its_contract_is_blocked() {
-    let supervisor = Supervisor::with_policy(Some(CLAUDE), "prompt").await;
+    let supervisor = Supervisor::start(Some(CLAUDE)).await;
     assert_allowed(&supervisor.hook(CLAUDE, &start(CLAUDE)));
     let before = supervisor.events().len();
     for field in [
@@ -2363,7 +2367,7 @@ impl Project {
         for verdict in ["deny", "prompt"] {
             fs::write(
                 root.join(format!("{verdict}.yaml")),
-                policy(&ws, &root.join("audit.jsonl"), verdict),
+                policy(&ws, &root.join("audit.jsonl"), verdict, "prompt"),
             )
             .unwrap();
         }
@@ -3096,7 +3100,7 @@ async fn a_refused_preflight_starts_nothing() {
             );
         }),
         ("audit log is inside the workspace", |p| {
-            let text = policy(&p.ws, &p.ws.join("audit.jsonl"), "deny");
+            let text = policy(&p.ws, &p.ws.join("audit.jsonl"), "deny", "prompt");
             fs::write(p.root.join("deny.yaml"), text).unwrap();
         }),
     ];
@@ -3221,7 +3225,7 @@ fn an_audit_log_within_reach_of_the_command_starts_nothing() {
 #[test]
 fn a_relative_configured_audit_log_is_checked_where_it_lands() {
     let (project, link) = pinned_project();
-    let text = policy(&project.ws, Path::new("fresh.jsonl"), "deny");
+    let text = policy(&project.ws, Path::new("fresh.jsonl"), "deny", "prompt");
     fs::write(project.ws.join("own.yaml"), text).unwrap();
     let mut command = project.command(&json!([{"shell": "echo > started"}, {"start": true}]));
     command.splice(..2, [link.to_string_lossy().into_owned()]);
@@ -3311,7 +3315,7 @@ async fn a_handler_that_does_not_work_is_found_before_the_command_starts() {
         ("#!/bin/sh\nexit 2\n", "session start was not acknowledged"),
         (
             "#!/bin/sh\nexec INSTALLED \"$@\" 2>&1\n",
-            "a shell command of a skill was not decided",
+            "was not blocked when its record",
         ),
         ("#!/bin/sh\nsleep 30\n", "did not start or end"),
     ] {

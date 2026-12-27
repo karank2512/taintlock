@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::audit::AuditLogger;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
-use crate::hook_adapter::{HookEvent, DENY_OUTPUT, EXIT_BLOCK, SHELL_DENIED};
+use crate::hook_adapter::{Denial, HookEvent, EXIT_BLOCK, SHELL_DENIED};
 use crate::hook_guard::{handler_command, HookGuard};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcServer, SESSION_ID_ENV};
@@ -138,17 +138,30 @@ impl Steps {
         let unknown = self.call("self-test-1", "TaintLockSelfTest", json!({}));
         let denied = self.handle(HookEvent::PreToolUse, unknown)?;
         require(
-            denied.status.success()
-                && denied.stdout == format!("{DENY_OUTPUT}\n").as_bytes()
-                && denied.stderr.is_empty(),
+            refused(&denied, Denial::Tool),
             "an unknown tool was not denied",
         )?;
+
+        // A strict shell rule holds from the first call on. The refused call marks the session like
+        // any read, so the read below starts from a clean one again.
+        if self.engine.denies_shell() {
+            let shell = self.call("self-test-shell", "Bash", json!({"command": "true"}));
+            let answer = self.handle(HookEvent::PreToolUse, shell)?;
+            let recorded = fs::read_to_string(&self.log).unwrap_or_default();
+            require(
+                refused(&answer, Denial::Shell)
+                    && self.engine.hook_status().outstanding == 0
+                    && recorded.contains("taint_sink_denied"),
+                "a shell call was not denied and recorded",
+            )?;
+            self.engine.clear_taint_supervisor_internal();
+        }
 
         let read = |id: &str| match self.vendor {
             HookVendor::Claude => {
                 self.call(id, "Read", json!({"file_path": "/nonexistent/self-test"}))
             }
-            HookVendor::Codex => self.call(id, "Bash", json!({"command": "true"})),
+            HookVendor::Codex => self.call(id, "apply_patch", json!({"command": "self-test"})),
         };
         require(!self.engine.is_untrusted(), "taint was raised too early")?;
         let marked = self.handle(HookEvent::PreToolUse, read("self-test-2"))?;
@@ -268,6 +281,13 @@ impl Steps {
         }
         child.wait_with_output().map_err(|_| stuck())
     }
+}
+
+fn refused(output: &Output, denial: Denial) -> bool {
+    let line = denial.output().map(|line| line + "\n");
+    output.status.success()
+        && Some(&*output.stdout) == line.as_deref().map(str::as_bytes)
+        && output.stderr.is_empty()
 }
 
 fn blocked(output: &Output) -> bool {

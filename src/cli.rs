@@ -28,7 +28,7 @@ use crate::pending::{
     SIMULATED_LABEL,
 };
 use crate::preflight::{auth_warning, report_host, require_host_prerequisite};
-use crate::ptywrap::{run_supervised, SupervisorRunOptions};
+use crate::ptywrap::{run_supervised, ShellEnforcement, SupervisorRunOptions};
 use crate::replay::{handle_replay, ReplayArgs};
 use crate::reposcan::scan_repository;
 use crate::sandbox::{apply_landlock_and_exec, checked_workspace};
@@ -628,8 +628,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Run(args) => handle_run(args),
         Commands::Doctor(args) => {
-            let auth_mode = validate_preflight_policy(&args.config)?;
-            print_preflight(auth_mode)?;
+            let cfg = validate_preflight_policy(&args.config)?;
+            print_preflight(cfg.profile.auth_mode)?;
             Ok(0)
         }
         Commands::Wrap(args) => handle_wrap(args),
@@ -662,7 +662,7 @@ fn config_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn validate_preflight_policy(path: &Path) -> Result<AuthMode> {
+fn validate_preflight_policy(path: &Path) -> Result<Config> {
     let cfg = Config::from_file(path).map_err(|_| {
         TaintLockError::CliUsage(
             "could not read or validate the policy; inspect it locally for details".to_string(),
@@ -672,7 +672,7 @@ fn validate_preflight_policy(path: &Path) -> Result<AuthMode> {
         .map(PathBuf::from)
         .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
     checked_workspace(&cfg, config_parent(path), &home)?;
-    Ok(cfg.profile.auth_mode)
+    Ok(cfg)
 }
 
 fn print_preflight(auth_mode: AuthMode) -> Result<()> {
@@ -812,7 +812,16 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
     };
 
     if args.dry_run {
-        let auth_mode = validate_preflight_policy(&args.config)?;
+        let cfg = validate_preflight_policy(&args.config)?;
+        let enforcement = ShellEnforcement::plan(
+            cfg.taint.on_untrusted_read.shell_network_write,
+            guard.as_ref().map(|guard| (vendor, guard.launch())),
+            args.enable_shims,
+        )?;
+        enforcement.check_configuration(guard.as_ref())?;
+        if let Some(notice) = enforcement.notice() {
+            eprintln!("{notice}");
+        }
         println!(
             "wrap dry-run: agent={} shims={}",
             target.binary_name(),
@@ -821,7 +830,7 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         if guard.is_some() {
             println!("hooks: pinned files and settings layers match; hook delivery not checked");
         }
-        print_preflight(auth_mode)?;
+        print_preflight(cfg.profile.auth_mode)?;
         return Ok(0);
     }
 

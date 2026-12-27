@@ -14,10 +14,10 @@ use crate::audit::{
     absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
 };
 use crate::ca::SessionCa;
-use crate::config::Config;
+use crate::config::{Config, TaintSinkAction};
 use crate::error::{Result, TaintLockError};
 use crate::hook_guard::{HookGuard, HookGuardOptions, HookLaunch, REMOVED_ENV};
-use crate::hook_policy::{INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
+use crate::hook_policy::{HookVendor, INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
 use crate::hook_selftest::SelfTest;
 use crate::ipc::{IpcServer, IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV};
 use crate::proxy::{ProxyOptions, ProxyServer};
@@ -277,6 +277,79 @@ where
     })
 }
 
+/// What a session does about `shell_network_write`, as planned before it starts. Whether the
+/// vendor kept to its hooks is only judged at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellEnforcement {
+    /// The hooks refuse every shell call that the pinned vendor reports.
+    Denied,
+    /// The shims ask about the programs they cover, if those are found through `PATH`.
+    PathShimsPartial,
+    None,
+}
+
+impl ShellEnforcement {
+    /// Refuse a `deny` that this launch could not keep. Only a hook sees a shell call before it
+    /// runs, and only the pinned program is known to be the one that registered it. An approval
+    /// mode answers questions that come up later, so it makes no difference here.
+    pub(crate) fn plan(
+        policy: TaintSinkAction,
+        hooks: Option<(HookVendor, HookLaunch)>,
+        enable_shims: bool,
+    ) -> Result<Self> {
+        let unkept = |why: &str| {
+            Err(TaintLockError::Hook(format!(
+                "the policy says `shell_network_write: deny`; {why}; the command was not started"
+            )))
+        };
+        match (policy, hooks) {
+            (TaintSinkAction::Prompt, _) if enable_shims => Ok(Self::PathShimsPartial),
+            (TaintSinkAction::Prompt, _) => Ok(Self::None),
+            // The managed hooks of Codex were never tried with an installed client.
+            (TaintSinkAction::Deny, Some((HookVendor::Codex, _))) => {
+                unkept("this is not supported for Codex, whose managed hooks were never tried")
+            }
+            (TaintSinkAction::Deny, Some((HookVendor::Claude, HookLaunch::PinnedVendor))) => {
+                Ok(Self::Denied)
+            }
+            (TaintSinkAction::Deny, _) => unkept(
+                "only verified hooks of a pinned Claude Code binary can enforce that \
+                 (`--require-hooks`); shims and `--hook-arbitrary-command` do not, and \
+                 `--non-interactive` does not change the policy",
+            ),
+        }
+    }
+
+    /// Refuse a hook configuration that leaves shell commands in skills to the hook alone.
+    pub(crate) fn check_configuration(self, guard: Option<&HookGuard>) -> Result<()> {
+        if self == Self::Denied && !guard.is_some_and(|guard| guard.manifest().deny_shell) {
+            return Err(TaintLockError::Hook(
+                "the policy says `shell_network_write: deny`, but the hook configuration leaves \
+                 shell commands in skills on; generate it with `hook-config emit --deny-shell`; \
+                 the command was not started"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "shell_denied",
+            Self::PathShimsPartial => "path_shims_partial",
+            Self::None => "none",
+        }
+    }
+
+    /// What the operator is told before the command starts.
+    pub(crate) fn notice(self) -> Option<&'static str> {
+        (self == Self::Denied).then_some(
+            "taintlock notice: `shell_network_write: deny` disables every shell call of the \
+             agent, from the first one on, harmless ones included; the default `prompt` does not",
+        )
+    }
+}
+
 /// Orchestrate the full TaintLock local supervisor (`taintlock run`):
 /// Vault + Ephemeral CA + Taint Engine + UDS IPC + Selective TLS Proxy +
 /// OS Kernel Confinement (Seatbelt/Landlock) + PTY Secret Redactor.
@@ -291,6 +364,11 @@ pub async fn run_supervised(
         ));
     }
 
+    let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
+    let hooks = options.hook_guard.as_ref();
+    let hooks = hooks.map(|guard| (guard.vendor, guard.launch));
+    let shell_enforcement = ShellEnforcement::plan(shell_policy, hooks, options.enable_shims)?;
+
     let home_dir = match options.home_dir_override {
         Some(h) => h,
         None => env::var_os("HOME")
@@ -303,6 +381,7 @@ pub async fn run_supervised(
         .hook_guard
         .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
         .transpose()?;
+    shell_enforcement.check_configuration(hook_guard.as_ref())?;
     let command = match &hook_guard {
         Some(guard) => guard.bound_command(&options.command),
         None => options.command,
@@ -487,7 +566,10 @@ pub async fn run_supervised(
                 "proxy_port": spec.proxy_port,
                 "secret_count": vault.secret_count(),
                 "policy_sha256": policy_sha256,
-                "evaluator_version": EVALUATOR_VERSION
+                "evaluator_version": EVALUATOR_VERSION,
+                "shell_network_write": shell_policy,
+                "launch": hooks.map_or("no_hooks", |(_, launch)| launch.as_str()),
+                "shell_enforcement": shell_enforcement.as_str(),
             }),
             timestamp: None,
         },
@@ -507,6 +589,10 @@ pub async fn run_supervised(
         proxy.shutdown().await;
         ipc.shutdown().await;
         return Err(err);
+    }
+
+    if let Some(notice) = shell_enforcement.notice() {
+        eprintln!("{notice}");
     }
 
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
