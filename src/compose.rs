@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 
 use crate::audit::AuditLogger;
 use crate::boxinit::{InitSpec, INIT_SCHEMA};
+use crate::compose_stubs::Placeholders;
 use crate::config::{AuthMode, Config, SandboxMode};
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::parse_strict_object;
@@ -1231,67 +1232,6 @@ impl Confinement {
     }
 }
 
-/// Empty files that the vendor's sandbox puts into the workspace while a shell call runs, so that
-/// nothing else can appear there. It takes them away again, unless it is killed before that.
-const PLACEHOLDERS: [&str; 13] = [
-    ".bash_profile",
-    ".bashrc",
-    ".gitconfig",
-    ".gitmodules",
-    ".idea",
-    ".mcp.json",
-    ".profile",
-    ".ripgreprc",
-    ".vscode",
-    ".zprofile",
-    ".zshrc",
-    ".git/config",
-    ".git/config.lock",
-];
-
-/// Whether a path is what the vendor leaves behind and nothing else: an empty read-only file.
-/// `None` if there is nothing.
-fn is_placeholder(path: &Path) -> Option<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return None,
-        Err(_) => return Some(false),
-    };
-    let mode = meta.mode() & 0o7777;
-    Some(meta.is_file() && meta.len() == 0 && mode == 0o444 && meta.nlink() == 1)
-}
-
-/// The placeholders of one session, and those that a killed session left before it.
-struct Placeholders {
-    workspace: PathBuf,
-    /// Names that were in use before the command started.
-    in_use: BTreeSet<&'static str>,
-}
-
-impl Placeholders {
-    fn before(workspace: &Path) -> Self {
-        let used = |name: &&str| is_placeholder(&workspace.join(name)) == Some(false);
-        Self {
-            workspace: workspace.to_path_buf(),
-            in_use: PLACEHOLDERS.into_iter().filter(used).collect(),
-        }
-    }
-
-    /// Remove what is certainly one. Returns their number, and the names of the rest that appeared.
-    fn clean(&self) -> (usize, Vec<&'static str>) {
-        let (mut removed, mut left) = (0, Vec::new());
-        for name in PLACEHOLDERS {
-            let path = self.workspace.join(name);
-            match is_placeholder(&path) {
-                Some(true) if fs::remove_file(&path).is_ok() => removed += 1,
-                Some(_) if !self.in_use.contains(name) => left.push(name),
-                _ => {}
-            }
-        }
-        (removed, left)
-    }
-}
-
 /// What compose mode adds to a session, from the checks before it to the record of its end.
 /// Dropping it closes the doors and takes everything away that it created.
 pub(crate) struct ComposeSession {
@@ -1422,9 +1362,12 @@ impl ComposeSession {
         }
     }
 
-    /// The last thing before the command starts.
-    pub(crate) fn about_to_start(&mut self) {
-        self.placeholders = Some(Placeholders::before(&self.spec.workspace));
+    /// Note what the workspace holds before the command can start a shell. What ran in the box until
+    /// then, the trial and the hook self-test, starts none.
+    pub(crate) fn claim_placeholders(&mut self) -> Result<()> {
+        let claimed = Placeholders::claim(&self.spec.workspace, &self.spec.home)?;
+        self.placeholders = Some(claimed);
+        Ok(())
     }
 
     /// What `session_start` says about the box.

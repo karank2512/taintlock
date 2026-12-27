@@ -648,6 +648,13 @@ pub async fn run_supervised(
         }
     }
 
+    if let Some(session) = &mut compose {
+        if let Err(err) = session.claim_placeholders() {
+            stop_listeners(proxy, &mut compose, ipc).await;
+            return Err(err);
+        }
+    }
+
     let mut start_details = json!({
         "workspace": spec.workspace.to_string_lossy(),
         "proxy_port": spec.proxy_port,
@@ -711,9 +718,6 @@ pub async fn run_supervised(
         .as_ref()
         .map(|guard| GuardMonitor::start(guard.clone(), Arc::clone(&taint), &killer_slot))
         .transpose()?;
-    if let Some(session) = &mut compose {
-        session.about_to_start();
-    }
     let mut pty_task = tokio::task::spawn_blocking(move || {
         run_in_pty_internal(
             &program,

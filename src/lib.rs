@@ -3,6 +3,7 @@ pub mod boxinit;
 pub mod ca;
 pub mod cli;
 pub mod compose;
+mod compose_stubs;
 pub mod config;
 pub mod demo;
 pub mod error;

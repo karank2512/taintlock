@@ -715,6 +715,21 @@ holds no session.
   answers, and that the client reports a strict sandbox.
 * The hook self-test runs each handler through the box.
 
+**The client's placeholders.** During a shell call Claude Code's sandbox keeps empty read-only files such
+as `.bashrc` and `.git/config` in the workspace. If it is killed, they stay. Their look does not say who
+made them, so TaintLock goes by what was there before:
+
+* Before the command starts it looks at each of the 13 names. Only a name that is certainly free, not one
+  that cannot be looked at, can be cleaned up later.
+* It writes the free names to a file of mode `0600` in `~/.local/state/taintlock/compose-stubs`, named
+  after the SHA-256 of the workspace path. The command cannot write there. A session does not start if
+  this fails or if the workspace holds that directory.
+* At the end, also at an early one, it removes the files under these names that still look like
+  placeholders, and then the record. A killed session leaves the record. The next one in the same
+  directory also removes what that record covers. No other file is removed.
+* Sessions that run in one workspace at the same time share a lock beside the record. The last one cleans
+  up.
+
 **The shell rule.** What the same rule means in both modes:
 
 | `shell_network_write` | Default mode with hooks | Compose mode |
@@ -732,7 +747,7 @@ of a skill. A call that reports that it ran outside the sandbox ends the session
 | :--- | :--- |
 | `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, `box_ports`, `shell_hosts`, the numbers of `read_only_binds`, `masks`, `write_protected` and `unprotected_missing` paths, `tmpdir_bytes`, `project_dir_created`, the `trial` and the `vendor_settings` |
 | `hook_session_verified`, `hook_session_incomplete`, `hook_session_invalidated` | `enforcement_mode` |
-| `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files, and `project_dir_removed` |
+| `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files (the number removed, and the names of those that remain or only look like one), and `project_dir_removed` |
 | `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
 | `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
 | `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only; after 256 of them one last record |

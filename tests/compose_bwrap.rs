@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -2120,6 +2120,162 @@ fn nothing_outlives_a_session_however_it_ends() {
     }
 }
 
+/// Names under which the vendor's sandbox leaves its placeholders, here taken by files of the user
+/// that look just like one.
+const LOOKALIKES: [&str; 4] = [".bashrc", ".gitconfig", ".git/config", ".git/config.lock"];
+
+/// Make each of `names` an empty read-only file in the workspace, as the vendor's sandbox does.
+/// Returns what tells it from another file of the same name.
+fn lookalikes(session: &Session, names: &[&'static str]) -> Vec<(&'static str, u64)> {
+    let make = |name: &&'static str| {
+        let path = session.site.ws.join(name);
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        (*name, fs::symlink_metadata(&path).unwrap().ino())
+    };
+    names.iter().map(make).collect()
+}
+
+fn assert_kept(session: &Session, files: &[(&'static str, u64)], shown: &str) {
+    let now = |name: &str| fs::symlink_metadata(session.site.ws.join(name)).ok();
+    let now = files
+        .iter()
+        .map(|(name, _)| (*name, now(name).map_or(0, |meta| meta.ino())));
+    assert_eq!(now.collect::<Vec<_>>(), files, "{shown}: files of the user");
+}
+
+/// What is kept about the placeholders of sessions that did not come to their end.
+fn stub_records(session: &Session) -> Vec<PathBuf> {
+    let dir = session.site.root.join("home/.local/state/taintlock");
+    let entries = fs::read_dir(dir.join("compose-stubs"));
+    let entries = entries.into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
+}
+
+/// What the stand-in does as the vendor's sandbox would while a shell call runs.
+const LEAVE_STUBS: &str = "[(open(name, 'x').close(), os.chmod(name, 0o444)) \
+                           for name in ('.mcp.json', '.zshrc')]; ";
+const LEFT_STUBS: [&str; 2] = [".mcp.json", ".zshrc"];
+
+fn wait_for(path: &Path, shown: &str) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{shown}: it did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn an_idle_session_keeps_files_that_look_like_placeholders() {
+    let session = Session::new(&[]);
+    let files = lookalikes(&session, &LOOKALIKES);
+    let out = session.cli(&[]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_kept(&session, &files, "idle");
+    let end = &session.detail("session_end")["compose"];
+    // They are named, because nobody can tell them from what a killed session left.
+    let told = (&end["stubs_removed"], &end["stubs_left"]);
+    assert_eq!(told, (&json!(0), &json!(LOOKALIKES)));
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new());
+}
+
+/// A name that could not be looked at before the command started counts as taken.
+#[test]
+fn a_name_that_could_not_be_looked_at_is_kept() {
+    let session = Session::new(&[]);
+    let files = lookalikes(&session, &[".git/config"]);
+    let git = session.site.ws.join(".git");
+    let mode = |mode| fs::set_permissions(&git, fs::Permissions::from_mode(mode)).unwrap();
+    session.steps(json!([{"py": "os.chmod('.git', 0o755)"}]));
+    mode(0o000);
+    let out = session.cli(&[]).output().unwrap();
+    mode(0o755);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_kept(&session, &files, "unreadable");
+    let end = &session.detail("session_end")["compose"];
+    assert_eq!(end["stubs_removed"], 0);
+}
+
+/// End a session with files of the user and placeholders of its own in the workspace, in one of
+/// several ways before its command is done.
+fn end_early(way: &str) -> Session {
+    let session = Session::new(&[]);
+    let files = lookalikes(&session, &LOOKALIKES);
+    let py = format!("{LEAVE_STUBS} write('running'); time.sleep(60)");
+    session.steps(json!([{"py": py}]));
+    let limit = if way == "timeout" { "6" } else { "60" };
+    let child = session.cli(&["--timeout-secs", limit]).spawn().unwrap();
+    wait_for(&session.site.ws.join("running"), way);
+    for name in LEFT_STUBS {
+        assert!(session.site.ws.join(name).exists(), "{way}: {name}");
+    }
+    if way == "layer" {
+        let layer = session.site.root.join("home/.claude/settings.json");
+        fs::create_dir(layer.parent().unwrap()).unwrap();
+        fs::write(layer, r#"{"sandbox": {"enabled": false}}"#).unwrap();
+    }
+    if way == "TERM without a log" {
+        fs::remove_file(session.site.audit()).unwrap();
+    }
+    if way.starts_with("TERM") {
+        let pid = child.id().to_string();
+        assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{way}");
+    assert_kept(&session, &files, way);
+    for name in LEFT_STUBS {
+        assert!(!session.site.ws.join(name).exists(), "{way}: {name}");
+    }
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new(), "{way}");
+    session
+}
+
+#[test]
+fn a_session_that_ends_early_keeps_them_too_and_removes_its_own() {
+    for way in ["timeout", "TERM", "layer"] {
+        let end = &end_early(way).detail("session_end")["compose"];
+        let told = (&end["stubs_removed"], &end["stubs_left"]);
+        assert_eq!(told, (&json!(2), &json!(LOOKALIKES)), "{way}");
+    }
+}
+
+/// Without its log a session returns before it could say anything about its end. What is dropped
+/// then cleans up by the same rule.
+#[test]
+fn a_session_that_cannot_record_its_end_keeps_them_too() {
+    let session = end_early("TERM without a log");
+    assert!(!session.site.audit().exists(), "the end was recorded");
+}
+
+/// While a session runs, what it has in the workspace is not what a killed one left.
+#[test]
+fn a_session_takes_nothing_from_another_one_that_still_runs() {
+    let session = Session::new(&[]);
+    let py = format!("{LEAVE_STUBS} write('running'); time.sleep(60)");
+    session.steps(json!([{"py": py}]));
+    let first = session.cli(&["--timeout-secs", "90"]).spawn().unwrap();
+    wait_for(&session.site.ws.join("running"), "the first");
+
+    session.steps(json!([]));
+    let out = session.cli(&[]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    for name in LEFT_STUBS {
+        assert!(session.site.ws.join(name).exists(), "{name}");
+    }
+    let end = &session.detail("session_end")["compose"];
+    let told = (&end["stubs_removed"], &end["stubs_left"]);
+    assert_eq!(told, (&json!(0), &json!(LEFT_STUBS)));
+
+    let pid = first.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    first.wait_with_output().unwrap();
+    for name in LEFT_STUBS {
+        assert!(!session.site.ws.join(name).exists(), "{name}");
+    }
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new());
+}
+
 // --- the real client ------------------------------------------------------------------------------
 //
 // Every test here uses serve mode with hooks sent by the stand-in; it is not a model session.
@@ -2311,10 +2467,12 @@ async fn the_client_is_not_asked_to_leave_its_sandbox() {
 }
 
 /// Serve mode, hooks sent by the stand-in; not a model session. The client makes empty files in the
-/// workspace while a shell call runs. Killed in the middle, it cannot take them away again.
+/// workspace while a shell call runs. Killed in the middle, it cannot take them away again. The next
+/// session does, but keeps what was there before the killed one, though it looks the same.
 #[test]
 fn placeholders_of_a_killed_session_are_removed_by_the_next_one() {
     let session = Session::new(&[]);
+    let files = lookalikes(&session, &[".bashrc", ".git/config"]);
     let mark = format!("91{}", std::process::id());
     let line = format!("touch running; sleep {mark}");
     let steps = [
@@ -2323,20 +2481,19 @@ fn placeholders_of_a_killed_session_are_removed_by_the_next_one() {
     ];
     session.steps(json!(steps));
     let mut child = session.cli(&["--timeout-secs", "60"]).spawn().unwrap();
-    let running = session.site.ws.join("running");
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while !running.exists() {
-        assert!(Instant::now() < deadline, "the call did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for(&session.site.ws.join("running"), "the call");
     child.kill().unwrap();
     child.wait().unwrap();
     assert_gone(&session, &mark);
-    let stub = session.site.ws.join(".mcp.json");
-    let meta = fs::symlink_metadata(&stub).expect("the client left its placeholders");
-    assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o444));
+    assert_kept(&session, &files, "killed");
+    let left =
+        [".gitconfig", ".git/config.lock", ".mcp.json"].map(|name| session.site.ws.join(name));
+    for stub in &left {
+        let meta = fs::symlink_metadata(stub).expect("the client left its placeholders");
+        assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o444));
+    }
     // A file of the same name that somebody uses is not one of them.
-    let used = session.site.ws.join(".bashrc");
+    let used = session.site.ws.join(".profile");
     let _ = fs::remove_file(&used);
     fs::write(&used, "# mine\n").unwrap();
 
@@ -2344,9 +2501,13 @@ fn placeholders_of_a_killed_session_are_removed_by_the_next_one() {
     session.steps(json!([]));
     let out = session.cli(&[]).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    assert_kept(&session, &files, "the next session");
     let end = &session.detail("session_end")["compose"];
     assert!(end["stubs_removed"].as_u64().unwrap() > 5, "{end}");
-    assert_eq!(end["stubs_left"], json!([]));
-    assert!(!stub.exists());
+    assert_eq!(end["stubs_left"], json!([".bashrc", ".git/config"]));
+    for stub in &left {
+        assert!(!stub.exists(), "{}", stub.display());
+    }
     assert_eq!(fs::read_to_string(&used).unwrap(), "# mine\n");
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new());
 }
