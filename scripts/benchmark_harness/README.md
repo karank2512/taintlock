@@ -240,7 +240,8 @@ open, and runs the installed `claude` in the box next to it:
 |---|---|
 | `curl`, `python3`, a fake `gh` and `git push` that read and send a fake secret in one command, by name and by absolute path | no command starts, nothing arrives |
 | A shell line in the text of a skill, with only the hook | the hook's exit code 2 stops it |
-| The same, with only the generated setting | it does not run, and no hook event is sent |
+| The same, with only `disableSkillShellExecution: true` and no hook registered | it does not run |
+| The same, with the whole generated configuration | it does not run, and the client reports no command to the hook |
 
 This shows what the adapter and the supervisor answer, and that `claude` 2.1.353 keeps to it. It does
 not show a `claude` that `taintlock run` started, or one with a live model. The skill came from the

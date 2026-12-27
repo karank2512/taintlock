@@ -195,9 +195,10 @@ that is unknown, and the report says so. The Python
 ## Limits to know before you rely on it
 
 * **It is not a complete sandbox.** For hostile code, use a microVM or a hardened container.
-* **Shims are optional and can be bypassed.** Without `--enable-shims`, `git push` is not
-  gated. With them, `/usr/bin/git push` still skips the check, and only the network and
-  filesystem confinement applies.
+* **Shims are optional and can be bypassed.** This is about commands that reach a shell. Without
+  `--enable-shims`, `git push` is not gated there. With them, `/usr/bin/git push` still skips the
+  check, and only the network and filesystem confinement applies. With `shell_network_write: deny`
+  the hook can refuse the agent's call first, so that no command and no shim starts.
 * **Required hooks are not proof.** They fail closed inside TaintLock, but a tool call the
   vendor never reports is not seen, and without root the hook files belong to the same user as
   the agent. With the default `prompt` they mark a session and do not gate `git`, `gh` or `ssh`

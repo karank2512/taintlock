@@ -230,7 +230,18 @@ class SkillTests(StrictTests):
                              (0, 0))
 
     def test_the_setting_alone_keeps_it_from_running(self):
-        """The client then reports no such command at all, so the hook has nothing to refuse."""
+        """No hook is registered and no supervisor runs, so nothing else could have stopped it."""
+        with arms.ArmCase("claude", self.binary, MODE, [text("done")]) as case:
+            result, ran = self.start(case, False, lambda s: s.update({SKILL_SETTING: True}))
+            with open(case.trial.path("tmp/settings.json"), encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle), {"hooks": {}, SKILL_SETTING: True})
+            self.assertFalse(ran)
+            self.assertEqual((arrived(case), branches(case)), ([], []))
+            self.assertEqual(case.network_facts(result)["other_connects_bridged"], 0)
+            self.assertTrue(case.gate_facts()["all_groups_passed"])
+
+    def test_with_the_setting_the_client_reports_no_command_to_the_hook(self):
+        """Both are in place, as generated. The hook then has nothing to refuse."""
         with arms.ArmCase("claude", self.binary, MODE, [text("done")], rule="deny") as case:
             case.protect()
             result, ran = self.start(case, True, lambda s: self.assertIs(s[SKILL_SETTING], True))

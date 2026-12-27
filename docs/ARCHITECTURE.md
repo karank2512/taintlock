@@ -205,12 +205,23 @@ it, and it can do so through `curl`, an interpreter or an absolute path that no 
 does not judge commands. It refuses all of them, from the first call of a clean session on, `ls`
 included. File tools and listed MCP tools keep their own rules.
 
+The rule comes from the policy alone. `--deny-shell` only turns skill commands off in the client's
+settings: with a policy that says `prompt`, the same hooks let the shell run. So choose the rule first.
+Set `shell_network_write: deny` in your own `taintlock.yaml`, or start from
+[strict-shell-deny.yaml](../examples/policies/strict-shell-deny.yaml), adapt it and name it with
+`--config`, as here:
+
 ```bash
-mkdir -p -m 700 ~/.local/share/taintlock-hooks
+# TL_REPO is your checkout of TaintLock.
+cp "$TL_REPO/examples/policies/strict-shell-deny.yaml" strict-shell-deny.yaml
+taintlock validate --config strict-shell-deny.yaml
+# A new directory: `emit` replaces no file, so it cannot reuse that of another configuration.
+mkdir -p ~/.local/share && mkdir -m 700 ~/.local/share/taintlock-hooks-strict
 taintlock hook-config emit --vendor claude --deny-shell --vendor-bin "$(command -v claude)" \
-  --output-dir ~/.local/share/taintlock-hooks
-taintlock wrap claude --audit ~/.local/share/taintlock-audit.jsonl \
-  --require-hooks ~/.local/share/taintlock-hooks/hook-manifest.json
+  --output-dir ~/.local/share/taintlock-hooks-strict
+taintlock wrap claude --config strict-shell-deny.yaml \
+  --audit ~/.local/share/taintlock-audit.jsonl \
+  --require-hooks ~/.local/share/taintlock-hooks-strict/hook-manifest.json
 ```
 
 * **What may start.** Only the pinned `claude` binary, with a hook configuration made with
@@ -350,8 +361,9 @@ prompts and results are not sent or logged.
 * `hook-config emit --deny-shell` also writes `disableSkillShellExecution: true`, with which Claude
   Code replaces those lines with a placeholder. The setting's own description covers skills of the
   user, the project and plugins. It does not name skills that come with the program or from an
-  administrator, so those are left to the hook. Both were tried with the installed client and a
-  scripted model, never in a session with a live one.
+  administrator, so those are left to the hook. The hook without the setting, and the setting without
+  any hook, each stopped a user's skill command in the installed client with a scripted model.
+  Neither was tried on another kind of skill or with a live model.
 * An MCP call needs both its server and its tool listed under `mcp_servers`. The server's
   `default_source` and `default_sink` admit nothing here. A name that fits two servers is denied.
   This is the same without `--require-hooks`.
