@@ -7,20 +7,30 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::TcpListener;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use taintlock::audit::{verify_audit_log, AuditLogger};
+use taintlock::compose::{
+    box_path, check_tmpdir, BoxDir, BoxRequest, BoxSpec, ComposeTools, ProjectDir, Trial,
+    TrialReport, TRIAL_LIMIT,
+};
 use taintlock::config::Config;
 use taintlock::hook_adapter::Fault;
 use taintlock::hook_guard;
 use taintlock::hook_policy::HookVendor;
 use taintlock::ipc::{IpcHandle, IpcServer};
+use taintlock::ptywrap::run_in_pty_with_scrubber;
+use taintlock::scrubber::ScrubRuleSet;
 use taintlock::taint::{GateClosure, NonInteractiveDenyGate, TaintEngine};
 
 const CLAUDE: HookVendor = HookVendor::Claude;
@@ -73,7 +83,7 @@ struct Site {
 impl Site {
     fn new() -> Self {
         let mut builder = tempfile::Builder::new();
-        let dir = builder.prefix("t").rand_bytes(4).tempdir().unwrap();
+        let dir = builder.prefix("").rand_bytes(4).tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         for path in ["ws", "home", "t", "hooks", "vendor"] {
             fs::create_dir(root.join(path)).unwrap();
@@ -570,4 +580,644 @@ fn a_dry_run_makes_the_same_plan_checks() {
             .args(hooks);
         site.assert_refused("dry run", &wrap.output().unwrap(), why);
     }
+}
+
+// --- the namespace box ---------------------------------------------------------------------------
+
+const BWRAP: &str = "/usr/bin/bwrap";
+const SOCAT: &str = "/usr/bin/socat";
+/// What the vendor answers when its sandbox works.
+const STATUS: &str = r#"{"supported":true,"enabled":true,"strictMode":true,"unavailableReason":null,"statusVersion":3}"#;
+
+/// Helpers of the programs that run in the box: `told` names the error of an operation.
+const PRELUDE: &str = r#"
+import ctypes, errno, json, os, socket, subprocess, sys
+def told(operation, *args):
+    try:
+        operation(*args)
+    except OSError as failure:
+        return errno.errorcode.get(failure.errno, "?")
+    return "ok"
+def write(path):
+    with open(path, "w") as out:
+        out.write("x")
+def connect(family, address, kind=socket.SOCK_STREAM):
+    with socket.socket(family, kind) as link:
+        link.settimeout(5)
+        link.connect(address)
+def line_from(port):
+    with socket.create_connection(("127.0.0.1", port), 5) as link:
+        return link.makefile().readline()
+"#;
+
+fn executable(path: &Path, text: &str) {
+    let _ = fs::remove_file(path);
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Processes with `mark` somewhere in their command line.
+fn processes_naming(mark: &str) -> usize {
+    let all = fs::read_dir("/proc").unwrap().flatten();
+    all.filter(|entry| {
+        let line = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(&line).contains(mark)
+    })
+    .count()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The box of a session at `site`, with the real tools unless a test names others.
+struct Boxed {
+    // Dropped before the site, which could not be removed while this exists.
+    _dir: BoxDir,
+    _project: ProjectDir,
+    site: Site,
+    cfg: Config,
+    session: PathBuf,
+    tools: ComposeTools,
+    settings: PathBuf,
+    spec: BoxSpec,
+    env: Vec<(String, String)>,
+}
+
+impl Boxed {
+    fn new() -> Self {
+        Self::with(Site::new(), BWRAP.into(), SOCAT.into())
+    }
+
+    /// With programs of the test in place of the tools.
+    fn with_tools(bwrap: Option<&str>, socat: Option<&str>) -> Self {
+        let site = Site::new();
+        let place = |name: &str, text: Option<&str>, real: &str| match text {
+            Some(text) => {
+                let path = site.root.join("tools").join(name);
+                executable(&path, text);
+                path
+            }
+            None => PathBuf::from(real),
+        };
+        fs::create_dir(site.root.join("tools")).unwrap();
+        let bwrap = place("bwrap", bwrap, BWRAP);
+        let socat = place("socat", socat, SOCAT);
+        Self::with(site, bwrap, socat)
+    }
+
+    fn with(site: Site, bwrap: PathBuf, socat: PathBuf) -> Self {
+        for tool in [BWRAP, SOCAT] {
+            assert!(Path::new(tool).exists(), "{tool} is not installed");
+        }
+        for dir in ["home/.ssh", "home/.aws", "ws/.git/hooks", "ws/keys"] {
+            fs::create_dir_all(site.root.join(dir)).unwrap();
+        }
+        fs::write(site.ws.join(".env"), "TL_FAKE_ONLY").unwrap();
+        fs::create_dir_all(site.root.join("tools")).unwrap();
+        site.policy(&format!(
+            "  compose_read_paths: [\"{}\"]",
+            site.root.join("tools").display()
+        ));
+        let policy = site.root.join("policy.yaml");
+        let text = fs::read_to_string(&policy).unwrap();
+        fs::write(&policy, text.replace("[~/.ssh]", "[~/.ssh, .env, keys]")).unwrap();
+        // `deny_read` is relative to the workspace, as in every policy.
+        let cfg = Config::from_file(&policy).unwrap();
+        executable(&site.program, &format!("#!/bin/sh\necho '{STATUS}'\n"));
+        let [_, settings] = site.emit_compose();
+
+        let session = site.root.join("t/taintlock-sess-0123456789abcdef");
+        fs::create_dir_all(session.join("tmp")).unwrap();
+        check_tmpdir(&session.join("tmp")).unwrap();
+        fs::write(session.join("session-ca.pem"), "fixture").unwrap();
+        let project = ProjectDir::ensure(&site.ws).unwrap();
+        let dir = BoxDir::create(&session).unwrap();
+        let tools = ComposeTools::unchecked(bwrap, socat).pinned().unwrap();
+        let settings = PathBuf::from(settings);
+        let files = [
+            installed_bin().to_path_buf(),
+            site.program.clone(),
+            settings.clone(),
+            session.join("session-ca.pem"),
+        ];
+        let spec = BoxSpec::build(&BoxRequest {
+            cfg: &cfg,
+            base_dir: &site.root,
+            home: &site.root.join("home"),
+            workspace: &site.ws,
+            session: &session,
+            tools: &tools,
+            taintlock_bin: installed_bin(),
+            vendor_bin: &site.program,
+            files: &files,
+        })
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", site.root.join("tools").display());
+        let path = box_path(path.as_ref(), &spec, &tools).unwrap();
+        let env = [
+            ("PATH", path),
+            (
+                "HOME",
+                site.root.join("home").to_string_lossy().into_owned(),
+            ),
+            ("TMPDIR", session.join("tmp").to_string_lossy().into_owned()),
+        ];
+        Self {
+            env: env.map(|(name, value)| (name.to_string(), value)).into(),
+            site,
+            cfg,
+            session,
+            tools,
+            settings,
+            spec,
+            _project: project,
+            _dir: dir,
+        }
+    }
+
+    fn command(&self, command: &[&str]) -> Command {
+        let command: Vec<_> = command.iter().map(|arg| arg.to_string()).collect();
+        let mut launch = Command::new(&self.spec.bwrap);
+        launch
+            .args(self.spec.argv(&command))
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .stdin(Stdio::null());
+        launch
+    }
+
+    fn run(&self, command: &[&str]) -> Output {
+        self.command(command).output().unwrap()
+    }
+
+    /// Run a program in the box that ends with `print(json.dumps(...))`.
+    fn python(&self, code: &str, args: &[&Path]) -> Value {
+        let code = format!("{PRELUDE}{code}");
+        let args = args.iter().map(|arg| arg.to_str().unwrap());
+        let command: Vec<_> = ["/usr/bin/python3", "-IS", "-c", &code]
+            .into_iter()
+            .chain(args)
+            .collect();
+        let out = self.run(&command);
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Answer every connection to the named door with one line.
+    fn door(&self, name: &str, line: &'static str) {
+        let listener = UnixListener::bind(self.session.join("box").join(name)).unwrap();
+        std::thread::spawn(move || {
+            for link in listener.incoming() {
+                let _ = link.unwrap().write_all(line.as_bytes());
+            }
+        });
+    }
+
+    async fn trial(
+        &self,
+        change: impl FnOnce(&mut Trial),
+    ) -> taintlock::error::Result<TrialReport> {
+        let mut trial = Trial {
+            spec: &self.spec,
+            tools: &self.tools,
+            cfg: &self.cfg,
+            vendor: &self.site.program,
+            settings: &self.settings,
+            env: &self.env,
+            limit: TRIAL_LIMIT,
+            skip_shell_door: false,
+        };
+        change(&mut trial);
+        let report = trial.run().await;
+        // Nothing of it is left, whatever it found.
+        let mark = self.session.to_str().unwrap();
+        wait_until("the trial left a process", || processes_naming(mark) == 0);
+        for door in ["a.sock", "s.sock", "k.sock"] {
+            assert!(!self.session.join("box").join(door).exists(), "{door}");
+        }
+        report
+    }
+
+    async fn trial_fails(&self, why: &str) -> String {
+        let told = self.trial(|_| ()).await.unwrap_err().to_string();
+        let start = "compose mode: the bubblewrap trial failed: ";
+        assert!(told.contains(&format!("{start}{why}")), "{told}");
+        assert!(told.ends_with("; the command was not started"), "{told}");
+        told
+    }
+}
+
+#[test]
+fn the_box_has_no_way_out_by_tcp_or_udp() {
+    let seen = Boxed::new().python(
+        r#"
+print(json.dumps([
+    told(connect, socket.AF_INET, ("192.0.2.1", 443)),
+    told(connect, socket.AF_INET6, ("2001:db8::1", 443)),
+    told(connect, socket.AF_INET, ("192.0.2.1", 53), socket.SOCK_DGRAM),
+    told(connect, socket.AF_INET6, ("2001:db8::1", 53), socket.SOCK_DGRAM),
+]))"#,
+        &[],
+    );
+    assert_eq!(seen, json!(vec!["ENETUNREACH"; 4]));
+}
+
+#[test]
+fn only_the_workspace_and_the_temporary_directory_can_be_written() {
+    let boxed = Boxed::new();
+    let outside = boxed.site.root.join("x");
+    let session = boxed.session.join("x");
+    let seen = boxed.python(
+        r#"
+refused = ["/usr/x", "/etc/x", "/x", "/run/x", "/var/x"] + sys.argv[1:3]
+refused += [".git/hooks/pre-commit", ".claude/settings.json", ".claude/x"]
+allowed = ["written", os.environ["TMPDIR"] + "/written", "/tmp/written"]
+print(json.dumps([[told(write, path) for path in paths] for paths in (refused, allowed)]))"#,
+        &[&outside, &session],
+    );
+    assert_eq!(seen, json!([vec!["EROFS"; 10], vec!["ok"; 3]]));
+    assert!(boxed.site.ws.join("written").exists());
+    assert!(boxed.session.join("tmp/written").exists());
+    assert!(!outside.exists() && !session.exists());
+}
+
+#[test]
+fn a_write_to_the_home_directory_never_reaches_the_host() {
+    let boxed = Boxed::new();
+    let home = boxed.site.root.join("home");
+    fs::write(home.join(".bashrc"), "before").unwrap();
+    let seen = boxed.python(
+        r#"
+home = os.environ["HOME"]
+os.mkdir(home + "/.ssh")
+print(json.dumps([told(write, home + "/" + name) for name in (".bashrc", ".ssh/authorized_keys")]))"#,
+        &[],
+    );
+    assert_eq!(seen, json!(["ok", "ok"]));
+    assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "before");
+    assert!(!home.join(".ssh/authorized_keys").exists());
+}
+
+#[test]
+fn credentials_of_the_home_directory_do_not_exist_in_the_box() {
+    let boxed = Boxed::new();
+    let home = boxed.site.root.join("home");
+    let names = [
+        ".ssh/id_fake",
+        ".aws/credentials",
+        ".netrc",
+        ".git-credentials",
+        ".cargo/credentials.toml",
+    ];
+    fs::create_dir(home.join(".cargo")).unwrap();
+    for name in names {
+        fs::write(home.join(name), "TL_FAKE_ONLY").unwrap();
+    }
+    let paths = names.map(|name| home.join(name));
+    let seen = boxed.python(
+        "print(json.dumps([told(open, path) for path in sys.argv[1:]]))",
+        &paths.each_ref().map(PathBuf::as_path),
+    );
+    assert_eq!(seen, json!(vec!["ENOENT"; 5]));
+}
+
+#[test]
+fn a_denied_path_in_the_workspace_cannot_be_read_or_replaced() {
+    let boxed = Boxed::new();
+    let seen = boxed.python(
+        r#"
+print(json.dumps([
+    told(open, ".env"), told(os.listdir, "keys"), told(os.chmod, ".env", 0o600),
+    told(os.remove, ".env"), told(os.rename, "keys", "other"),
+]))"#,
+        &[],
+    );
+    assert_eq!(seen, json!(["EACCES", "EACCES", "EROFS", "EBUSY", "EBUSY"]));
+    let kept = fs::read_to_string(boxed.site.ws.join(".env")).unwrap();
+    assert_eq!(kept, "TL_FAKE_ONLY");
+}
+
+/// Whoever is root in a user namespace of its own still cannot take a mask off.
+#[test]
+fn a_nested_user_namespace_cannot_undo_the_mounts() {
+    let seen = Boxed::new().python(
+        r#"
+code = """
+import ctypes, errno, json, os
+libc = ctypes.CDLL(None, use_errno=True)
+def call(function, *args):
+    ctypes.set_errno(0)
+    return "ok" if function(*args) == 0 else errno.errorcode[ctypes.get_errno()]
+MS_RDONLY, MS_REMOUNT, MS_BIND = 1, 32, 4096
+seen = [os.getuid(), call(libc.umount2, os.path.abspath(".env").encode(), 0),
+        call(libc.mount, None, b"/", None, MS_REMOUNT | MS_BIND, None)]
+print(json.dumps(seen + [open(".env").read(), os.listdir("keys")]))
+"""
+run = subprocess.run(["/usr/bin/unshare", "--user", "--map-root-user", "--mount",
+                      "/usr/bin/python3", "-IS", "-c", code], stdout=subprocess.PIPE)
+print(json.dumps([json.loads(run.stdout), told(open, ".env"), told(os.listdir, "keys")]))"#,
+        &[],
+    );
+    // Root of that namespace may open the mask itself, and finds nothing in it.
+    let nested = json!([0, "EINVAL", "EPERM", "", []]);
+    assert_eq!(seen, json!([nested, "EACCES", "EACCES"]));
+}
+
+#[test]
+fn unix_sockets_of_the_host_are_out_of_reach() {
+    let boxed = Boxed::new();
+    let path = boxed.site.root.join("x.sock");
+    let _named = UnixListener::bind(&path).unwrap();
+    let name = format!("taintlock-fixture-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let _abstract = UnixListener::bind_addr(&address).unwrap();
+    let seen = boxed.python(
+        r#"
+print(json.dumps([told(connect, socket.AF_UNIX, address)
+                  for address in (sys.argv[1], "\0" + sys.argv[2])]))"#,
+        &[&path, Path::new(&name)],
+    );
+    assert_eq!(seen, json!(["ENOENT", "ECONNREFUSED"]));
+}
+
+#[test]
+fn loopback_works_in_the_box() {
+    let seen = Boxed::new().python(
+        r#"
+def round_trip(family, host, kind):
+    with socket.socket(family, kind) as server, socket.socket(family, kind) as client:
+        server.bind((host, 0))
+        if kind == socket.SOCK_STREAM:
+            server.listen()
+        client.connect(server.getsockname())
+        client.sendall(b"x")
+        link = server.accept()[0] if kind == socket.SOCK_STREAM else server
+        return link.recv(1).decode()
+print(json.dumps([round_trip(family, host, kind)
+                  for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
+                  for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)]))"#,
+        &[],
+    );
+    assert_eq!(seen, json!(vec!["x"; 4]));
+}
+
+#[test]
+fn each_port_of_the_box_leads_to_its_own_door() {
+    let boxed = Boxed::new();
+    boxed.door("a.sock", "agent\n");
+    boxed.door("s.sock", "shell\n");
+    // Nothing listens behind the third.
+    let seen = boxed.python(
+        "print(json.dumps([line_from(port) for port in (28771, 28772, 28773)]))",
+        &[],
+    );
+    assert_eq!(seen, json!(["agent\n", "shell\n", ""]));
+}
+
+/// A second forwarder in the same box finds the ports of the first one taken.
+#[test]
+fn a_command_does_not_start_when_a_port_is_taken() {
+    let boxed = Boxed::new();
+    let bin = installed_bin().to_str().unwrap();
+    let spec = boxed.session.join("box/init.json");
+    let init = [bin, "__box-init", "--spec", spec.to_str().unwrap(), "--"];
+    let out = boxed.run(&[&init[..], &["/usr/bin/touch", "started"]].concat());
+    assert_eq!(out.status.code(), Some(125));
+    assert!(stderr(&out).contains("taintlock box: a port inside the box is taken"));
+    assert!(!boxed.site.ws.join("started").exists());
+}
+
+#[test]
+fn the_box_returns_how_the_command_ended() {
+    let boxed = Boxed::new();
+    for (line, code) in [("exit 7", 7), ("kill -TERM $$", 143), ("exit 0", 0)] {
+        let out = boxed.run(&["/bin/sh", "-c", line]);
+        assert_eq!(out.status.code(), Some(code), "{line}: {}", stderr(&out));
+    }
+}
+
+/// The way of a shell request, with the vendor's bridges built by hand.
+#[test]
+fn a_request_from_a_nested_box_arrives_at_the_shell_door() {
+    let boxed = Boxed::new();
+    boxed.door("s.sock", "shell\n");
+    let seen = boxed.python(
+        r#"
+import time
+bridge = os.environ["TMPDIR"] + "/claude-http-0123456789abcdef.sock"
+outer = subprocess.Popen(["socat", "UNIX-LISTEN:%s,fork" % bridge, "TCP:localhost:28772"])
+while not os.path.exists(bridge):
+    time.sleep(0.01)
+code = """
+import json, socket, subprocess, sys, time
+inner = subprocess.Popen(["socat", "TCP-LISTEN:3128,bind=127.0.0.1,fork", "UNIX-CONNECT:" + sys.argv[1]])
+def line_from(port):
+    with socket.create_connection(("127.0.0.1", port), 5) as link:
+        return link.makefile().readline()
+while True:
+    try:
+        answer = line_from(3128)
+        break
+    except ConnectionRefusedError:
+        time.sleep(0.01)
+try:
+    direct = line_from(28772)
+except ConnectionRefusedError:
+    direct = "refused"
+print(json.dumps([answer, direct]))
+inner.kill()
+"""
+run = subprocess.run(["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--die-with-parent",
+                      "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--",
+                      "/usr/bin/python3", "-IS", "-c", code, bridge], stdout=subprocess.PIPE)
+outer.kill()
+print(run.stdout.decode())"#,
+        &[],
+    );
+    assert_eq!(seen, json!(["shell\n", "refused"]));
+}
+
+#[test]
+fn the_box_keeps_the_terminal_of_the_session() {
+    let boxed = Boxed::new();
+    let code = "import os; print(os.isatty(0), os.isatty(1), os.ttyname(0))";
+    let command = ["/usr/bin/python3", "-IS", "-c", code].map(str::to_string);
+    let mut shown = Vec::new();
+    let result = run_in_pty_with_scrubber(
+        boxed.spec.bwrap.to_str().unwrap(),
+        &boxed.spec.argv(&command),
+        &boxed.env,
+        &[],
+        &boxed.site.ws,
+        Arc::new(ScrubRuleSet::empty()),
+        &mut shown,
+        Some(Duration::from_secs(20)),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+    let shown = String::from_utf8(shown).unwrap();
+    assert_eq!(shown.trim_end(), "True True /dev/console");
+}
+
+#[test]
+fn the_box_adds_nothing_to_the_environment_but_its_directory() {
+    let boxed = Boxed::new();
+    let out = boxed.run(&["/usr/bin/env"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut names: Vec<_> = text.lines().map(|l| l.split('=').next().unwrap()).collect();
+    names.sort_unstable();
+    // bubblewrap sets `PWD` when it enters the workspace.
+    assert_eq!(names, ["HOME", "PATH", "PWD", "TMPDIR"]);
+}
+
+// --- the trial before a session -------------------------------------------------------------------
+
+/// A bubblewrap that leaves out `drop`, and the argument after it if there is one, from the outer or
+/// the nested call. Without `drop` that call fails.
+fn bwrap_without(nested: bool, drop: Option<(&str, usize)>) -> String {
+    let here = if nested { "=" } else { "!=" };
+    let change = match drop {
+        None => "exit 1".to_string(),
+        Some((arg, count)) => format!(
+            r#"n=$#
+  while [ "$n" -gt 0 ]; do
+    if [ "$1" = {arg} ]; then shift {count}; n=$((n-{count})); else set -- "$@" "$1"; shift; n=$((n-1)); fi
+  done"#
+        ),
+    };
+    format!(
+        r#"#!/bin/sh
+if [ "$1" != --version ] && [ "$(cat /proc/1/comm)" {here} bwrap ]; then
+  {change}
+fi
+exec /usr/bin/bwrap "$@"
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_trial_passes_with_the_real_tools() {
+    let report = Boxed::new().trial(|_| ()).await.unwrap();
+    assert_eq!((report.passed, report.vendor_status_version), (15, Some(3)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bubblewrap_that_does_less_fails_the_trial() {
+    for (nested, drop, why) in [
+        (false, None, "the outer box did not start"),
+        (
+            true,
+            None,
+            "a nested bubblewrap cannot start inside the box",
+        ),
+        (
+            true,
+            Some(("--unshare-net", 1)),
+            "the nested box has no mount or network namespace of its own",
+        ),
+        (
+            false,
+            Some(("--remount-ro", 2)),
+            "a path outside the workspace is writable",
+        ),
+    ] {
+        let boxed = Boxed::with_tools(Some(&bwrap_without(nested, drop)), None);
+        boxed.trial_fails(why).await;
+    }
+}
+
+/// The probe stops at the host's loopback, so it never tries an address outside this host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_on_the_network_of_the_host_fails_the_trial() {
+    let drop = Some(("--unshare-net", 1));
+    let boxed = Boxed::with_tools(Some(&bwrap_without(false, drop)), None);
+    boxed
+        .trial_fails("the box shares the host's loopback")
+        .await;
+    for port in [28771, 28772, 28773] {
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_door_or_a_tool_that_does_not_work_fails_the_trial() {
+    let boxed = Boxed::new();
+    let refused = boxed.trial(|trial| trial.skip_shell_door = true).await;
+    let told = refused.unwrap_err().to_string();
+    assert!(
+        told.contains("the shell door cannot be reached from the box"),
+        "{told}"
+    );
+    let boxed = Boxed::with_tools(None, Some("#!/bin/sh\nexit 1\n"));
+    boxed
+        .trial_fails("the box finds another bwrap or socat")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vendor_without_a_strict_working_sandbox_fails_the_trial() {
+    let boxed = Boxed::new();
+    let reason = STATUS.replace("null", "\"no user namespaces\"");
+    for answer in [
+        STATUS.replace("\"enabled\":true", "\"enabled\":false"),
+        STATUS.replace("\"strictMode\":true", "\"strictMode\":false"),
+        STATUS.replace("\"unavailableReason\":null,", ""),
+        reason,
+        format!("{STATUS}\n{STATUS}"),
+        "not json".to_string(),
+        String::new(),
+    ] {
+        executable(
+            &boxed.site.program,
+            &format!("#!/bin/sh\necho '{answer}'\n"),
+        );
+        let why = "Claude Code does not report a strict, working sandbox";
+        boxed.trial_fails(why).await;
+    }
+    // What it says does not count when it fails.
+    executable(
+        &boxed.site.program,
+        &format!("#!/bin/sh\necho '{STATUS}'; exit 3\n"),
+    );
+    boxed.trial_fails("Claude Code does not report").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trial_that_does_not_end_is_ended() {
+    let boxed = Boxed::new();
+    let mark = format!("6{}", std::process::id());
+    let text = format!("#!/bin/sh\nsleep {mark} &\nsetsid sleep {mark}\n");
+    executable(&boxed.site.program, &text);
+    let began = Instant::now();
+    let refused = boxed
+        .trial(|trial| trial.limit = Duration::from_secs(3))
+        .await;
+    assert!(began.elapsed() < Duration::from_secs(10));
+    let told = refused.unwrap_err().to_string();
+    assert!(told.contains("it did not end within 3 seconds"), "{told}");
+    wait_until("a sleep is left", || {
+        processes_naming(&format!("sleep\0{mark}")) == 0
+    });
+}
+
+/// Where AppArmor restricts user namespaces, only the bubblewrap that its profile names works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bubblewrap_that_apparmor_does_not_know_fails_the_trial_with_a_hint() {
+    let switch = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    if fs::read_to_string(switch).unwrap_or_default().trim() != "1" {
+        println!("skipped: this host does not restrict unprivileged user namespaces");
+        return;
+    }
+    let site = Site::new();
+    fs::create_dir(site.root.join("tools")).unwrap();
+    let copy = site.root.join("tools/bwrap");
+    fs::copy(BWRAP, &copy).unwrap();
+    let boxed = Boxed::with(site, copy, SOCAT.into());
+    let told = boxed.trial_fails("the outer box did not start").await;
+    assert!(told.contains("AppArmor"), "{told}");
 }

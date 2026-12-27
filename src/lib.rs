@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod boxinit;
 pub mod ca;
 pub mod cli;
 pub mod compose;

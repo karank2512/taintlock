@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::audit::{absolute, explain_audit_entry, verify_audit_log, AuditLogger};
+use crate::boxinit;
 use crate::compose::{self, ComposeRender};
 use crate::config::{AuthMode, Config, SandboxMode};
 use crate::demo::{
@@ -98,6 +99,12 @@ pub enum Commands {
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
+    /// Internal forwarder inside the namespace box of compose mode.
+    #[command(name = "__box-init", hide = true)]
+    BoxInit(BoxInitArgs),
+    /// Internal probe that takes the command's place in the trial of compose mode.
+    #[command(name = "__box-probe", hide = true)]
+    BoxProbe(BoxProbeArgs),
     /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
     #[command(name = "__shim", hide = true)]
     Shim(ShimArgs),
@@ -353,6 +360,28 @@ pub struct ReadFileArgs {
     /// Optional override path for the hash-chained JSONL audit log.
     #[arg(long)]
     pub audit: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct BoxInitArgs {
+    /// Path to the specification written by the supervisor.
+    #[arg(long)]
+    pub spec: PathBuf,
+
+    /// Command to start once the ports of the box are bound.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BoxProbeArgs {
+    /// Path to the specification written by the supervisor.
+    #[arg(long, required_unless_present = "inner")]
+    pub spec: Option<PathBuf>,
+
+    /// Report from the nested box instead.
+    #[arg(long, conflicts_with = "spec")]
+    pub inner: bool,
 }
 
 #[derive(Debug, Args)]
@@ -683,6 +712,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             apply_landlock_and_exec(&args.spec, &args.command, args.warning_file.as_deref())
                 .map(|()| 0)
         }
+        Commands::BoxInit(args) => boxinit::run_init(&args.spec, &args.command),
+        Commands::BoxProbe(args) => match args.spec {
+            Some(spec) => boxinit::run_probe(&spec),
+            None => boxinit::run_inner_probe(),
+        },
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
         Commands::Demo(args) => handle_demo(args),
         Commands::DemoMcpServer => run_demo_mcp_server(),
