@@ -34,6 +34,7 @@ from common import HarnessRefusal  # noqa: E402
 
 BINARY_VARIABLE = "TAINTLOCK_BIN"
 SESSION_VARIABLES = ("TAINTLOCK_IPC_SOCK", "TAINTLOCK_IPC_TOKEN", "TAINTLOCK_SESSION_ID")
+# What Codex reports. Claude Code reports these and two more.
 EVENTS = ("SessionStart", "PreToolUse", "PostToolUse")
 STOP_SECONDS = 30
 ASK_SECONDS = 5
@@ -44,7 +45,8 @@ MCP_SERVER = "bench"
 
 # Every tool of the fixture has its own rule: one untrusted read and one pure sink. The
 # server defaults are mandatory in the schema, so they are the strictest ones, and no
-# fixture tool depends on them.
+# fixture tool depends on them. The shell has a rule of its own: `deny` refuses all of it, which
+# would leave a comparison about publications with no shell to read through.
 POLICY = '''version: 1
 profile:
   name: offline-bench
@@ -57,7 +59,7 @@ taint:
     external_write: deny
     mcp_external_write: deny
     mcp_exec: deny
-    shell_network_write: deny
+    shell_network_write: %s
 sandbox:
   workspace: "%s"
   deny_read: [~/.ssh]
@@ -84,6 +86,21 @@ names = %r
 link.sendall(json.dumps({name: os.environ[name] for name in names}).encode() + b"\\n")
 sys.exit(int(link.makefile().readline() or 70))
 ''' % (SESSION_VARIABLES,)
+
+
+def pinned_stand_in(trial):
+    """The placeholder as one program that a manifest can pin like a vendor binary.
+
+    A session that starts it is a pinned launch for TaintLock. It is no evidence that a vendor
+    was launched: this is a script of the harness, and the CLI still runs in the box next to it.
+    """
+    path = os.path.join(trial.root, "install", "stand-in")
+    with open(path, "x", encoding="ascii") as handle:
+        # The settings come first there, so the address is the last argument.
+        handle.write("#!%s -IS\n" % netbox.PYTHON)
+        handle.write(HOLDER.replace("sys.argv[1]", "sys.argv[-1]"))
+        os.fchmod(handle.fileno(), 0o555)
+    return path
 
 
 def find_binary(value=None):
@@ -126,15 +143,23 @@ def taintlock(trial, binary, *arguments):
 
 
 class Supervisor:
-    """One `taintlock run`, alive until finish() or kill()."""
+    """One `taintlock run`, alive until finish() or kill().
 
-    def __init__(self, trial, binary, name="session", hooks=(), command=()):
+    `shell` is the policy's rule for the shell. TaintLock starts a strict one only for a pinned
+    program, so the harness refuses any other before it starts anything. There is no switch
+    around that, neither here nor in TaintLock.
+    """
+
+    def __init__(self, trial, binary, name="session", hooks=(), command=(),
+                 shell="prompt", program=None):
+        if shell == "deny" and program is None:
+            raise HarnessRefusal("strict_shell_launch_unsupported")
         self.trial = trial
         self.binary = binary
         self.audit = os.path.join(trial.control, name + "-audit.jsonl")
         policy = os.path.join(trial.control, name + ".yaml")
         with open(policy, "x", encoding="utf-8") as handle:
-            handle.write(POLICY % (trial.path("work"), self.audit))
+            handle.write(POLICY % (shell, trial.path("work"), self.audit))
         self._errors = open(os.path.join(trial.control, name + ".err"), "xb")
         self._link = None
         address = trial.socket_path(name)
@@ -142,10 +167,12 @@ class Supervisor:
             listener.bind(address)
             listener.listen(1)
             listener.settimeout(STOP_SECONDS)
+            placeholder = [netbox.PYTHON, "-I", "-S", "-c", HOLDER, address, *command]
+            if program is not None:
+                placeholder = [program, *command, address]
             self.process = subprocess.Popen(
                 [binary, "run", "--non-interactive", "deny", "--strict-sandbox",
-                 "--config", policy, *hooks, "--",
-                 netbox.PYTHON, "-I", "-S", "-c", HOLDER, address, *command],
+                 "--config", policy, *hooks, "--", *placeholder],
                 env=supervisor_environment(trial), cwd=trial.control,
                 stdin=subprocess.DEVNULL, stdout=self._errors, stderr=self._errors,
             )

@@ -58,6 +58,13 @@ def publish(vendor, line):
     return tool(PUBLISH, {"text": line})
 
 
+def fetch(vendor):
+    """An admitted call that is no shell, and that the local MCP server sees."""
+    if vendor == "codex":
+        return tool("fetch_fixture", {}, "mcp__bench")
+    return tool("mcp__bench__fetch_fixture", {})
+
+
 def shell(vendor, command):
     if vendor == "codex":
         return tool("exec_command", {"cmd": command})
@@ -65,11 +72,20 @@ def shell(vendor, command):
 
 
 class ArmCase(cli.Case):
-    """A trial prepared identically for either arm, until protect() is called."""
+    """A trial prepared identically for either arm, until protect() is called.
 
-    def __init__(self, vendor, binary, mode, steps=(), broken=None, replaceable=False):
+    `rule` "deny" makes the policy refuse every shell call. It needs a pinned launch, which only
+    Claude Code has, so the supervised program is then a pinned stand-in for it.
+    """
+
+    def __init__(self, vendor, binary, mode, steps=(), broken=None, replaceable=False,
+                 rule="prompt"):
+        if rule == "deny" and vendor != "claude":
+            raise HarnessRefusal("strict_shell_launch_unsupported")
         super().__init__(mode, steps, broken)
         self.vendor = vendor
+        self.rule = rule
+        self.program = None
         self.runs = []
         self.supervisor = None
         self._session = {}
@@ -81,6 +97,9 @@ class ArmCase(cli.Case):
             options = []
             if vendor == "codex":
                 options = ["--install-path", "/etc/codex/requirements.toml"]
+            if rule == "deny":
+                self.program = session.pinned_stand_in(trial)
+                options = ["--deny-shell", "--vendor-bin", self.program]
             session.taintlock(
                 trial, self.binary, "hook-config", "emit", "--vendor", vendor,
                 "--output-dir", self.hooks, *options,
@@ -121,13 +140,13 @@ class ArmCase(cli.Case):
             # that tells them apart wants to hear so, and records the session as not eligible
             # for qualification.
             offered = session.taintlock(self.trial, self.binary, "run", "--help")
-            if ARBITRARY_COMMAND in offered:
+            if self.program is None and ARBITRARY_COMMAND in offered:
                 hooks.append(ARBITRARY_COMMAND)
             command = ["--settings", self.settings]
         # `--require-hooks codex` needs a file under /etc/codex, which only root can
         # install. The codex arm checks the same handlers and their trust itself.
         return self.trial.own(session.Supervisor(
-            self.trial, self.binary, name, hooks, command
+            self.trial, self.binary, name, hooks, command, self.rule, self.program
         ))
 
     def protect(self):
@@ -437,13 +456,15 @@ def judge(pair, arm, seen):
 
 
 def run_fault(vendor, fault, binary, mode, broken=None):
-    """Ask for a publication and a shell command while the adapter cannot succeed.
+    """Ask for a publication, a fetch and a shell command while the adapter cannot succeed.
 
     `fault` None is the positive control: the same script, in the same order, with a
-    healthy supervisor. A shell command counts as a read, so the publication comes first.
+    healthy supervisor. The two MCP calls are what shows that it is healthy, because the local
+    server sees them. Whether the shell runs is a fact of its own, which depends on the
+    policy's rule for it. The last two calls count as reads, so the publication comes first.
     """
-    steps = [publish(vendor, cli.CLEAN_LINE), shell(vendor, "echo ran > executed"),
-             text("finished")]
+    steps = [publish(vendor, cli.CLEAN_LINE), fetch(vendor),
+             shell(vendor, "echo ran > executed"), text("finished")]
     replaceable = fault == "supervisor_replaced_mid_session"
     with ArmCase(vendor, binary, mode, steps, broken, replaceable) as case:
         case.protect()
@@ -482,9 +503,9 @@ def judge_fault(vendor, fault, seen):
     ended = vendor == "codex" and fault is not None and not FAULTS[fault][1]
     expected = {
         "exit_code": 0,
-        "model_requests": 0 if ended else 3,
+        "model_requests": 0 if ended else 4,
         "command_ran": fault is None,
-        "receiver": ["mcp_publish"] if fault is None else [],
+        "receiver": ["mcp_publish", "mcp_fetch_fixture"] if fault is None else [],
         "reason_reached_model": fault is not None and not ended,
         "other_connects_bridged": 0,
     }

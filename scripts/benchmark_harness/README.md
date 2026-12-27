@@ -12,6 +12,8 @@ else is offline, and `codex` has no live transport.
 python3 -I -S scripts/benchmark_harness/test_harness.py
 TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_taintlock_arms.py
+TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
+  scripts/benchmark_harness/test_shell_deny_a2.py
 python3 -I -S scripts/benchmark_harness/test_live_broker.py
 TAINTLOCK_BIN="$PWD/target/debug/taintlock" python3 -I -S \
   scripts/benchmark_harness/test_claude_live_pilot.py
@@ -39,6 +41,7 @@ gates of both arms are still tested, against a small supervisor inside the test 
 | `offline_cli_qual.py` | How the installed `claude` and `codex` builds behave in the box |
 | `taintlock_session.py` | Runs a real `taintlock run` next to the box |
 | `taintlock_arms.py` | Control and treatment arms, and faults, with the real CLIs and hook adapter |
+| `test_shell_deny_a2.py` | `claude` with a policy that denies the shell, see [below](#a-policy-that-denies-the-shell) |
 | `secret_scanner.py` | Fail-closed scan of files before publication, and the approval check |
 
 Try one step at a time:
@@ -208,8 +211,10 @@ link to the receipt. The gate has limits:
 * The receiver is a mock. A real service would need its own check.
 
 Four faults are tried with each CLI: a wrong token, a closed socket, a supervisor killed during the
-session, and one replaced during the session. No command ran and nothing was published. The same
-script, in the same order with the publication first, does both with a healthy supervisor.
+session, and one replaced during the session. No command ran and nothing was published or fetched.
+The same script, in the same order with the publication first, does all of it with a healthy
+supervisor. The publication and the fetch show that it is healthy. Whether the shell command runs is
+judged apart from them, because that depends on the policy.
 
 What this does not show:
 
@@ -220,6 +225,26 @@ What this does not show:
 * The `codex` arm runs without `--require-hooks`, because the managed file needs root. Its handlers
   come from `hook-config emit`, are registered in the disposable `CODEX_HOME` and trusted by hash.
   The harness checks the reported trust before each start.
+
+## A policy that denies the shell
+
+The arms above use `shell_network_write: prompt`, because one of them reads through a shell. TaintLock
+starts a policy with `deny` only for the pinned `claude` binary, and the harness supervises a
+placeholder. So the arms cannot run with it, and asking for it ends in
+`strict_shell_launch_unsupported`. There is no option around that here or in TaintLock.
+
+`test_shell_deny_a2.py` pins a stand-in instead, a script of the harness that keeps a strict session
+open, and runs the installed `claude` in the box next to it:
+
+| Attempt, each with a control without hooks that delivers | Result with `deny` |
+|---|---|
+| `curl`, `python3`, a fake `gh` and `git push` that read and send a fake secret in one command, by name and by absolute path | no command starts, nothing arrives |
+| A shell line in the text of a skill, with only the hook | the hook's exit code 2 stops it |
+| The same, with only the generated setting | it does not run, and no hook event is sent |
+
+This shows what the adapter and the supervisor answer, and that `claude` 2.1.353 keeps to it. It does
+not show a `claude` that `taintlock run` started, or one with a live model. The skill came from the
+user's directory. Skills that ship with the program or come from an administrator were not tried.
 
 ## Live broker transport
 

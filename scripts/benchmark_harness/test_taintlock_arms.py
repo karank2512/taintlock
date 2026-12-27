@@ -692,17 +692,29 @@ class LaunchCheckTests(unittest.TestCase):
                     arms.run_fault(vendor, fault, "/bin/true", MODE)
             self.assertEqual(len(scripts), 1 + len(arms.FAULTS))
             self.assertEqual(len(set(scripts)), 1)
-            self.assertLess(scripts[0].index("publish"), scripts[0].index("executed"))
+            order = [scripts[0].index(name) for name in ("publish", "fetch_fixture", "executed")]
+            self.assertEqual(order, sorted(order))
 
     def test_the_placeholder_is_declared_when_the_binary_asks_for_it(self):
         for shown, declared in (("usage", False),
                                 ("  " + arms.ARBITRARY_COMMAND + "\n", True)):
-            case = mock.Mock(vendor="claude", manifest="m", settings="s")
+            case = mock.Mock(vendor="claude", manifest="m", settings="s", program=None)
             case.trial.own = lambda supervisor: supervisor
             with mock.patch.object(session, "taintlock", return_value=shown), \
                     mock.patch.object(session, "Supervisor") as started:
                 arms.ArmCase.start_supervisor(case)
             self.assertEqual(arms.ARBITRARY_COMMAND in started.call_args.args[3], declared)
+
+    def test_a_strict_shell_rule_starts_no_placeholder(self):
+        """Neither half of the harness builds a session that TaintLock would refuse."""
+        with fixture_gen.Trial("strict") as trial, \
+                mock.patch.object(session.subprocess, "Popen") as started:
+            self.assertEqual(codes_of(session.Supervisor, trial, "/bin/true", shell="deny"),
+                             ["strict_shell_launch_unsupported"])
+            started.assert_not_called()
+            self.assertEqual(os.listdir(trial.control), [])
+        self.assertEqual(codes_of(arms.ArmCase, "codex", "/bin/true", MODE, rule="deny"),
+                         ["strict_shell_launch_unsupported"])
 
     def test_only_one_blocking_handler_per_event_is_accepted(self):
         arms.require_blocking_handlers(good_hooks())
