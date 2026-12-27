@@ -720,18 +720,29 @@ holds no session.
 
 **The client's placeholders.** During a shell call Claude Code's sandbox keeps empty read-only files such
 as `.bashrc` and `.git/config` in the workspace. If it is killed, they stay. Their look does not say who
-made them, so TaintLock goes by what was there before:
+made them, so TaintLock goes by what was there before, and after a kill by which files it had seen:
 
 * Before the command starts it looks at each of the 13 names. Only a name that is certainly free, not one
-  that cannot be looked at, can be cleaned up later.
-* It writes the free names to a file of mode `0600` in `~/.local/state/taintlock/compose-stubs`, named
-  after the SHA-256 of the workspace path. The command cannot write there. A session does not start if
-  this fails or if the workspace holds that directory.
-* At the end, also at an early one, it removes the files under these names that still look like
-  placeholders, and then the record. A killed session leaves the record. The next one in the same
-  directory also removes what that record covers. No other file is removed.
-* Sessions that run in one workspace at the same time share a lock beside the record. The last one cleans
-  up.
+  that cannot be looked at, counts as free. These names are kept in memory.
+* While the session runs it looks at the free names about every 15 ms. A file that looks like a
+  placeholder is recorded with its device, inode, change time and modification time. The record is written
+  only when there is something new, always as a whole, to a file of mode `0600` in
+  `~/.local/state/taintlock/compose-stubs`, named after the SHA-256 of the workspace path. The command
+  cannot write there. A session does not start if it cannot write a first record or if the workspace
+  holds that directory.
+* At the end, also at an early one, it removes the files under its free names that still look like
+  placeholders, and then the record.
+* A killed session leaves the record. The next session in the same directory removes, at its own end, a
+  file that was there when it started only if the file still looks like a placeholder and all the recorded
+  values match. That a name was free before the kill is no reason to remove what has it now. Any other
+  lookalike stays, and `stubs_left` names it. A record of names alone, as an earlier version wrote it,
+  removes nothing.
+* Sessions that run in one workspace at the same time share a lock beside the record, and take turns at
+  writing the record with a second one. A session that ends while another one runs removes nothing. It
+  records what it saw and names it in `stubs_left`. The last one to end removes that too. If that one is
+  killed, the cleanup waits for the next session that ends with no other one running.
+* A kill that comes before a new placeholder is recorded leaves a file that no record covers. It stays and
+  is named.
 
 **The shell rule.** What the same rule means in both modes:
 

@@ -2272,6 +2272,84 @@ fn a_session_that_cannot_record_its_end_keeps_them_too() {
     assert!(!session.site.audit().exists(), "the end was recorded");
 }
 
+/// Kill a session that did `py` and then stays idle.
+fn kill_after(session: &Session, py: &str, recorded: &[&str]) {
+    let py = format!("{py}write('running'); time.sleep(60)");
+    session.steps(json!([{"py": py}]));
+    let mut child = session.cli(&["--timeout-secs", "90"]).spawn().unwrap();
+    wait_for(&session.site.ws.join("running"), "the killed session");
+    wait_until_recorded(session, recorded);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::remove_file(session.site.audit()).unwrap();
+}
+
+/// Wait until the record tells of placeholders under all of these names. A new record is under
+/// another name while it is written, and a kill at that moment leaves the old one.
+fn wait_until_recorded(session: &Session, names: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let is_record = |path: &PathBuf| path.extension().is_some_and(|kind| kind == "json");
+        let record = stub_records(session).into_iter().find(is_record);
+        let text = record.and_then(|path| fs::read_to_string(path).ok());
+        let text = text.unwrap_or_default();
+        if names.iter().all(|name| text.contains(&format!("{name:?}"))) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{names:?} not recorded: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Device, inode, mode, links and size.
+fn facts(path: &Path) -> (u64, u64, u32, u64, u64) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    let mode = meta.permissions().mode() & 0o7777;
+    (meta.dev(), meta.ino(), mode, meta.nlink(), meta.len())
+}
+
+/// The name was free when the killed session started, but that session never had a file there.
+#[test]
+fn a_file_made_after_an_idle_session_was_killed_is_kept() {
+    let session = Session::new(&[]);
+    let path = session.site.ws.join(".gitconfig");
+    kill_after(&session, "", &[]);
+    assert!(!path.exists());
+    lookalikes(&session, &[".gitconfig"]);
+    let before = facts(&path);
+    assert_eq!((before.2, before.3, before.4), (0o444, 1, 0));
+
+    session.steps(json!([]));
+    let out = session.cli(&[]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let end = &session.detail("session_end")["compose"];
+    let told = (&end["stubs_removed"], &end["stubs_left"]);
+    assert_eq!(told, (&json!(0), &json!([".gitconfig"])));
+    assert_eq!(facts(&path), before);
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new());
+}
+
+/// Of two placeholders that a killed session left, the user puts a file of their own over one.
+#[test]
+fn a_file_that_took_the_place_of_a_leftover_is_kept() {
+    let session = Session::new(&[]);
+    kill_after(&session, LEAVE_STUBS, &LEFT_STUBS);
+    let [removed, mine] = LEFT_STUBS.map(|name| session.site.ws.join(name));
+    lookalikes(&session, &["new"]);
+    fs::rename(session.site.ws.join("new"), &mine).unwrap();
+    let before = facts(&mine);
+
+    session.steps(json!([]));
+    let out = session.cli(&[]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let end = &session.detail("session_end")["compose"];
+    let told = (&end["stubs_removed"], &end["stubs_left"]);
+    assert_eq!(told, (&json!(1), &json!([".zshrc"])));
+    assert_eq!(facts(&mine), before);
+    assert!(!removed.exists());
+    assert_eq!(stub_records(&session), Vec::<PathBuf>::new());
+}
+
 /// While a session runs, what it has in the workspace is not what a killed one left.
 #[test]
 fn a_session_takes_nothing_from_another_one_that_still_runs() {
@@ -2513,6 +2591,8 @@ fn placeholders_of_a_killed_session_are_removed_by_the_next_one() {
     session.steps(json!(steps));
     let mut child = session.cli(&["--timeout-secs", "60"]).spawn().unwrap();
     wait_for(&session.site.ws.join("running"), "the call");
+    // The supervisor looks for them every few milliseconds. What it has not seen would stay.
+    wait_until_recorded(&session, &[".gitconfig", ".git/config.lock", ".mcp.json"]);
     child.kill().unwrap();
     child.wait().unwrap();
     assert_gone(&session, &mark);
