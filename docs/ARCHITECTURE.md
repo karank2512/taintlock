@@ -244,7 +244,7 @@ taintlock wrap claude --config strict-shell-deny.yaml \
 | `shell_denied` | `deny` | the hooks refuse every shell call the pinned vendor reports |
 | `path_shims_partial` | `prompt` | the shims ask about `git`, `gh` and `ssh` found through `PATH`, and nothing else |
 | `none` | `prompt` | nothing asks about what a shell sends |
-| `compose_sandbox` | either | planned, with [compose mode](#compose-mode-planned): the shell would run in the client's sandbox and reach the network only through TaintLock's shell door |
+| `compose_sandbox` | either | [compose mode](#compose-mode): the shell runs in the client's sandbox and reaches the network only through TaintLock's shell door |
 
 Whether the hooks held up is recorded apart from that, when the session ends.
 
@@ -650,11 +650,13 @@ denials leave no audit record. See
   local hook does not prove enforcement by the vendor's client. See
   [vendor hooks](#vendor-hooks-experimental).
 
-## Compose mode (planned)
+## Compose mode
 
-**Not built yet.** `--sandbox-mode compose-bwrap` will be opt-in, for Linux and Claude Code only. Without
-it nothing changes. The [threat model](../THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) comes first
-and says what the mode would give and give up. macOS is UNVERIFIED and will be refused.
+`--sandbox-mode compose-bwrap`, or `sandbox.mode: compose_bwrap` in the policy, is experimental, opt-in,
+and for Claude Code on Linux only. Without it nothing changes. The
+[threat model](../THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) says what the mode gives and gives
+up, and what was checked: offline tests on one Linux x86_64 host. A session driven by a live model is
+UNVERIFIED. macOS is UNVERIFIED and refused.
 
 ```text
 taintlock run --sandbox-mode compose-bwrap      supervisor, on the host network
@@ -672,25 +674,71 @@ taintlock run --sandbox-mode compose-bwrap      supervisor, on the host network
                       SOCKS proxy -> client's socat -> 28773 -> SOCKS stub
 ```
 
-The ports would be fixed, because the box has a network namespace of its own and the settings file is
-pinned by its digest.
+The ports are fixed, because the box has a network namespace of its own and the settings file is pinned
+by its digest.
 
-**The shell rule.** What the same rule would mean in both modes:
+**Starting a session.** The settings are made for one policy, home and workspace. After a change to one
+of them they have to be made again, in a new directory.
 
-| `shell_network_write` | Default mode with hooks (today, unchanged) | Compose mode |
+```bash
+mkdir -p ~/.local/share && mkdir -m 700 ~/.local/share/taintlock-hooks-compose
+taintlock hook-config emit --vendor claude --compose-sandbox --config taintlock.yaml \
+  --vendor-bin "$(command -v claude)" --output-dir ~/.local/share/taintlock-hooks-compose
+taintlock wrap claude --sandbox-mode compose-bwrap --config taintlock.yaml \
+  --audit ~/.local/share/taintlock-audit.jsonl \
+  --require-hooks ~/.local/share/taintlock-hooks-compose/hook-manifest.json
+```
+
+| Policy key | Meaning, in compose mode only |
+| :--- | :--- |
+| `egress.shell_hosts` | hosts the shell door may tunnel to; none by default. A model host is an error. |
+| `sandbox.compose_read_paths` | more paths the box shows read-only, such as a toolchain outside `/usr`, `/etc` and `/opt` |
+
+**What the box shows.** `/usr`, `/etc`, `/opt`, the login paths of `oauth-compat`, the
+`compose_read_paths` and the pinned files, all read-only; the workspace and the session's `TMPDIR`,
+writable. The home directory, `/tmp`, `/run` and `/var` are empty. The environment holds a few terminal and
+language variables, what TaintLock sets, and nothing else. A policy or lock file that an MCP server
+behind `taintlock mcp-proxy` needs has to lie in one of the paths that the box shows.
+
+**What is checked before the command starts.** Any failure refuses the session, and the audit log then
+holds no session.
+
+* `bwrap` (0.8 or later, not setuid) and `socat` lie in `/usr/bin`, `/bin` or `/usr/local/bin` and only
+  root can change them. `PATH` in the box leads to the same two files.
+* The session's temporary directory has at most 72 bytes in its name. The client's bridge sockets do not
+  fit otherwise. Set `TMPDIR` to a shorter private directory.
+* No other settings layer has a `sandbox` key, and none turns skill shell commands back on. This is
+  checked again every 200 ms.
+* A trial starts the very same box with a probe in place of the command. In 15 checks it shows that a
+  second bubblewrap works inside with namespaces of its own, that no route leads out, that only the
+  workspace and `TMPDIR` can be written, that the home and the denied paths are hidden, that each door
+  answers, and that the client reports a strict sandbox.
+* The hook self-test runs each handler through the box.
+
+**The shell rule.** What the same rule means in both modes:
+
+| `shell_network_write` | Default mode with hooks | Compose mode |
 | :--- | :--- | :--- |
-| `prompt` | The shell runs and is marked. Nothing asks about what it sends, or the shims ask about three programs. | The shell would run and be marked. Its only network route would be the shell door. Every tunnel would ask the operator, or be refused with `--non-interactive deny`. |
-| `deny` | Every shell call is refused before it runs. | The shell would run and be marked. Every tunnel would be refused: an offline shell. |
+| `prompt` | The shell runs and is marked. Nothing asks about what it sends, or the shims ask about three programs. | The shell runs and is marked. Its only network route is the shell door. Every tunnel asks the operator, or is refused with `--non-interactive deny`. |
+| `deny` | Every shell call is refused before it runs. | The shell runs and is marked. Every tunnel is refused: an offline shell. |
 
-**The log.** Default sessions would keep today's records. A compose session would add:
+A hold is refused at the shell door and not kept, because the door sees a tunnel and not a command. In
+either case the hooks refuse a call with `dangerouslyDisableSandbox` and every shell command in the text
+of a skill. A call that reports that it ran outside the sandbox ends the session.
+
+**The log.** Default sessions keep their records. A compose session adds:
 
 | Record | Added |
 | :--- | :--- |
-| `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, the ports, the shell hosts, counts of the mounts and masks, and the result of the trial before the start |
-| `session_end` | `enforcement_mode` and `compose` with counts of allowed and refused tunnels, refused SOCKS connections and placeholder files |
+| `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, `box_ports`, `shell_hosts`, the numbers of `read_only_binds`, `masks`, `write_protected` and `unprotected_missing` paths, `tmpdir_bytes`, `project_dir_created`, the `trial` and the `vendor_settings` |
+| `hook_session_verified`, `hook_session_incomplete`, `hook_session_invalidated` | `enforcement_mode` |
+| `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files, and `project_dir_removed` |
+| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
 | `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
-| `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only |
-| `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which would end the session |
+| `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only; after 256 of them one last record |
+| `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which ends the session |
+
+`replay` compares the tunnels of such a session. Its shell calls themselves are not up for a decision.
 
 ## Local harnesses
 

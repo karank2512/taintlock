@@ -30,8 +30,12 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   reports through its hooks, before it runs. `hook-config emit --deny-shell` also turns skill
   commands off in the client. Checked offline with one build and a scripted model.
 * Hook events `PostToolUseFailure` and `PreSkillShellCommand` of Claude Code.
-* A threat model for an opt-in compose mode on Linux, written before the code. It says what a bubblewrap
-  box around Claude Code and its own sandbox would give and what it would give up. Nothing is built yet.
+* `--sandbox-mode compose-bwrap` (experimental, opt-in, Linux and Claude Code only): the agent runs in a
+  bubblewrap box and its shell in the client's own sandbox inside it, with one network route that
+  TaintLock decides about. Under `shell_network_write: deny` the agent keeps an offline shell. New policy
+  keys `sandbox.mode`, `sandbox.compose_read_paths` and `egress.shell_hosts`, and
+  `hook-config emit --compose-sandbox`. Defaults do not change. Tested offline on one Linux x86_64 host;
+  a live model session and macOS are UNVERIFIED. The threat model says what the mode gives and gives up.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.

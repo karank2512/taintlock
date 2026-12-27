@@ -67,6 +67,8 @@ struct Links {
     policy_sha256: Option<String>,
     /// Names may use policy positions unless the session recorded another policy.
     in_policy: bool,
+    /// Compose mode, where the shell runs in a sandbox and each of its tunnels is a decision.
+    boxed_shell: bool,
     reads: BTreeMap<String, u64>,
     /// Untrusted reads still waiting for their taint mark, by the source string they share.
     unmarked: BTreeMap<String, VecDeque<u64>>,
@@ -178,6 +180,7 @@ impl Importer {
                     .policy_sha256
                     .as_ref()
                     .is_none_or(|h| *h == self.baseline_sha);
+                links.boxed_shell = text(d, "enforcement_mode") == Some("compose_bwrap");
                 Body::SessionStart {
                     policy_sha256: links.policy_sha256.clone(),
                     evaluator_version: text(d, "evaluator_version")
@@ -290,14 +293,14 @@ impl Importer {
             session_policy: text(d, "policy_sha256")
                 .map(|h| links.policy_sha256.as_deref() == Some(h)),
             hook_call: (channel == Channel::VendorHook)
-                .then(|| self.hook_call(r))
+                .then(|| self.hook_call(r, links.boxed_shell))
                 .flatten(),
         })
     }
 
     /// The kind of call a hook announced, if the surface, the vendor and the tool of its record
     /// all fit together.
-    fn hook_call(&self, r: &AuditRecord) -> Option<HookCall> {
+    fn hook_call(&self, r: &AuditRecord, boxed_shell: bool) -> Option<HookCall> {
         let d = &r.details;
         let tool = text(d, "tool_or_method")?;
         let (vendor, named) = text(d, "source_identity")?.split_once('/')?;
@@ -317,6 +320,8 @@ impl Importer {
         let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
         match (surface, skill) {
             (AuditSurface::Shell, _) if refused() => Some(HookCall::RefusedShell),
+            // No shell rule refuses such a call, so the other one would not have either.
+            (AuditSurface::Shell, false) if boxed_shell => Some(HookCall::NotShell),
             (AuditSurface::Shell, true) => Some(HookCall::SkillShell),
             (AuditSurface::Shell, false) => Some(HookCall::Shell),
             (_, true) => None,

@@ -191,7 +191,7 @@ that is unknown, and the report says so. The Python
 | `auth_mode: api-key` | Exercised with fake keys in local fixtures only. |
 | Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. For Codex that covers the adapter with hash-trusted hooks, not the root-managed file `--require-hooks` needs. The vendor decides whether a hook runs. |
 | Vendor approval callbacks | No adapter ships here. They can fail open. |
-| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. **Not built yet.** It would run Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. It will need `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and will be refused. The [threat model](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) says what it would give and give up. |
+| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. It runs Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. Tested offline on one Linux x86_64 host, never with a live model. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only). |
 
 ## Limits to know before you rely on it
 

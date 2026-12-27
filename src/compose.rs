@@ -4,7 +4,7 @@
 //!
 //! This module decides whether a session may ask for that mode, generates the settings that turn the
 //! vendor's sandbox on, describes the box, and tries the box out before it is used. A box is an
-//! allowlist: a path that no mount names does not exist in it. No session can start in it yet.
+//! allowlist: a path that no mount names does not exist in it.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -15,7 +15,8 @@ use std::os::unix::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{killpg, Signal};
@@ -26,18 +27,23 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
+use crate::audit::AuditLogger;
 use crate::boxinit::{InitSpec, INIT_SCHEMA};
 use crate::config::{AuthMode, Config, SandboxMode};
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::parse_strict_object;
-use crate::hook_guard::HookLaunch;
+use crate::hook_guard::{HookGuard, HookLaunch};
 use crate::hook_policy::HookVendor;
 use crate::lockfile::lowercase_hex;
-use crate::sandbox::{expand_path, resolve_canonical_path, resolved_deny_read};
-use crate::shell_door::{
-    start_agent_bridge, start_shell_door, start_socks_stub, DoorHandle, DoorRecords, ShellDoor,
+use crate::sandbox::{
+    expand_path, prepare_sandboxed_command, resolve_canonical_path, resolved_deny_read,
+    PreparedSandboxCommand, SandboxSpec,
 };
-use crate::taint::{mint_random_hex_token, NonInteractiveDenyGate, TaintEngine};
+use crate::shell_door::{
+    start_agent_bridge, start_shell_door, start_socks_stub, DoorCounts, DoorHandle, DoorRecords,
+    ShellDoor,
+};
+use crate::taint::{mint_random_hex_token, ApprovalGate, NonInteractiveDenyGate, TaintEngine};
 
 /// Paths under the home directory that hold credentials or an agent's own state. The shell never
 /// sees them, and no policy entry can bind one of them into the box for it.
@@ -83,7 +89,11 @@ pub(crate) fn refuse(why: impl std::fmt::Display) -> TaintLockError {
 
 /// What a caller can choose about a session in compose mode.
 #[derive(Debug, Clone, Default)]
-pub struct ComposeOptions {}
+pub struct ComposeOptions {
+    /// Tools to use in place of those the host is searched for. Only tests name them.
+    #[doc(hidden)]
+    pub tools: Option<ComposeTools>,
+}
 
 /// The mode of a session, from the command line and the policy. `None` is the default mode.
 pub fn requested(flag: Option<SandboxMode>, policy: SandboxMode) -> Result<Option<ComposeOptions>> {
@@ -136,11 +146,6 @@ impl ComposePlan {
             }
             Some(_) => Ok(()),
         }
-    }
-
-    /// The last check, for as long as the box itself does not exist.
-    pub(crate) fn available() -> Result<()> {
-        Err(refuse("not available in this build"))
     }
 }
 
@@ -1187,6 +1192,287 @@ impl Trial<'_> {
                  needs a profile that allows them for its path"
             ))),
             Err(why) => Err(failed(why)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session
+// ---------------------------------------------------------------------------------------------
+
+/// How the programs of a session are confined.
+#[derive(Debug, Clone)]
+pub(crate) enum Confinement {
+    /// Seatbelt or Landlock, with the caller's environment.
+    Platform,
+    /// The namespace box, with an environment made from nothing.
+    ComposeBwrap(Box<BoxSpec>),
+}
+
+impl Confinement {
+    pub(crate) fn prepare(
+        &self,
+        spec: &SandboxSpec,
+        session_dir: &Path,
+        command: &[String],
+        taintlock_bin: Option<&Path>,
+    ) -> Result<PreparedSandboxCommand> {
+        match self {
+            Self::Platform => prepare_sandboxed_command(spec, session_dir, command, taintlock_bin),
+            Self::ComposeBwrap(spec) => Ok(PreparedSandboxCommand {
+                program: spec.bwrap.to_string_lossy().into_owned(),
+                args: spec.argv(command),
+            }),
+        }
+    }
+
+    pub(crate) fn clears_env(&self) -> bool {
+        matches!(self, Self::ComposeBwrap(_))
+    }
+}
+
+/// Empty files that the vendor's sandbox puts into the workspace while a shell call runs, so that
+/// nothing else can appear there. It takes them away again, unless it is killed before that.
+const PLACEHOLDERS: [&str; 13] = [
+    ".bash_profile",
+    ".bashrc",
+    ".gitconfig",
+    ".gitmodules",
+    ".idea",
+    ".mcp.json",
+    ".profile",
+    ".ripgreprc",
+    ".vscode",
+    ".zprofile",
+    ".zshrc",
+    ".git/config",
+    ".git/config.lock",
+];
+
+/// Whether a path is what the vendor leaves behind and nothing else: an empty read-only file.
+/// `None` if there is nothing.
+fn is_placeholder(path: &Path) -> Option<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(_) => return Some(false),
+    };
+    let mode = meta.mode() & 0o7777;
+    Some(meta.is_file() && meta.len() == 0 && mode == 0o444 && meta.nlink() == 1)
+}
+
+/// The placeholders of one session, and those that a killed session left before it.
+struct Placeholders {
+    workspace: PathBuf,
+    /// Names that were in use before the command started.
+    in_use: BTreeSet<&'static str>,
+}
+
+impl Placeholders {
+    fn before(workspace: &Path) -> Self {
+        let used = |name: &&str| is_placeholder(&workspace.join(name)) == Some(false);
+        Self {
+            workspace: workspace.to_path_buf(),
+            in_use: PLACEHOLDERS.into_iter().filter(used).collect(),
+        }
+    }
+
+    /// Remove what is certainly one. Returns their number, and the names of the rest that appeared.
+    fn clean(&self) -> (usize, Vec<&'static str>) {
+        let (mut removed, mut left) = (0, Vec::new());
+        for name in PLACEHOLDERS {
+            let path = self.workspace.join(name);
+            match is_placeholder(&path) {
+                Some(true) if fs::remove_file(&path).is_ok() => removed += 1,
+                Some(_) if !self.in_use.contains(name) => left.push(name),
+                _ => {}
+            }
+        }
+        (removed, left)
+    }
+}
+
+/// What compose mode adds to a session, from the checks before it to the record of its end.
+/// Dropping it closes the doors and takes everything away that it created.
+pub(crate) struct ComposeSession {
+    pub spec: BoxSpec,
+    tools: ComposeTools,
+    trial: TrialReport,
+    settings_sha256: String,
+    shell_hosts: Vec<String>,
+    counts: Arc<DoorCounts>,
+    doors: Vec<DoorHandle>,
+    placeholders: Option<Placeholders>,
+    project_created: bool,
+    project: ProjectDir,
+    _dir: BoxDir,
+}
+
+/// The parts of a session that its box is made from.
+pub(crate) struct SessionParts<'a> {
+    pub cfg: &'a Config,
+    pub base_dir: &'a Path,
+    pub home: &'a Path,
+    pub workspace: &'a Path,
+    /// Canonical, like every path a box is made from.
+    pub session: &'a Path,
+    pub ca_pem: &'a Path,
+    pub guard: &'a HookGuard,
+    pub tools: ComposeTools,
+}
+
+impl ComposeSession {
+    /// The tools a session needs, before anything is made for it.
+    pub(crate) fn check_host(options: &ComposeOptions, tmpdir: &Path) -> Result<ComposeTools> {
+        check_tmpdir(tmpdir)?;
+        match &options.tools {
+            Some(named) => named.pinned(),
+            None => ComposeTools::locate(),
+        }
+    }
+
+    /// Build the box and try it out. `env` is the environment of the command, to which the box adds
+    /// what it needs.
+    pub(crate) async fn prepare(
+        parts: SessionParts<'_>,
+        env: &mut Vec<(String, String)>,
+    ) -> Result<Self> {
+        let SessionParts { cfg, guard, .. } = parts;
+        let manifest = guard.manifest();
+        let vendor = manifest.vendor_bin.as_ref();
+        let vendor = vendor.ok_or_else(|| refuse("starts only the pinned Claude Code binary"))?;
+        let dir = BoxDir::create(parts.session)?;
+        let project = ProjectDir::ensure(parts.workspace)?;
+        let mut files = guard.readable_files();
+        files.push(parts.ca_pem.to_path_buf());
+        let spec = BoxSpec::build(&BoxRequest {
+            cfg,
+            base_dir: parts.base_dir,
+            home: parts.home,
+            workspace: parts.workspace,
+            session: parts.session,
+            tools: &parts.tools,
+            taintlock_bin: &manifest.taintlock_bin,
+            vendor_bin: &vendor.path,
+            files: &files,
+        })?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        env.push(("PATH".to_string(), box_path(&path, &spec, &parts.tools)?));
+        let trial = Trial {
+            spec: &spec,
+            tools: &parts.tools,
+            cfg,
+            vendor: &vendor.path,
+            settings: &manifest.config_path,
+            env,
+            limit: TRIAL_LIMIT,
+            skip_shell_door: false,
+        }
+        .run()
+        .await?;
+        Ok(Self {
+            trial,
+            tools: parts.tools,
+            settings_sha256: manifest.config_sha256.clone(),
+            shell_hosts: cfg.egress.shell_hosts.clone(),
+            counts: Arc::default(),
+            doors: Vec::new(),
+            placeholders: None,
+            project_created: project.created(),
+            project,
+            spec,
+            _dir: dir,
+        })
+    }
+
+    /// Open the doors of the session itself.
+    pub(crate) fn open_doors(
+        &mut self,
+        engine: &Arc<TaintEngine>,
+        gate: &Arc<dyn ApprovalGate>,
+        audit: &Arc<Mutex<AuditLogger>>,
+        session_id: &str,
+        agent_port: u16,
+    ) -> Result<()> {
+        let dir = self.spec.session.join("box");
+        let records = DoorRecords {
+            audit: Some(Arc::clone(audit)),
+            engine: Some(Arc::clone(engine)),
+            session_id: session_id.to_string(),
+            counts: Arc::clone(&self.counts),
+        };
+        let door = ShellDoor {
+            engine: Arc::clone(engine),
+            gate: Arc::clone(gate),
+            records: records.clone(),
+            hosts: self.shell_hosts.iter().cloned().collect(),
+            agent_port,
+        };
+        self.doors = vec![
+            start_agent_bridge(&dir.join(AGENT_SOCKET), agent_port)?,
+            start_shell_door(&dir.join(SHELL_SOCKET), door)?,
+            start_socks_stub(&dir.join(SOCKS_SOCKET), records)?,
+        ];
+        Ok(())
+    }
+
+    pub(crate) async fn close_doors(&mut self) {
+        for door in self.doors.drain(..) {
+            door.shutdown().await;
+        }
+    }
+
+    /// The last thing before the command starts.
+    pub(crate) fn about_to_start(&mut self) {
+        self.placeholders = Some(Placeholders::before(&self.spec.workspace));
+    }
+
+    /// What `session_start` says about the box.
+    pub(crate) fn start_details(&self) -> Value {
+        let spec = &self.spec;
+        json!({
+            "bwrap": self.tools.bwrap,
+            "socat": self.tools.socat,
+            "box_ports": {
+                "agent": BOX_AGENT_PORT, "shell": BOX_SHELL_PORT, "socks": BOX_SOCKS_PORT,
+            },
+            "shell_hosts": self.shell_hosts,
+            "read_only_binds": spec.read_only.len(),
+            "masks": spec.masks.len(),
+            "write_protected": spec.write_protected.len(),
+            "unprotected_missing": spec.unprotected_missing,
+            "tmpdir_bytes": spec.tmpdir().as_os_str().len(),
+            "project_dir_created": self.project_created,
+            "trial": {
+                "schema": PROBE_SCHEMA, "passed": self.trial.passed,
+                "vendor_status_version": self.trial.vendor_status_version,
+            },
+            "vendor_settings": {
+                "strict": true, "skill_shell": "off", "config_sha256": self.settings_sha256,
+            },
+        })
+    }
+
+    /// Clean the workspace after the command is gone, and say for `session_end` what was done.
+    pub(crate) fn finish(&mut self) -> Value {
+        let placeholders = self.placeholders.take();
+        let (removed, left) = placeholders.map_or((0, Vec::new()), |names| names.clean());
+        json!({
+            "tunnels_allowed": self.counts.allowed.load(Ordering::SeqCst),
+            "tunnels_refused": self.counts.refused.load(Ordering::SeqCst),
+            "socks_refused": self.counts.socks.load(Ordering::SeqCst),
+            "stubs_removed": removed,
+            "stubs_left": left,
+            "project_dir_removed": self.project.remove(),
+        })
+    }
+}
+
+impl Drop for ComposeSession {
+    fn drop(&mut self) {
+        // Without a record of the end, for example because the log is gone.
+        if let Some(placeholders) = self.placeholders.take() {
+            placeholders.clean();
         }
     }
 }

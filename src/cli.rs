@@ -901,7 +901,6 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
             if let Some(guard) = &guard {
                 guard.check_compose(&cfg, config_parent(&args.config))?;
             }
-            compose::ComposePlan::available()?;
         }
         if let Some(notice) = enforcement.notice(shell_policy) {
             eprintln!("{notice}");

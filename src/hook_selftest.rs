@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::audit::AuditLogger;
+use crate::compose::Confinement;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::{Denial, Fault, HookEvent, EXIT_BLOCK, SHELL_DENIED};
@@ -23,7 +24,7 @@ use crate::hook_guard::{handler_command, HookGuard};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcServer, SESSION_ID_ENV};
 use crate::lockfile::sha256_hex;
-use crate::sandbox::{prepare_sandboxed_command, SandboxSpec};
+use crate::sandbox::SandboxSpec;
 use crate::taint::{mint_random_hex_token, GateClosure, NonInteractiveDenyGate, TaintEngine};
 
 /// Longer than any handler may take, so only a stuck launcher reaches it.
@@ -35,6 +36,7 @@ pub(crate) struct SelfTest<'a> {
     pub spec: &'a SandboxSpec,
     pub session_root: &'a Path,
     pub launcher: Option<&'a Path>,
+    pub confinement: &'a Confinement,
     /// The command's environment without the session's own socket, token and id.
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
@@ -61,6 +63,9 @@ impl SelfTest<'_> {
         let log = dir.join("audit.jsonl");
         let engine = Arc::new(TaintEngine::new(self.cfg)?);
         engine.require_hooks(self.guard.vendor());
+        if self.confinement.clears_env() {
+            engine.enable_compose_shell();
+        }
         let session = format!("sess_{}", mint_random_hex_token(8)?.as_str());
         // Next to the real socket, because the sandbox may treat other places differently.
         let ipc = IpcServer::start(
@@ -89,6 +94,7 @@ impl SelfTest<'_> {
             spec,
             dir: dir.clone(),
             launcher: self.launcher.map(Path::to_path_buf),
+            confinement: self.confinement.clone(),
             env,
             env_remove: self.env_remove.clone(),
             engine,
@@ -109,6 +115,7 @@ struct Steps {
     spec: SandboxSpec,
     dir: PathBuf,
     launcher: Option<PathBuf>,
+    confinement: Confinement,
     env: Vec<(String, String)>,
     env_remove: Vec<String>,
     engine: Arc<TaintEngine>,
@@ -287,14 +294,19 @@ impl Steps {
     /// Run one short command in the sandbox and return its output, which must fit a pipe.
     fn confined(&self, command: &[String], input: &[u8]) -> Result<Output> {
         let stuck = || failed("a step did not start or end");
-        let prepared =
-            prepare_sandboxed_command(&self.spec, &self.dir, command, self.launcher.as_deref())?;
+        let launcher = self.launcher.as_deref();
+        let prepared = self
+            .confinement
+            .prepare(&self.spec, &self.dir, command, launcher)?;
         let mut launch = Command::new(&prepared.program);
         launch
             .args(&prepared.args)
             .current_dir(&self.spec.workspace);
         for name in &self.env_remove {
             launch.env_remove(name);
+        }
+        if self.confinement.clears_env() {
+            launch.env_clear();
         }
         let mut child = launch
             .envs(self.env.iter().map(|(name, value)| (name, value)))

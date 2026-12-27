@@ -8,22 +8,24 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use rustls_pki_types::CertificateDer;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::audit::{
     absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
 };
 use crate::ca::SessionCa;
-use crate::compose::{self, ComposeOptions, ComposePlan};
+use crate::compose::{
+    self, ComposeOptions, ComposePlan, ComposeSession, Confinement, SessionParts,
+};
 use crate::config::{Config, SandboxMode, TaintSinkAction};
 use crate::error::{Result, TaintLockError};
 use crate::hook_guard::{HookGuard, HookGuardOptions, HookLaunch, REMOVED_ENV};
 use crate::hook_policy::{HookVendor, INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
 use crate::hook_selftest::SelfTest;
-use crate::ipc::{IpcServer, IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV};
-use crate::proxy::{ProxyOptions, ProxyServer};
+use crate::ipc::{IpcHandle, IpcServer, IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV};
+use crate::proxy::{ProxyHandle, ProxyOptions, ProxyServer};
 use crate::sandbox::{
-    checked_workspace, prepare_sandboxed_command, take_launcher_warning, SandboxSpec,
+    checked_workspace, resolve_canonical_path, take_launcher_warning, SandboxSpec,
 };
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
@@ -130,6 +132,7 @@ pub fn run_in_pty_with_scrubber(
         args,
         env_set,
         env_remove,
+        false,
         cwd,
         scrubber_rules,
         |chunk| {
@@ -156,6 +159,7 @@ fn run_in_pty_internal<F>(
     args: &[String],
     env_set: &[(String, String)],
     env_remove: &[String],
+    env_clear: bool,
     cwd: &Path,
     scrubber_rules: Arc<ScrubRuleSet>,
     mut on_chunk: F,
@@ -180,6 +184,9 @@ where
     cmd.cwd(cwd);
     for name in env_remove {
         cmd.env_remove(name);
+    }
+    if env_clear {
+        cmd.env_clear();
     }
     for (k, v) in env_set {
         cmd.env(k, v);
@@ -411,9 +418,12 @@ pub async fn run_supervised(
     let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
     let hooks = options.hook_guard.as_ref();
     let hooks = hooks.map(|guard| (guard.vendor, guard.launch));
-    let compose = options.compose.is_some() || cfg.sandbox.mode == SandboxMode::ComposeBwrap;
+    let compose = match options.compose {
+        None if cfg.sandbox.mode == SandboxMode::ComposeBwrap => Some(ComposeOptions::default()),
+        chosen => chosen,
+    };
     let shell_enforcement =
-        ShellEnforcement::for_mode(compose, shell_policy, hooks, options.enable_shims)?;
+        ShellEnforcement::for_mode(compose.is_some(), shell_policy, hooks, options.enable_shims)?;
 
     let home_dir = match options.home_dir_override {
         Some(h) => h,
@@ -428,11 +438,8 @@ pub async fn run_supervised(
         .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
         .transpose()?;
     shell_enforcement.check_configuration(hook_guard.as_ref())?;
-    if compose {
-        if let Some(guard) = &hook_guard {
-            guard.check_compose(cfg, &options.config_dir)?;
-        }
-        ComposePlan::available()?;
+    if let (Some(_), Some(guard)) = (&compose, &hook_guard) {
+        guard.check_compose(cfg, &options.config_dir)?;
     }
     let command = match &hook_guard {
         Some(guard) => guard.bound_command(&options.command),
@@ -455,9 +462,18 @@ pub async fn run_supervised(
     };
 
     let session_guard = SessionDirGuard::create()?;
-    let session_root = session_guard.path();
+    // The box shows the session directory under its canonical name only.
+    let session_root = match &compose {
+        Some(_) => resolve_canonical_path(session_guard.path()),
+        None => session_guard.path().to_path_buf(),
+    };
+    let session_root = session_root.as_path();
     let session_tmpdir = session_root.join("tmp");
     fs::create_dir_all(&session_tmpdir).map_err(|err| TaintLockError::io(&session_tmpdir, err))?;
+    let tools = compose
+        .as_ref()
+        .map(|options| ComposeSession::check_host(options, &session_tmpdir))
+        .transpose()?;
 
     let session_id = format!("sess_{}", mint_random_hex_token(8)?.as_str());
 
@@ -470,11 +486,44 @@ pub async fn run_supervised(
     let ca_pem_path = session_root.join("session-ca.pem");
     ca.write_ca_pem_file(&ca_pem_path)?;
 
+    // A refusal here leaves nothing in the audit log, because no session began.
+    let mut compose_env = Vec::new();
+    let mut compose = match (tools, &hook_guard) {
+        (Some(tools), Some(guard)) => {
+            let proxy_url = format!("http://127.0.0.1:{}", compose::BOX_AGENT_PORT);
+            compose_env = compose::kept_env(env::vars_os());
+            compose_env.extend(command_env(
+                &vault,
+                &proxy_url,
+                &ca_pem_path,
+                &session_tmpdir,
+                &resolve_canonical_path(&home_dir),
+            ));
+            let parts = SessionParts {
+                cfg,
+                base_dir: &options.config_dir,
+                home: &home_dir,
+                workspace: &workspace,
+                session: session_root,
+                ca_pem: &ca_pem_path,
+                guard,
+                tools,
+            };
+            Some(ComposeSession::prepare(parts, &mut compose_env).await?)
+        }
+        // The plan refuses this already.
+        (Some(_), None) => return Err(compose::refuse("needs --require-hooks claude")),
+        (None, _) => None,
+    };
+
     let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path)?));
 
     let taint = Arc::new(TaintEngine::new(cfg)?);
     if let Some(guard) = &hook_guard {
         taint.require_hooks(guard.vendor());
+    }
+    if compose.is_some() {
+        taint.enable_compose_shell();
     }
     let ipc_sock_path = session_ipc_socket_path(session_root);
     let ipc = IpcServer::start(
@@ -515,7 +564,11 @@ pub async fn run_supervised(
         spec.extra_read_files = guard.readable_files();
     }
 
-    let prepared = prepare_sandboxed_command(
+    let confinement = match &compose {
+        Some(compose) => Confinement::ComposeBwrap(Box::new(compose.spec.clone())),
+        None => Confinement::Platform,
+    };
+    let prepared = confinement.prepare(
         &spec,
         session_root,
         &command,
@@ -528,39 +581,20 @@ pub async fn run_supervised(
         env_remove.extend(REMOVED_ENV.map(str::to_string));
     }
 
-    let mut env_set: Vec<(String, String)> = Vec::new();
-    // 1. Opaque secret handles only (zero real secret bytes).
-    env_set.extend(vault.child_env_handles());
-    // 2. Proxy routing variables.
-    let proxy_url = proxy.proxy_url();
-    for var in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-    ] {
-        env_set.push((var.to_string(), proxy_url.clone()));
-    }
-    env_set.push(("NO_PROXY".to_string(), String::new()));
-    env_set.push(("no_proxy".to_string(), String::new()));
-    // 3. Ephemeral CA trust env vars (host trust store untouched).
-    for (k, v) in SessionCa::child_env_vars(&ca_pem_path) {
-        env_set.push((k.to_string(), v));
-    }
-    // 4. Child-scoped IPC UDS env vars (admin_nonce is never exposed).
+    let mut env_set = match &compose {
+        Some(_) => compose_env,
+        None => command_env(
+            &vault,
+            &proxy.proxy_url(),
+            &ca_pem_path,
+            &spec.tmpdir,
+            &spec.home_dir,
+        ),
+    };
+    // Child-scoped IPC UDS env vars (admin_nonce is never exposed).
     for (k, v) in ipc.child_env_vars() {
         env_set.push((k.to_string(), v));
     }
-    // 5. Session paths, optional temp-only PATH shims, and HOME.
-    env_set.push((
-        "TMPDIR".to_string(),
-        spec.tmpdir.to_string_lossy().into_owned(),
-    ));
-    env_set.push((
-        "HOME".to_string(),
-        spec.home_dir.to_string_lossy().into_owned(),
-    ));
     env_set.push((SESSION_ID_ENV.to_string(), session_id.clone()));
 
     if options.enable_shims {
@@ -581,6 +615,15 @@ pub async fn run_supervised(
         ));
     }
 
+    if let Some(session) = &mut compose {
+        let port = proxy.local_addr().port();
+        let gate = &options.approval_gate;
+        if let Err(err) = session.open_doors(&taint, gate, &audit, &session_id, port) {
+            stop_listeners(proxy, &mut compose, ipc).await;
+            return Err(err);
+        }
+    }
+
     if let Some(guard) = &hook_guard {
         let session_only = [IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV];
         let tested = SelfTest {
@@ -589,6 +632,7 @@ pub async fn run_supervised(
             spec: &spec,
             session_root,
             launcher: options.taintlock_bin_override.as_deref(),
+            confinement: &confinement,
             env_set: env_set
                 .iter()
                 .filter(|(name, _)| !session_only.contains(&name.as_str()))
@@ -599,12 +643,25 @@ pub async fn run_supervised(
         .run()
         .await;
         if let Err(err) = tested {
-            proxy.shutdown().await;
-            ipc.shutdown().await;
+            stop_listeners(proxy, &mut compose, ipc).await;
             return Err(err);
         }
     }
 
+    let mut start_details = json!({
+        "workspace": spec.workspace.to_string_lossy(),
+        "proxy_port": spec.proxy_port,
+        "secret_count": vault.secret_count(),
+        "policy_sha256": policy_sha256,
+        "evaluator_version": EVALUATOR_VERSION,
+        "shell_network_write": shell_policy,
+        "launch": hooks.map_or("no_hooks", |(_, launch)| launch.as_str()),
+        "shell_enforcement": shell_enforcement.as_str(),
+    });
+    if let Some(session) = &compose {
+        start_details["enforcement_mode"] = json!(COMPOSE_ENFORCEMENT);
+        start_details["compose"] = session.start_details();
+    }
     if let Err(err) = crate::audit::append_shared(
         &audit,
         AuditEvent {
@@ -613,21 +670,11 @@ pub async fn run_supervised(
             event_type: "session_start".to_string(),
             owasp_tag: OwaspTag::None,
             decision: AuditDecision::Info,
-            details: json!({
-                "workspace": spec.workspace.to_string_lossy(),
-                "proxy_port": spec.proxy_port,
-                "secret_count": vault.secret_count(),
-                "policy_sha256": policy_sha256,
-                "evaluator_version": EVALUATOR_VERSION,
-                "shell_network_write": shell_policy,
-                "launch": hooks.map_or("no_hooks", |(_, launch)| launch.as_str()),
-                "shell_enforcement": shell_enforcement.as_str(),
-            }),
+            details: start_details,
             timestamp: None,
         },
     ) {
-        proxy.shutdown().await;
-        ipc.shutdown().await;
+        stop_listeners(proxy, &mut compose, ipc).await;
         return Err(err);
     }
 
@@ -638,8 +685,7 @@ pub async fn run_supervised(
         None => Ok(()),
     };
     if let Err(err) = still_bound {
-        proxy.shutdown().await;
-        ipc.shutdown().await;
+        stop_listeners(proxy, &mut compose, ipc).await;
         return Err(err);
     }
 
@@ -654,6 +700,7 @@ pub async fn run_supervised(
     let program = prepared.program;
     let args = prepared.args;
     let cwd = spec.workspace.clone();
+    let env_clear = confinement.clears_env();
     let scrub_rules = vault.scrub_rules();
     let timeout = options.timeout;
 
@@ -664,12 +711,16 @@ pub async fn run_supervised(
         .as_ref()
         .map(|guard| GuardMonitor::start(guard.clone(), Arc::clone(&taint), &killer_slot))
         .transpose()?;
+    if let Some(session) = &mut compose {
+        session.about_to_start();
+    }
     let mut pty_task = tokio::task::spawn_blocking(move || {
         run_in_pty_internal(
             &program,
             &args,
             &env_set,
             &env_remove,
+            env_clear,
             &cwd,
             scrub_rules,
             |chunk| {
@@ -769,15 +820,29 @@ pub async fn run_supervised(
         report_launcher_warning(session_root);
     }
     drop(monitor);
-    proxy.shutdown().await;
-    let unfinished = ipc.shutdown().await;
+    let unfinished = stop_listeners(proxy, &mut compose, ipc).await;
     interrupt_audit?;
     let pty_res = match &hook_guard {
         Some(guard) => {
-            conclude_guarded_session(guard, &taint, &audit, &session_id, unfinished, pty_res)?
+            let mode = compose.as_ref().map(|_| COMPOSE_ENFORCEMENT);
+            conclude_guarded_session(
+                guard,
+                &taint,
+                &audit,
+                &session_id,
+                unfinished,
+                mode,
+                pty_res,
+            )?
         }
         None => pty_res,
     };
+    // How the box was used, for the record of the end, whatever that is.
+    let mut end_details = json!({});
+    if let Some(session) = &mut compose {
+        end_details["enforcement_mode"] = json!(COMPOSE_ENFORCEMENT);
+        end_details["compose"] = session.finish();
+    }
     if let Ok(ref res) = pty_res {
         if !res.redacted_secrets.is_empty() {
             crate::audit::append_shared(
@@ -793,6 +858,7 @@ pub async fn run_supervised(
                 },
             )?;
         }
+        end_details["exit_code"] = json!(res.exit_code);
         crate::audit::append_shared(
             &audit,
             AuditEvent {
@@ -801,17 +867,68 @@ pub async fn run_supervised(
                 event_type: "session_end".to_string(),
                 owasp_tag: OwaspTag::None,
                 decision: AuditDecision::Info,
-                details: json!({"exit_code": res.exit_code}),
+                details: end_details.clone(),
                 timestamp: None,
             },
         )?;
     }
 
     if let Err(err) = &pty_res {
-        record_failed_session_end(&audit, &session_id, err)?;
+        record_failed_session_end(&audit, &session_id, err, end_details)?;
     }
+    drop(compose);
     drop(session_guard);
     pty_res
+}
+
+/// How `session_start` and `session_end` name compose mode. Without it they name no mode.
+const COMPOSE_ENFORCEMENT: &str = "compose_bwrap";
+
+/// What the command's environment holds in every mode, except for what belongs to the supervisor's
+/// socket.
+fn command_env(
+    vault: &SecretVault,
+    proxy_url: &str,
+    ca_pem_path: &Path,
+    tmpdir: &Path,
+    home: &Path,
+) -> Vec<(String, String)> {
+    // 1. Opaque secret handles only (zero real secret bytes).
+    let mut env_set: Vec<(String, String)> = vault.child_env_handles().into_iter().collect();
+    // 2. Proxy routing variables.
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        env_set.push((var.to_string(), proxy_url.to_string()));
+    }
+    env_set.push(("NO_PROXY".to_string(), String::new()));
+    env_set.push(("no_proxy".to_string(), String::new()));
+    // 3. Ephemeral CA trust env vars (host trust store untouched).
+    for (k, v) in SessionCa::child_env_vars(ca_pem_path) {
+        env_set.push((k.to_string(), v));
+    }
+    // 4. Session paths and HOME.
+    env_set.push(("TMPDIR".to_string(), tmpdir.to_string_lossy().into_owned()));
+    env_set.push(("HOME".to_string(), home.to_string_lossy().into_owned()));
+    env_set
+}
+
+/// Close everything the command can talk to. Returns the number of supervisor connections that were
+/// cut off.
+async fn stop_listeners(
+    proxy: ProxyHandle,
+    compose: &mut Option<ComposeSession>,
+    ipc: IpcHandle,
+) -> usize {
+    proxy.shutdown().await;
+    if let Some(session) = compose {
+        session.close_doors().await;
+    }
+    ipc.shutdown().await
 }
 
 /// Whether `given` still leads to the audit log that is open, and nothing `writable` does.
@@ -844,7 +961,8 @@ fn stop_owned_child(killer_slot: &SharedChildKiller) {
 }
 
 /// Kill the command and everything still in its process group. A descendant that moved to a
-/// session of its own survives, with every gate and the proxy closed to it.
+/// session of its own survives, with every gate and the proxy closed to it. In compose mode the
+/// command is the outer bubblewrap, and then nothing survives: the kernel ends the whole box.
 fn stop_owned_process_group(killer_slot: &SharedChildKiller) {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
@@ -939,6 +1057,7 @@ fn conclude_guarded_session(
     audit: &Mutex<AuditLogger>,
     session_id: &str,
     unfinished: usize,
+    enforcement_mode: Option<&str>,
     result: Result<PtyRunResult>,
 ) -> Result<Result<PtyRunResult>> {
     // From here on no event can change what is about to be recorded.
@@ -960,6 +1079,31 @@ fn conclude_guarded_session(
         (None, false) => Some("a tool call or a supervisor connection has no recorded end"),
         (None, true) => None,
     };
+    let mut details = json!({
+        "target": guard.vendor(),
+        "launch": guard.launch().as_str(),
+        // Complete evidence about an unidentified program shows nothing about a vendor.
+        "qualification_eligible": closure.is_none()
+            && complete
+            && status.skill_commands == 0
+            && guard.launch() == HookLaunch::PinnedVendor,
+        "session_started": status.session_started,
+        "calls_completed": status.completed,
+        "calls_failed": status.failed,
+        "calls_interrupted": status.interrupted,
+        // Calls the vendor never reported as finished. Their taint stands.
+        "calls_without_completion": status.outstanding,
+        // Shell commands in the text of skills that ran. No vendor reports their end.
+        "skill_commands_admitted": status.skill_commands,
+        "connections_cut_off": unfinished,
+        "config_sha256": guard.manifest().config_sha256,
+        "taintlock_bin_sha256": guard.manifest().taintlock_bin_sha256,
+        "vendor_bin_sha256": guard.manifest().vendor_bin.as_ref().map(|bin| &bin.sha256),
+        "reason": reason,
+    });
+    if let Some(mode) = enforcement_mode {
+        details["enforcement_mode"] = json!(mode);
+    }
     let recorded = crate::audit::append_shared(
         audit,
         AuditEvent {
@@ -968,28 +1112,7 @@ fn conclude_guarded_session(
             event_type: event_type.to_string(),
             owasp_tag: OwaspTag::None,
             decision,
-            details: json!({
-                "target": guard.vendor(),
-                "launch": guard.launch().as_str(),
-                // Complete evidence about an unidentified program shows nothing about a vendor.
-                "qualification_eligible": closure.is_none()
-                    && complete
-                    && status.skill_commands == 0
-                    && guard.launch() == HookLaunch::PinnedVendor,
-                "session_started": status.session_started,
-                "calls_completed": status.completed,
-                "calls_failed": status.failed,
-                "calls_interrupted": status.interrupted,
-                // Calls the vendor never reported as finished. Their taint stands.
-                "calls_without_completion": status.outstanding,
-                // Shell commands in the text of skills that ran. No vendor reports their end.
-                "skill_commands_admitted": status.skill_commands,
-                "connections_cut_off": unfinished,
-                "config_sha256": guard.manifest().config_sha256,
-                "taintlock_bin_sha256": guard.manifest().taintlock_bin_sha256,
-                "vendor_bin_sha256": guard.manifest().vendor_bin.as_ref().map(|bin| &bin.sha256),
-                "reason": reason,
-            }),
+            details,
             timestamp: None,
         },
     );
@@ -1018,6 +1141,7 @@ fn record_failed_session_end(
     audit: &Mutex<AuditLogger>,
     session_id: &str,
     err: &TaintLockError,
+    mut details: Value,
 ) -> Result<()> {
     let outcome = match err {
         TaintLockError::ChildTimeout => "timed_out",
@@ -1026,6 +1150,7 @@ fn record_failed_session_end(
         TaintLockError::HookIncomplete { .. } => "hooks_incomplete",
         _ => "worker_error",
     };
+    details["outcome"] = json!(outcome);
     let mut guard = audit.lock().map_err(|_| terminal_audit_error())?;
     guard
         .append(AuditEvent {
@@ -1034,7 +1159,7 @@ fn record_failed_session_end(
             event_type: "session_end".to_string(),
             owasp_tag: OwaspTag::None,
             decision: AuditDecision::Info,
-            details: json!({"outcome": outcome}),
+            details,
             timestamp: None,
         })
         .map_err(|_| terminal_audit_error())?;
@@ -1150,9 +1275,13 @@ mod session_preflight_tests {
         let path = folder.path().join("audit");
         let audit = Mutex::new(AuditLogger::open(&path).unwrap());
         fs::remove_file(path).unwrap();
-        assert!(
-            record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout).is_err()
-        );
+        assert!(record_failed_session_end(
+            &audit,
+            "fixture",
+            &TaintLockError::ChildTimeout,
+            json!({})
+        )
+        .is_err());
     }
 
     #[test]
@@ -1188,7 +1317,12 @@ mod session_preflight_tests {
             change(&root);
             assert!(recheck_audit(&audit, &given, &[&ws]).is_err(), "{index}");
             // What changes later than this check is found by the next record.
-            let end = record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout);
+            let end = record_failed_session_end(
+                &audit,
+                "fixture",
+                &TaintLockError::ChildTimeout,
+                json!({}),
+            );
             assert!(end.is_err(), "{index}");
         }
     }
@@ -1206,6 +1340,7 @@ mod session_preflight_tests {
             &logger,
             "private-fictional-name",
             &TaintLockError::ChildTimeout,
+            json!({}),
         )
         .unwrap_err()
         .to_string();
