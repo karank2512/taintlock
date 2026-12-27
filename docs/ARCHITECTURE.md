@@ -220,8 +220,8 @@ server.
   more if root owns it.
 * The audit log must lie where the command cannot write, see below.
 * A self-test runs the registered handler in the same sandbox, against a temporary supervisor with
-  its own state and log: an acknowledged start, a denial, a mark, a completion, and a refusal when
-  the log is gone. The command starts only if all of them work.
+  its own state and log: an acknowledged start, a denial, a mark, a completion, for `claude` a
+  failure and a skill's shell command, and a refusal when the log is gone. The command starts only if all of them work.
 * An exit code of 0 is not a sign of success. `codex` exits 0 when a start hook fails before any
   model request. `run` fails if no start hook reported.
 
@@ -274,6 +274,16 @@ prompts and results are not sent or logged.
 * Every shell command counts as a read, because parsing commands for reads would miss some. With
   `--enable-shims`, a `git push` that the agent runs through its shell tool is therefore checked in
   a session that is already marked, even as the first call. Without shims nothing checks it.
+* Claude Code runs shell lines in the text of a skill or custom command (`` !`command` ``) itself.
+  It reports them as `PreSkillShellCommand`, never as a tool call and never at their end. With
+  `shell_network_write: deny` such a command is refused: exit code `2`, with a fixed reason on
+  standard error. With `prompt` it runs, counts as a read, is counted as `skill_commands_admitted`
+  when the session ends, and makes the session `qualification_eligible: false`.
+* `hook-config emit --deny-shell` also writes `disableSkillShellExecution: true`, with which Claude
+  Code replaces those lines with a placeholder. The setting's own description covers skills of the
+  user, the project and plugins. It does not name skills that come with the program or from an
+  administrator, so those are left to the hook. Both were tried with the installed client and a
+  scripted model, never in a session with a live one.
 * An MCP call needs both its server and its tool listed under `mcp_servers`. The server's
   `default_source` and `default_sink` admit nothing here. A name that fits two servers is denied.
   This is the same without `--require-hooks`.
@@ -313,9 +323,11 @@ list of calls is closed, and then the result is recorded:
 
 * `hook_tool_completed` and `hook_tool_failed` (failed or interrupted) repeat what the vendor
   reported. Neither says which bytes a tool returned or who received them.
-* Claude Code reports some failed tools through another hook event, `PostToolUseFailure`, which the
-  generated configuration does not register. The same goes for a call that the vendor's own
-  permission rules refuse after the hook. Such a session is incomplete.
+* Claude Code reports a tool that failed or was interrupted through a hook event of its own,
+  `PostToolUseFailure`. The generated Claude configuration registers it, and its error text is
+  neither sent to the supervisor nor logged. Codex has no such event.
+* A call that the vendor's own permission rules refuse after the hook may be reported by no event
+  at all. Such a session is incomplete.
 
 **When a session is invalidated.** All sinks and proxied requests are refused until the vendor's
 session start hook reports. The command is stopped, and the run fails, if that hook does not

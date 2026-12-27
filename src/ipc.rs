@@ -73,6 +73,9 @@ pub enum IpcOp {
     ObserveHookSessionStart(HookSessionStart),
     /// A tool is about to run. Taint is raised and recorded before the answer.
     ObserveHookRead(HookToolCall),
+    /// A shell command in the text of a skill is about to run. Handled like a read, except that
+    /// no event will say that it ended.
+    ObserveHookSkillShell(HookToolCall),
     /// A tool finished. Never lowers taint.
     ObserveHookPostTool(HookToolCall),
     /// Something arrived at a receiver. Decides it and uses up the admitted call it belongs to,
@@ -569,6 +572,9 @@ async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
         IpcOp::ObserveHookRead(call) => {
             observe_hook(state, move |hooks| hooks.pre_tool(&call)).await
         }
+        IpcOp::ObserveHookSkillShell(call) => {
+            observe_hook(state, move |hooks| hooks.pre_skill_shell(&call)).await
+        }
         IpcOp::ObserveHookPostTool(call) => {
             observe_hook(state, move |hooks| hooks.post_tool(&call)).await
         }
@@ -744,6 +750,7 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
         }
         IpcOp::ObserveHookSessionStart(_)
         | IpcOp::ObserveHookRead(_)
+        | IpcOp::ObserveHookSkillShell(_)
         | IpcOp::ObserveHookPostTool(_)
         | IpcOp::ConsumeHookAdmission(_) => IpcResponse::err(500, "hook event was not dispatched"),
         IpcOp::ClearTaint { admin_nonce } => {

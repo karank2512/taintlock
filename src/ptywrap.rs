@@ -836,6 +836,7 @@ fn conclude_guarded_session(
                 // Complete evidence about an unidentified program shows nothing about a vendor.
                 "qualification_eligible": closure.is_none()
                     && complete
+                    && status.skill_commands == 0
                     && guard.launch() == HookLaunch::PinnedVendor,
                 "session_started": status.session_started,
                 "calls_completed": status.completed,
@@ -843,6 +844,8 @@ fn conclude_guarded_session(
                 "calls_interrupted": status.interrupted,
                 // Calls the vendor never reported as finished. Their taint stands.
                 "calls_without_completion": status.outstanding,
+                // Shell commands in the text of skills that ran. No vendor reports their end.
+                "skill_commands_admitted": status.skill_commands,
                 "connections_cut_off": unfinished,
                 "config_sha256": guard.manifest().config_sha256,
                 "taintlock_bin_sha256": guard.manifest().taintlock_bin_sha256,

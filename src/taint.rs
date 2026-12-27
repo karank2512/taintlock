@@ -588,6 +588,11 @@ impl TaintEngine {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the policy refuses the shell to an agent. Its command is unknown, so all of them are.
+    pub(crate) fn denies_shell(&self) -> bool {
+        self.sink_policy.shell_network_write == TaintSinkAction::Deny
+    }
+
     pub(crate) fn mcp_servers(&self) -> &[McpServerConfig] {
         &self.mcp_servers
     }

@@ -79,14 +79,17 @@ pub enum HookStartSource {
 pub enum HookOp {
     ObserveHookSessionStart,
     ObserveHookRead,
+    ObserveHookSkillShell,
     ObserveHookPostTool,
 }
 
 impl HookOp {
+    /// The event an answer names. A failure ends a call too, so its answer names `PostToolUse`.
     pub fn event(self) -> HookEvent {
         match self {
             Self::ObserveHookSessionStart => HookEvent::SessionStart,
             Self::ObserveHookRead => HookEvent::PreToolUse,
+            Self::ObserveHookSkillShell => HookEvent::PreSkillShellCommand,
             Self::ObserveHookPostTool => HookEvent::PostToolUse,
         }
     }
@@ -273,6 +276,11 @@ const CODEX_READS: [&str; 4] = ["apply_patch", "spawn_agent", "read_file", "note
 const CLAUDE_SHELLS: [&str; 2] = ["Bash", "PowerShell"];
 const CODEX_SHELLS: [&str; 3] = ["Bash", "exec_command", "shell"];
 
+/// Whether `name` is one of the built-in shells of a vendor.
+pub fn is_shell(vendor: HookVendor, name: &str) -> bool {
+    native_read_surface(vendor, name) == Some(AuditSurface::Shell)
+}
+
 /// Whether `name` is a built-in tool that is always marked, and the surface it belongs to.
 pub fn native_read_surface(vendor: HookVendor, name: &str) -> Option<AuditSurface> {
     let (reads, shells): (&[&str], &[&str]) = match vendor {
@@ -423,6 +431,21 @@ fn mcp_action(
     }
 }
 
+/// A shell command in the text of a skill. Its command is not known here, so nothing in this
+/// describes one, and there is no payload to give a digest of.
+fn skill_shell_action(vendor: HookVendor, tool: &str) -> SinkAction {
+    let vendor = vendor.as_str();
+    SinkAction {
+        surface: AuditSurface::Shell,
+        kind: SinkKind::ShellNetworkWrite,
+        target: vendor.to_string(),
+        method: tool.to_string(),
+        path: format!("hook://{vendor}/skill/{tool}"),
+        summary: format!("{vendor} skill command in '{tool}'"),
+        payload_sha256: None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Call ledger
 // ---------------------------------------------------------------------------------------------
@@ -442,6 +465,9 @@ fn key_of(call: &HookToolCall) -> CallKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallState {
     Outstanding,
+    /// Admitted, and the vendor has no event for its end. So none is missing, and one that comes
+    /// anyway belongs to nothing.
+    Endless,
     Ended(HookOutcome),
     Denied,
 }
@@ -454,6 +480,8 @@ struct Call {
     remote_target: bool,
     /// Only announced before a call, so a completion cannot be compared with it.
     review_only: bool,
+    /// Announced as a command in the text of a skill, not as a tool call.
+    skill: bool,
     event_ref: String,
     untrusted: bool,
     /// What the call sends out, including any bound payload digest. Only a sink has one.
@@ -496,6 +524,8 @@ pub struct HookStatus {
     /// Calls the vendor reported as failed or interrupted. They are accounted for too.
     pub failed: usize,
     pub interrupted: usize,
+    /// Admitted skill commands. Whether they ended, and how, is not reported by any vendor.
+    pub skill_commands: usize,
 }
 
 impl HookLedger {
@@ -513,8 +543,10 @@ impl HookLedger {
     }
 
     fn insert(&mut self, key: CallKey, call: Call) {
-        if call.state == CallState::Outstanding {
-            self.status.outstanding += 1;
+        match call.state {
+            CallState::Outstanding => self.status.outstanding += 1,
+            CallState::Endless => self.status.skill_commands += 1,
+            CallState::Ended(_) | CallState::Denied => {}
         }
         self.calls.insert(key, call);
     }
@@ -709,7 +741,7 @@ impl<'a> HookObserver<'a> {
     /// Wait for the turn of this event. Whatever invalidated the session in the meantime counts.
     fn ledger(&self) -> HookResult<MutexGuard<'a, HookLedger>> {
         #[cfg(test)]
-        tests::reached(tests::Point::BeforeLedger);
+        tests::reached(tests::Point::Ledger);
         let ledger = self.engine.hook_ledger();
         if ledger.sealed {
             return Err(refuse(409, "session has ended"));
@@ -729,13 +761,11 @@ impl<'a> HookObserver<'a> {
         decision: HookDecision,
     ) -> HookResult<HookAck> {
         #[cfg(test)]
-        tests::reached(tests::Point::BeforeAck);
+        tests::reached(tests::Point::Ack);
         let (taint_state_seq, untrusted_read) = self.engine.admission().map_err(closed)?;
-        if op == HookOp::ObserveHookRead && read_marked && !untrusted_read {
-            return Err(refuse(
-                409,
-                "taint was cleared after this call was admitted",
-            ));
+        let announced = matches!(op, HookOp::ObserveHookRead | HookOp::ObserveHookSkillShell);
+        if announced && read_marked && !untrusted_read {
+            return Err(refuse(409, CLEARED));
         }
         Ok(HookAck {
             request_id: request_id.to_string(),
@@ -837,8 +867,21 @@ impl<'a> HookObserver<'a> {
 
     /// Runs before the tool. The mark comes first, then the records, then the answer.
     pub fn pre_tool(&self, call: &HookToolCall) -> HookResult<HookAck> {
+        self.announce(call, HookOp::ObserveHookRead)
+    }
+
+    /// Runs before a shell command in the text of a skill. The vendor reports such a command
+    /// neither as a tool call nor at its end.
+    pub fn pre_skill_shell(&self, call: &HookToolCall) -> HookResult<HookAck> {
+        if call.vendor != HookVendor::Claude || !is_shell(call.vendor, &call.tool_name) {
+            return Err(refuse(400, "malformed skill command"));
+        }
+        self.announce(call, HookOp::ObserveHookSkillShell)
+    }
+
+    fn announce(&self, call: &HookToolCall, op: HookOp) -> HookResult<HookAck> {
         self.check_call(call, false)?;
-        let op = HookOp::ObserveHookRead;
+        let skill = op == HookOp::ObserveHookSkillShell;
         let mut ledger = self.ledger()?;
         if ledger.required.is_some_and(|v| v != call.vendor) {
             return Err(refuse(403, "unexpected hook vendor"));
@@ -857,7 +900,9 @@ impl<'a> HookObserver<'a> {
         }
         let known = ledger.calls.get(&key).cloned();
         if let Some(known) = &known {
-            let same = known.shares_identity(call) && known.review_only == call.review_only;
+            let same = known.shares_identity(call)
+                && known.review_only == call.review_only
+                && known.skill == skill;
             if !same || matches!(known.state, CallState::Ended(_)) {
                 return Err(self.conflict(known, call));
             }
@@ -876,8 +921,17 @@ impl<'a> HookObserver<'a> {
             return Err(refuse(429, "too many tool calls in this session"));
         }
 
-        let class = classify(self.engine, call.vendor, &call.tool_name);
-        let identity = format!("{}/{}", call.vendor.as_str(), call.tool_name);
+        let mut class = classify(self.engine, call.vendor, &call.tool_name);
+        // Only `deny` decides a shell here: under `prompt` the shims ask about the programs they
+        // cover.
+        if let Some(class) = class
+            .as_mut()
+            .filter(|_| skill && self.engine.denies_shell())
+        {
+            class.sink = Some(SinkKind::ShellNetworkWrite);
+        }
+        let origin = if skill { "/skill" } else { "" };
+        let identity = format!("{}{origin}/{}", call.vendor.as_str(), call.tool_name);
         let marked = class.as_ref().filter(|c| c.untrusted).map(|c| {
             self.engine
                 .mark_untrusted_read(c.surface, identity.as_str())
@@ -899,13 +953,11 @@ impl<'a> HookObserver<'a> {
             class.as_ref().and_then(|c| c.denied)
         };
         let action = class.as_ref().and_then(|c| {
-            let (server, tool) = c.mcp.as_ref()?;
-            Some(mcp_action(
-                server,
-                tool,
-                c.sink?,
-                call.payload_sha256.clone(),
-            ))
+            let kind = c.sink?;
+            Some(match &c.mcp {
+                Some((server, tool)) => mcp_action(server, tool, kind, call.payload_sha256.clone()),
+                None => skill_shell_action(call.vendor, &call.tool_name),
+            })
         });
         if let Some(class) = &class {
             record_intent(&mut log, call, class, &identity, &event_ref, seq, marked)?;
@@ -955,15 +1007,16 @@ impl<'a> HookObserver<'a> {
                     payload_sha256: call.payload_sha256.clone(),
                     remote_target: call.remote_target,
                     review_only: call.review_only,
+                    skill,
                     event_ref,
                     untrusted: marked.is_some(),
                     action,
                     revision: seq,
                     consumed: false,
-                    state: if admitted {
-                        CallState::Outstanding
-                    } else {
-                        CallState::Denied
+                    state: match (admitted, skill) {
+                        (true, false) => CallState::Outstanding,
+                        (true, true) => CallState::Endless,
+                        (false, _) => CallState::Denied,
                     },
                 },
             );
@@ -1023,6 +1076,7 @@ impl<'a> HookObserver<'a> {
                     payload_sha256: call.payload_sha256.clone(),
                     remote_target: call.remote_target,
                     review_only: call.review_only,
+                    skill: false,
                     event_ref,
                     untrusted: true,
                     action: None,
@@ -1035,16 +1089,22 @@ impl<'a> HookObserver<'a> {
         refuse(409, CONTRADICTION)
     }
 
-    /// Decide an MCP write or exec from the current state, and return the revision of that state.
-    /// Nobody can be asked within a hook's deadline, so `prompt` refuses here too.
+    /// Decide a sink from the current state, and return the revision of that state. Nobody can be
+    /// asked within a hook's deadline, so `prompt` refuses here too. A shell is never allowed: its
+    /// own mark refuses it, and if that mark is gone by now, this does.
     fn decide_sink(
         &self,
         log: &mut Recorder<'_>,
         action: &SinkAction,
         event_ref: &str,
     ) -> HookResult<(Option<&'static str>, u64)> {
+        #[cfg(test)]
+        tests::reached(tests::Point::Decision);
         let (record, evaluation) = self.engine.evaluate_sink_recorded(action);
         let (event, decision, sha, reason, denied) = match evaluation {
+            SinkEvaluation::Allow { .. } if action.kind == SinkKind::ShellNetworkWrite => {
+                return Ok((Some(UNMARKED_SHELL), record.taint_state_seq));
+            }
             SinkEvaluation::Allow { action_sha256 } => (
                 "taint_sink_allowed",
                 AuditDecision::Allow,
@@ -1068,7 +1128,7 @@ impl<'a> HookObserver<'a> {
             ),
         };
         log.append(
-            AuditSurface::Mcp,
+            action.surface,
             event,
             decision,
             record.annotate(json!({
@@ -1163,7 +1223,7 @@ impl<'a> HookObserver<'a> {
             return Err(refuse(403, GATED));
         }
         #[cfg(test)]
-        tests::reached(tests::Point::BeforeAck);
+        tests::reached(tests::Point::Ack);
         // Writing the record took time. A mark from another channel may have come in meanwhile.
         match self.engine.admission().map_err(closed)? {
             (revision, false) if revision == ask.expected_revision => Ok(revision),
@@ -1201,7 +1261,8 @@ impl<'a> HookObserver<'a> {
         let known = ledger
             .calls
             .get(&key)
-            .filter(|known| known.shares_identity(call) && known.state != CallState::Denied)
+            .filter(|known| known.shares_identity(call))
+            .filter(|known| !matches!(known.state, CallState::Denied | CallState::Endless))
             .filter(|_| !contradicts(self.engine, call));
         let Some(known) = known.cloned() else {
             return Err(self.orphan(call));
@@ -1300,6 +1361,8 @@ impl<'a> HookObserver<'a> {
 
 const GATED: &str = "sink is gated";
 const CHANGED: &str = "the taint revision changed";
+const CLEARED: &str = "taint was cleared after this call was admitted";
+const UNMARKED_SHELL: &str = "taint was cleared before this shell call was decided";
 
 /// Log the intent to read and, when it raised taint, the mark. The observation comes first, as on
 /// every other channel, so that a replay can link the mark to it.
@@ -1365,17 +1428,18 @@ fn record_intent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMode, Config};
+    use crate::config::{AuthMode, Config, TaintSinkAction};
     use std::cell::RefCell;
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    /// Places where a test can hold one thread to put another event exactly there.
+    /// Steps before which a test can hold one thread to put another event exactly there.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum Point {
-        BeforeLedger,
-        BeforeAck,
+        Ledger,
+        Decision,
+        Ack,
     }
 
     type Pause = (Point, Box<dyn FnOnce()>);
@@ -1481,6 +1545,7 @@ mod tests {
                     payload_sha256: None,
                     remote_target: false,
                     review_only: false,
+                    skill: false,
                     event_ref: "hook_fixture".into(),
                     untrusted: true,
                     action: None,
@@ -1635,7 +1700,7 @@ mod tests {
                 let waiting = std::sync::Arc::clone(&meet);
                 let hooks = f.hooks();
                 let pre = scope.spawn(move || {
-                    pause_at(Point::BeforeLedger, move || {
+                    pause_at(Point::Ledger, move || {
                         waiting.wait();
                         waiting.wait();
                     });
@@ -1657,7 +1722,7 @@ mod tests {
     fn a_session_invalidated_while_an_event_is_handled_admits_nothing() {
         let f = std::sync::Arc::new(Fixture::new());
         let other = std::sync::Arc::clone(&f);
-        pause_at(Point::BeforeAck, move || {
+        pause_at(Point::Ack, move || {
             other.engine.close_gates(GateClosure::HookConfigChanged);
         });
         let refused = f.hooks().pre_tool(&call("a")).unwrap_err();
@@ -1665,10 +1730,125 @@ mod tests {
         assert_eq!(f.engine.hook_status().outstanding, 0);
     }
 
+    /// A session whose policy denies the shell.
+    fn strict() -> Fixture {
+        let mut f = Fixture::new();
+        let yaml = Config::starter_yaml(AuthMode::ApiKey);
+        let mut cfg = Config::from_yaml_str(&yaml).unwrap();
+        cfg.taint.on_untrusted_read.shell_network_write = TaintSinkAction::Deny;
+        f.engine = TaintEngine::new(&cfg).unwrap();
+        f
+    }
+
+    fn shell(id: &str, tool: &str) -> HookToolCall {
+        HookToolCall {
+            tool_name: tool.into(),
+            ..call(id)
+        }
+    }
+
+    #[test]
+    fn a_denied_skill_command_is_refused_once_and_owes_no_end() {
+        for tool in CLAUDE_SHELLS {
+            let f = strict();
+            let refused = f.hooks().pre_skill_shell(&shell("a", tool)).unwrap();
+            assert_eq!(refused.decision, HookDecision::Deny);
+            assert!(refused.untrusted_read && refused.read_marked);
+            let log = f.log();
+            assert_eq!(log.lines().count(), 3, "{log}");
+            assert_eq!(log.matches("taint_sink_denied").count(), 1, "{log}");
+            assert!(
+                log.contains(&format!("\"path\":\"hook://claude/skill/{tool}\"")),
+                "{log}"
+            );
+            assert_eq!(f.engine.hook_status(), HookStatus::default());
+
+            let again = f.hooks().pre_skill_shell(&shell("a", tool)).unwrap();
+            assert_eq!(again.decision, HookDecision::Deny);
+            assert_eq!(again.event_ref, refused.event_ref);
+            assert_eq!(f.log(), log, "a repeated event is not recorded again");
+
+            let ran = HookToolCall {
+                outcome: Some(HookOutcome::Completed),
+                ..shell("a", tool)
+            };
+            f.hooks().post_tool(&ran).unwrap_err();
+            assert_eq!(f.engine.gate_closure(), Some(GateClosure::OrphanCompletion));
+        }
+    }
+
+    /// Without `deny` the command runs and counts as a read. Nothing will report its end, so none
+    /// is waited for, and one that comes anyway is not taken for it.
+    #[test]
+    fn an_admitted_skill_command_is_marked_and_expects_no_end() {
+        let f = Fixture::new();
+        let first = f.hooks().pre_skill_shell(&shell("a", "Bash")).unwrap();
+        assert_eq!(first.decision, HookDecision::Allow);
+        assert!(first.untrusted_read && first.read_marked);
+        let again = f.hooks().pre_skill_shell(&shell("a", "Bash")).unwrap();
+        assert_eq!(again.event_ref, first.event_ref);
+        let status = f.engine.hook_status();
+        assert_eq!((status.outstanding, status.skill_commands), (0, 1));
+        assert!(f
+            .log()
+            .contains("\"source_identity\":\"claude/skill/Bash\""));
+
+        // The same id cannot also be a tool call.
+        let reused = f.hooks().pre_tool(&shell("a", "Bash")).unwrap_err();
+        assert_eq!(reused.reason, "tool call id was reused");
+        let ran = HookToolCall {
+            outcome: Some(HookOutcome::Completed),
+            ..shell("a", "Bash")
+        };
+        f.hooks().post_tool(&ran).unwrap_err();
+        assert_eq!(f.engine.gate_closure(), Some(GateClosure::OrphanCompletion));
+    }
+
+    #[test]
+    fn only_a_shell_of_claude_can_be_a_skill_command() {
+        for f in [Fixture::new(), strict()] {
+            let foreign = HookToolCall {
+                vendor: HookVendor::Codex,
+                ..shell("a", "Bash")
+            };
+            for wrong in [foreign, shell("a", "Read"), shell("a", "bash")] {
+                let refused = f.hooks().pre_skill_shell(&wrong).unwrap_err();
+                assert_eq!(refused.reason, "malformed skill command");
+            }
+            assert_eq!(f.log(), "");
+        }
+    }
+
+    /// The state changes between the mark of a shell call and the decision about it.
+    #[test]
+    fn a_denied_skill_command_is_never_allowed_whatever_changes_meanwhile() {
+        type Change = fn(&TaintEngine);
+        let clear: Change = |engine| {
+            engine.clear_taint_supervisor_internal();
+        };
+        let close: Change = |engine| engine.close_gates(GateClosure::HookConfigChanged);
+        for (point, change, status, event) in [
+            (Point::Decision, clear, 409, DENIED_EVENT),
+            (Point::Ack, clear, 409, "taint_sink_denied"),
+            (Point::Decision, close, 409, "taint_sink_denied"),
+            (Point::Ack, close, 409, "taint_sink_denied"),
+        ] {
+            let f = std::sync::Arc::new(strict());
+            let other = std::sync::Arc::clone(&f);
+            pause_at(point, move || change(&other.engine));
+            let refused = f.hooks().pre_skill_shell(&shell("a", "Bash")).unwrap_err();
+            assert_eq!(refused.status, status);
+            let log = f.log();
+            assert_eq!(log.matches(event).count(), 1, "{log}");
+            assert!(!log.contains("taint_sink_allowed"), "{log}");
+            assert_eq!(log.lines().count(), 3, "{log}");
+        }
+    }
+
     #[test]
     fn a_receipt_after_the_deadline_never_opens_the_gates() {
         // Nothing polls here. The receipt is late when it arrives, or becomes late while it waits.
-        for point in [None, Some(Point::BeforeLedger)] {
+        for point in [None, Some(Point::Ledger)] {
             let f = Fixture::new();
             f.engine.require_hooks(HookVendor::Claude);
             f.engine
@@ -1755,7 +1935,7 @@ mod tests {
         let (f, ask) = admitted_publish();
         let f = std::sync::Arc::new(f);
         let other = std::sync::Arc::clone(&f);
-        pause_at(Point::BeforeAck, move || {
+        pause_at(Point::Ack, move || {
             other.engine.mark_untrusted_read(AuditSurface::Http, "x");
         });
         let reply = f.hooks().consume_admission(&ask);

@@ -268,6 +268,10 @@ pub enum HookConfigSubcommand {
         /// unless --hook-arbitrary-command is given.
         #[arg(long)]
         vendor_bin: Option<PathBuf>,
+        /// Also turn off shell commands in the text of skills. Claude Code only, and meant for a
+        /// policy with `shell_network_write: deny`.
+        #[arg(long)]
+        deny_shell: bool,
     },
     /// Check the files named in a manifest and the settings around a workspace.
     Verify {
@@ -877,6 +881,7 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
             taintlock_bin,
             install_path,
             vendor_bin,
+            deny_shell,
         } => {
             let bin = match taintlock_bin {
                 Some(path) => path,
@@ -888,6 +893,7 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
                 &output_dir,
                 install_path.as_deref(),
                 vendor_bin.as_deref(),
+                deny_shell,
             )?;
             println!(
                 "wrote {} hook configuration for {}\nconfig_sha256: {}\nmanifest: {}",

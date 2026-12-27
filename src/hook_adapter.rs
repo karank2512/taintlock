@@ -2,9 +2,10 @@
 //!
 //! It checks one JSON object on stdin, sends the supervisor only identifiers and the tool name,
 //! and lets the call continue only after a matching acknowledgement. Success is exit 0 with empty
-//! stdout, which leaves the vendor's own permission rules in force. A policy refusal is exit 0
-//! with one fixed JSON object. Everything else is exit 2 with a fixed reason on stderr and empty
-//! stdout. It never opens a file named in an event and never repeats any part of its input.
+//! stdout, which leaves the vendor's own permission rules in force. A policy refusal of a tool is
+//! exit 0 with one fixed JSON object. Everything else is exit 2 with a fixed reason on stderr and
+//! empty stdout. That includes the refusal of a skill's shell command, whose event is documented to
+//! stop the command on exit 2. It never opens a file named in an event and never repeats any part of its input.
 //!
 //! The vendor decides whether to run this at all. If a hook is not registered, disabled, or not
 //! offered for a tool, nothing here can notice.
@@ -24,9 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    is_event_ref, is_server_name, is_tool_name, is_wire_id, names_server, native_read_surface,
-    HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart, HookToolCall,
-    HookVendor, REQUEST_ID_BYTES,
+    is_event_ref, is_server_name, is_shell, is_tool_name, is_wire_id, names_server,
+    native_read_surface, HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart,
+    HookToolCall, HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
     IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
@@ -50,6 +51,10 @@ pub const MAX_PRE_BYTES: usize = 1024 * 1024;
 pub const MAX_POST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 64;
 
+/// What the agent is told when the policy refuses its shell. It says why, so that nobody takes the
+/// refusal for a fault that another attempt or another shell could get around.
+pub const SHELL_DENIED: &str = "TaintLock policy disables every shell call in this session (shell_network_write: deny); do not retry it or use another shell";
+
 /// The only text ever written to stdout.
 pub(crate) const DENY_OUTPUT: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
 
@@ -61,23 +66,44 @@ pub enum HookEvent {
     PreToolUse,
     #[value(name = "PostToolUse")]
     PostToolUse,
+    /// The end of a tool that failed or was interrupted. Only Claude Code has it.
+    #[value(name = "PostToolUseFailure")]
+    PostToolUseFailure,
+    /// A shell line in the text of a skill or custom command is about to run. No `PreToolUse` and
+    /// no end is reported for it. Only Claude Code has it.
+    #[value(name = "PreSkillShellCommand")]
+    PreSkillShellCommand,
 }
 
 impl HookEvent {
-    pub const ALL: [Self; 3] = [Self::SessionStart, Self::PreToolUse, Self::PostToolUse];
+    /// The events that are registered with `vendor`. No other event of it has a contract.
+    pub fn of(vendor: HookVendor) -> &'static [Self] {
+        match vendor {
+            HookVendor::Claude => &[
+                Self::SessionStart,
+                Self::PreToolUse,
+                Self::PostToolUse,
+                Self::PostToolUseFailure,
+                Self::PreSkillShellCommand,
+            ],
+            HookVendor::Codex => &[Self::SessionStart, Self::PreToolUse, Self::PostToolUse],
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SessionStart => "SessionStart",
             Self::PreToolUse => "PreToolUse",
             Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::PreSkillShellCommand => "PreSkillShellCommand",
         }
     }
 
     fn max_bytes(self) -> usize {
         match self {
-            Self::SessionStart | Self::PreToolUse => MAX_PRE_BYTES,
-            Self::PostToolUse => MAX_POST_BYTES,
+            Self::SessionStart | Self::PreToolUse | Self::PreSkillShellCommand => MAX_PRE_BYTES,
+            Self::PostToolUse | Self::PostToolUseFailure => MAX_POST_BYTES,
         }
     }
 }
@@ -134,6 +160,14 @@ impl Fault {
             Self::Internal => "TaintLock hook blocked: internal adapter error",
         }
     }
+}
+
+/// How a refusal by the policy is told to the vendor. The adapter derives it from the event it
+/// handles, never from text it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Denial {
+    Tool,
+    SkillShell,
 }
 
 type Checked<T> = std::result::Result<T, Fault>;
@@ -205,8 +239,12 @@ pub fn run(args: &HookAdapterArgs) -> u8 {
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(Fault::Internal),
     };
     match outcome {
-        Ok(HookDecision::Allow) => 0,
-        Ok(HookDecision::Deny) => {
+        Ok(None) => 0,
+        Ok(Some(Denial::SkillShell)) => {
+            let _ = writeln!(io::stderr(), "{SHELL_DENIED}");
+            EXIT_BLOCK
+        }
+        Ok(Some(Denial::Tool)) => {
             let mut stdout = io::stdout().lock();
             match writeln!(stdout, "{DENY_OUTPUT}").and_then(|()| stdout.flush()) {
                 Ok(()) => 0,
@@ -217,14 +255,19 @@ pub fn run(args: &HookAdapterArgs) -> u8 {
     }
 }
 
-fn exchange(vendor: HookVendor, event: HookEvent) -> Checked<HookDecision> {
+/// Report one event. `None` lets the call continue.
+fn exchange(vendor: HookVendor, event: HookEvent) -> Checked<Option<Denial>> {
     let input = read_bounded(io::stdin().lock(), event.max_bytes())?;
     let session = SessionEnv::load()?;
     let request_id = mint_random_hex_token(REQUEST_ID_BYTES).map_err(|_| Fault::Internal)?;
     let op = parse_event(vendor, event, &input, &session.id, &request_id)?;
     let ack = session.send(&op)?;
     verify_ack(&op, &ack, &session.id, &request_id)?;
-    Ok(ack.decision)
+    Ok(match (ack.decision, event) {
+        (HookDecision::Allow, _) => None,
+        (HookDecision::Deny, HookEvent::PreSkillShellCommand) => Some(Denial::SkillShell),
+        (HookDecision::Deny, _) => Some(Denial::Tool),
+    })
 }
 
 fn read_bounded(reader: impl Read, limit: usize) -> Checked<Vec<u8>> {
@@ -326,6 +369,11 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
                     && (ack.untrusted_read || !ack.read_marked),
             )
         }
+        // Always the built-in shell, so it is always marked.
+        IpcOp::ObserveHookSkillShell(call) => (
+            HookOp::ObserveHookSkillShell,
+            native(call) && ack.read_marked && ack.untrusted_read,
+        ),
         IpcOp::ObserveHookPostTool(call) => (
             HookOp::ObserveHookPostTool,
             // Only a call that is about to run can be denied.
@@ -364,6 +412,7 @@ enum Kind {
     ClaudeMode,
     CodexMode,
     StartSource,
+    SkillInvoker,
     Bool,
     Number,
     Object,
@@ -432,6 +481,19 @@ const CLAUDE_POST: &[Field] = &[
     must("tool_response", Kind::Any),
     may("duration_ms", Kind::Number),
 ];
+/// `error` can quote what the tool read or printed. It has to be there, and is not looked at.
+const CLAUDE_FAILURE: &[Field] = &[
+    must("error", Kind::Text),
+    may("is_interrupt", Kind::Bool),
+    may("duration_ms", Kind::Number),
+];
+
+/// Which skill the command stands in. It is checked and not sent on.
+const CLAUDE_SKILL: &[Field] = &[
+    must("command_name", Kind::Text),
+    must("command_source", Kind::Text),
+    must("invoked_by", Kind::SkillInvoker),
+];
 
 const CODEX_COMMON: &[Field] = &[
     must("session_id", Kind::Id),
@@ -457,16 +519,22 @@ const CODEX_TOOL: &[Field] = &[
 const CODEX_PRE: &[Field] = &[may("review_only", Kind::Bool)];
 const CODEX_POST: &[Field] = &[must("tool_response", Kind::Any)];
 
-fn contract(vendor: HookVendor, event: HookEvent) -> [&'static [Field]; 3] {
-    use HookEvent::{PostToolUse, PreToolUse, SessionStart};
-    match (vendor, event) {
+/// The fields of `event`, or `None` if `vendor` does not have it.
+fn contract(vendor: HookVendor, event: HookEvent) -> Option<[&'static [Field]; 3]> {
+    use HookEvent::{
+        PostToolUse, PostToolUseFailure, PreSkillShellCommand, PreToolUse, SessionStart,
+    };
+    Some(match (vendor, event) {
         (HookVendor::Claude, SessionStart) => [CLAUDE_COMMON, CLAUDE_START, &[]],
         (HookVendor::Claude, PreToolUse) => [CLAUDE_COMMON, CLAUDE_TOOL, &[]],
         (HookVendor::Claude, PostToolUse) => [CLAUDE_COMMON, CLAUDE_TOOL, CLAUDE_POST],
+        (HookVendor::Claude, PostToolUseFailure) => [CLAUDE_COMMON, CLAUDE_TOOL, CLAUDE_FAILURE],
+        (HookVendor::Claude, PreSkillShellCommand) => [CLAUDE_COMMON, CLAUDE_TOOL, CLAUDE_SKILL],
         (HookVendor::Codex, SessionStart) => [CODEX_COMMON, CODEX_START, &[]],
         (HookVendor::Codex, PreToolUse) => [CODEX_COMMON, CODEX_TOOL, CODEX_PRE],
         (HookVendor::Codex, PostToolUse) => [CODEX_COMMON, CODEX_TOOL, CODEX_POST],
-    }
+        (HookVendor::Codex, PostToolUseFailure | PreSkillShellCommand) => return None,
+    })
 }
 
 /// String arguments a built-in tool cannot work without. The second list must be absolute paths.
@@ -511,6 +579,7 @@ fn matches_kind(kind: Kind, value: &Value) -> bool {
             "bypassPermissions",
         ]),
         Kind::StartSource => one_of(&["startup", "resume", "clear", "compact", "fork"]),
+        Kind::SkillInvoker => one_of(&["user", "claude", "other"]),
         Kind::Bool => value.is_boolean(),
         Kind::Number => value.is_number(),
         Kind::Object => value.is_object(),
@@ -534,7 +603,7 @@ pub fn parse_event(
     request_id: &str,
 ) -> Checked<IpcOp> {
     let object = parse_strict_object(input).map_err(|_| Fault::Json)?;
-    let fields = contract(vendor, event);
+    let fields = contract(vendor, event).ok_or(Fault::Contract)?;
     let known = || fields.iter().flat_map(|group| group.iter());
     if known().any(|f| f.required && !object.contains_key(f.name)) {
         return Err(Fault::Contract);
@@ -569,6 +638,9 @@ pub fn parse_event(
     }
 
     let tool_name = needed("tool_name")?;
+    if event == HookEvent::PreSkillShellCommand && !is_shell(vendor, &tool_name) {
+        return Err(Fault::Contract);
+    }
     let argument = |name: &str| object["tool_input"].get(name).and_then(Value::as_str);
     let (texts, paths) = tool_arguments(vendor, &tool_name);
     if !texts.iter().all(|name| argument(name).is_some())
@@ -591,10 +663,16 @@ pub fn parse_event(
         mcp_server: object.get("mcp_server").map(server_identity).transpose()?,
         remote_target: flag("tool_target_is_remote"),
         review_only: flag("review_only"),
-        outcome: object.get("tool_response").map(reported_outcome),
+        outcome: match event {
+            HookEvent::PostToolUseFailure if flag("is_interrupt") => Some(HookOutcome::Interrupted),
+            HookEvent::PostToolUseFailure => Some(HookOutcome::Failed),
+            _ => object.get("tool_response").map(reported_outcome),
+        },
     };
+    // Both ways a call can end are one operation for the supervisor, told apart by the outcome.
     Ok(match event {
-        HookEvent::PostToolUse => IpcOp::ObserveHookPostTool(call),
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => IpcOp::ObserveHookPostTool(call),
+        HookEvent::PreSkillShellCommand => IpcOp::ObserveHookSkillShell(call),
         _ => IpcOp::ObserveHookRead(call),
     })
 }
@@ -741,7 +819,8 @@ impl<'de> Visitor<'de> for StrictValue {
 #[cfg(test)]
 fn duplicate_field(vendor: HookVendor, event: HookEvent) -> Option<&'static str> {
     let mut seen = std::collections::BTreeSet::new();
-    contract(vendor, event)
+    let fields = contract(vendor, event).expect("a registered event has a contract");
+    fields
         .iter()
         .flat_map(|group| group.iter())
         .find(|f| !seen.insert(f.name))
@@ -768,8 +847,8 @@ mod tests {
     #[test]
     fn contracts_name_each_field_once() {
         for vendor in [HookVendor::Claude, HookVendor::Codex] {
-            for event in HookEvent::ALL {
-                assert_eq!(duplicate_field(vendor, event), None);
+            for event in HookEvent::of(vendor) {
+                assert_eq!(duplicate_field(vendor, *event), None);
             }
         }
     }
@@ -919,6 +998,69 @@ mod tests {
                 assert_eq!(got.unwrap_err(), Fault::Contract, "{source} {value}");
             }
         }
+    }
+
+    #[test]
+    fn a_claude_failure_says_how_the_call_ended_and_never_why() {
+        let marker = "TL_FAKE_ONLY_ERROR";
+        let failure = |extra: Value| {
+            let mut event = claude_pre("Bash", json!({"command": marker}));
+            event["hook_event_name"] = json!("PostToolUseFailure");
+            event["error"] = json!(format!("Exit code 1\n{marker}"));
+            let fields = extra.as_object().unwrap().clone();
+            event.as_object_mut().unwrap().extend(fields);
+            event
+        };
+        let parsed =
+            |event: &Value| parse(HookVendor::Claude, HookEvent::PostToolUseFailure, event);
+        for (extra, outcome) in [
+            (json!({}), HookOutcome::Failed),
+            (json!({"is_interrupt": false}), HookOutcome::Failed),
+            (json!({"duration_ms": 12}), HookOutcome::Failed),
+            (json!({"is_interrupt": true}), HookOutcome::Interrupted),
+        ] {
+            let op = parsed(&failure(extra)).unwrap();
+            let sent = serde_json::to_string(&op).unwrap();
+            assert!(
+                !sent.contains(marker) && !sent.contains("Exit code"),
+                "{sent}"
+            );
+            let IpcOp::ObserveHookPostTool(call) = op else {
+                panic!("expected the end of a call");
+            };
+            assert_eq!(call.outcome, Some(outcome));
+        }
+
+        let mut unexplained = failure(json!({}));
+        unexplained.as_object_mut().unwrap().remove("error");
+        assert_eq!(parsed(&unexplained).unwrap_err(), Fault::Contract);
+        for extra in [
+            json!({"error": null}),
+            json!({"error": {"text": marker}}),
+            json!({"is_interrupt": "true"}),
+            json!({"is_interrupt": null}),
+            json!({"duration_ms": "12"}),
+            // The other event carries the result.
+            json!({"tool_response": "done"}),
+            json!({"hook_event_name": "PostToolUse"}),
+            json!({"surprise": 1}),
+        ] {
+            let got = parsed(&failure(extra.clone()));
+            assert_eq!(got.unwrap_err(), Fault::Contract, "{extra}");
+        }
+    }
+
+    #[test]
+    fn codex_has_no_failure_event() {
+        assert!(!HookEvent::of(HookVendor::Codex).contains(&HookEvent::PostToolUseFailure));
+        let event = json!({
+            "session_id": "vendor-1", "transcript_path": null, "cwd": "/fixture",
+            "hook_event_name": "PostToolUseFailure", "model": "fixture",
+            "permission_mode": "default", "turn_id": "turn-1", "tool_name": "Bash",
+            "tool_use_id": "call_1", "tool_input": {"command": "true"}, "error": "x",
+        });
+        let got = parse(HookVendor::Codex, HookEvent::PostToolUseFailure, &event);
+        assert_eq!(got.unwrap_err(), Fault::Contract);
     }
 
     #[test]

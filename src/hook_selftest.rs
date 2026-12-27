@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::audit::AuditLogger;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
-use crate::hook_adapter::{HookEvent, DENY_OUTPUT, EXIT_BLOCK};
+use crate::hook_adapter::{HookEvent, DENY_OUTPUT, EXIT_BLOCK, SHELL_DENIED};
 use crate::hook_guard::{handler_command, HookGuard};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcServer, SESSION_ID_ENV};
@@ -169,12 +169,41 @@ impl Steps {
             "a completion was not linked to its call",
         )?;
 
+        if HookEvent::of(self.vendor).contains(&HookEvent::PostToolUseFailure) {
+            let announced = self.handle(HookEvent::PreToolUse, read("self-test-3"))?;
+            let mut ended = read("self-test-3");
+            ended["error"] = json!("self-test");
+            let failure = self.handle(HookEvent::PostToolUseFailure, ended)?;
+            let status = self.engine.hook_status();
+            require(
+                allowed(&announced)
+                    && allowed(&failure)
+                    && (status.outstanding, status.completed, status.failed) == (0, 1, 1),
+                "a failure was not linked to its call",
+            )?;
+        }
+
+        if HookEvent::of(self.vendor).contains(&HookEvent::PreSkillShellCommand) {
+            let mut skill = self.call("self-test-skill", "Bash", json!({"command": "true"}));
+            skill["command_name"] = json!("self-test");
+            skill["command_source"] = json!("self-test");
+            skill["invoked_by"] = json!("other");
+            let answer = self.handle(HookEvent::PreSkillShellCommand, skill)?;
+            let decided = if self.engine.denies_shell() {
+                blocked(&answer) && answer.stderr == format!("{SHELL_DENIED}\n").as_bytes()
+            } else {
+                allowed(&answer)
+            };
+            require(
+                decided && self.engine.hook_status().outstanding == 0,
+                "a shell command of a skill was not decided by the policy",
+            )?;
+        }
+
         fs::remove_file(&self.log).map_err(|err| TaintLockError::io(&self.log, err))?;
-        let unrecorded = self.handle(HookEvent::PreToolUse, read("self-test-3"))?;
+        let unrecorded = self.handle(HookEvent::PreToolUse, read("self-test-4"))?;
         require(
-            unrecorded.status.code() == Some(i32::from(EXIT_BLOCK))
-                && unrecorded.stdout.is_empty()
-                && self.engine.gate_closure() == Some(GateClosure::AuditFailed),
+            blocked(&unrecorded) && self.engine.gate_closure() == Some(GateClosure::AuditFailed),
             "a call was not blocked when its record could not be written",
         )
     }
@@ -239,6 +268,10 @@ impl Steps {
         }
         child.wait_with_output().map_err(|_| stuck())
     }
+}
+
+fn blocked(output: &Output) -> bool {
+    output.status.code() == Some(i32::from(EXIT_BLOCK)) && output.stdout.is_empty()
 }
 
 fn allowed(output: &Output) -> bool {

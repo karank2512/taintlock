@@ -2,7 +2,7 @@
 //! session.
 //!
 //! What this establishes: before the command starts, the pinned files have the recorded digests,
-//! register exactly the three expected handlers, are reached without symbolic links and are not
+//! register exactly the expected handlers of the vendor, are reached without symbolic links and are not
 //! writable by other users, and no known settings layer adds, disables or suppresses hooks. By
 //! default the command must also be the pinned vendor binary.
 //!
@@ -97,6 +97,9 @@ pub struct HookManifest {
     /// The vendor CLI this configuration is for. Without it only an arbitrary command can run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_bin: Option<PinnedFile>,
+    /// The configuration also turns off shell commands in the text of skills.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_shell: bool,
 }
 
 /// A file by its canonical path and the digest of its whole content.
@@ -143,7 +146,7 @@ fn plain_path(path: &Path) -> Result<&str> {
 }
 
 fn claude_hooks(bin: &str) -> Value {
-    let groups = HookEvent::ALL.map(|event| {
+    let groups = HookEvent::of(HookVendor::Claude).iter().map(|event| {
         let handler = json!({
             "type": "command",
             "command": bin,
@@ -183,9 +186,21 @@ fn codex_handler(bin: &str, event: &str) -> String {
     format!("exec {bin} {SUBCOMMAND} --vendor codex --event {event}")
 }
 
+/// Claude Code runs shell lines in the text of a skill or custom command itself, before the model
+/// sees the text, and reports them as `PreSkillShellCommand` only. This setting replaces them with
+/// a placeholder instead. Its description names the user, project and plugin sources, not skills
+/// that come with the program or with administrator settings. Those are left to the hook.
+const SKILL_SHELL_SETTING: &str = "disableSkillShellExecution";
+
 /// The configuration that registers the adapter for every event it handles.
-/// `managed` says that the file is the vendor's administrator configuration.
-pub fn render_config(vendor: HookVendor, bin: &Path, managed: bool) -> Result<String> {
+/// `managed` says that the file is the vendor's administrator configuration, and `deny_shell` that
+/// the policy denies every shell call.
+pub fn render_config(
+    vendor: HookVendor,
+    bin: &Path,
+    managed: bool,
+    deny_shell: bool,
+) -> Result<String> {
     let path = plain_path(bin)?;
     match vendor {
         HookVendor::Claude => {
@@ -193,10 +208,16 @@ pub fn render_config(vendor: HookVendor, bin: &Path, managed: bool) -> Result<St
             if managed {
                 root["allowManagedHooksOnly"] = json!(true);
             }
+            if deny_shell {
+                root[SKILL_SHELL_SETTING] = json!(true);
+            }
             serde_json::to_string_pretty(&root)
                 .map(|text| text + "\n")
                 .map_err(|_| hook_error("could not encode the hook configuration"))
         }
+        HookVendor::Codex if deny_shell => Err(hook_error(
+            "only Claude Code has a setting for shell commands in skills",
+        )),
         HookVendor::Codex => {
             let dir = bin.parent().map(plain_path).transpose()?.unwrap_or("/");
             let mut out = format!(
@@ -205,7 +226,7 @@ pub fn render_config(vendor: HookVendor, bin: &Path, managed: bool) -> Result<St
                  [features]\nhooks = true\napps = false\nplugins = false\n\n\
                  [hooks]\nmanaged_dir = \"{dir}\"\n"
             );
-            for event in HookEvent::ALL.map(HookEvent::as_str) {
+            for event in HookEvent::of(vendor).iter().map(|event| event.as_str()) {
                 out.push_str(&format!(
                     "\n[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\n\
                      command = \"{}\"\n\
@@ -220,13 +241,14 @@ pub fn render_config(vendor: HookVendor, bin: &Path, managed: bool) -> Result<St
 
 /// Write the configuration and its manifest as new read-only files in `out_dir`.
 /// `install_path` is where the configuration will be placed, if not there. `vendor_bin` is the
-/// vendor CLI to pin.
+/// vendor CLI to pin. `deny_shell` is for a policy with `shell_network_write: deny`.
 pub fn emit(
     vendor: HookVendor,
     bin: &Path,
     out_dir: &Path,
     install_path: Option<&Path>,
     vendor_bin: Option<&Path>,
+    deny_shell: bool,
 ) -> Result<(PathBuf, HookManifest)> {
     let bin = fs::canonicalize(bin).map_err(|err| TaintLockError::io(bin, err))?;
     let out_dir = fs::canonicalize(out_dir).map_err(|err| TaintLockError::io(out_dir, err))?;
@@ -239,7 +261,7 @@ pub fn emit(
         return Err(hook_error("the install path must be absolute"));
     }
     let managed = config_path == managed_config_path(vendor, Path::new("/"));
-    let config = render_config(vendor, &bin, managed)?;
+    let config = render_config(vendor, &bin, managed, deny_shell)?;
     let manifest = HookManifest {
         schema: MANIFEST_SCHEMA.to_string(),
         vendor,
@@ -248,6 +270,7 @@ pub fn emit(
         config_path,
         config_sha256: sha256_hex(config.as_bytes()),
         vendor_bin: vendor_bin.map(PinnedFile::pin).transpose()?,
+        deny_shell,
     };
     let encoded = serde_json::to_string_pretty(&manifest)
         .map_err(|_| hook_error("could not encode the manifest"))?;
@@ -591,8 +614,13 @@ impl HookGuard {
                 "Codex reads managed hooks only from /etc/codex/requirements.toml; install the configuration there",
             ));
         }
-        let bin = &self.manifest.taintlock_bin;
-        if config != render_config(self.vendor(), bin, self.is_managed())? {
+        let expected = render_config(
+            self.vendor(),
+            &self.manifest.taintlock_bin,
+            self.is_managed(),
+            self.manifest.deny_shell,
+        )?;
+        if config != expected {
             return Err(hook_error(
                 "hook configuration differs from the generated one",
             ));
@@ -679,6 +707,15 @@ impl HookGuard {
         if set("disableAllHooks") || adds {
             return Err(hook_error(
                 "another settings layer adds hooks or disables them",
+            ));
+        }
+        // Which layer wins depends on the vendor, so no other layer may say otherwise.
+        let reopens = settings
+            .get(SKILL_SHELL_SETTING)
+            .is_some_and(|v| v != &Value::Bool(true));
+        if self.manifest.deny_shell && reopens {
+            return Err(hook_error(
+                "another settings layer sets disableSkillShellExecution to something else than true",
             ));
         }
         // It makes the vendor ignore every hook that is not managed, without an error.
