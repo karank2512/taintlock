@@ -43,6 +43,7 @@ pub const VERIFIED_EVENT: &str = "hook_session_verified";
 pub const INCOMPLETE_EVENT: &str = "hook_session_incomplete";
 pub const INVALIDATED_EVENT: &str = "hook_session_invalidated";
 pub const SINK_REFUSED_EVENT: &str = "hook_sink_refused";
+pub const UNSANDBOXED_EVENT: &str = "hook_unsandboxed_shell";
 
 /// Channel of a receiver's question, so that its records are never taken for a hook's report.
 pub const RECEIVER_CHANNEL: &str = "hook_receiver";
@@ -146,6 +147,9 @@ pub struct HookToolCall {
     /// Present exactly when the tool has ended.
     #[serde(default)]
     pub outcome: Option<HookOutcome>,
+    /// The call asks to run outside the vendor's sandbox, or reports that it did. Never the command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsandboxed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +177,9 @@ pub struct HookAck {
     /// Whether this call counts as an untrusted read.
     pub read_marked: bool,
     pub decision: HookDecision,
+    /// The call was refused because it asks to run outside the sandbox. Compose mode only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsandboxed: bool,
 }
 
 /// The whole answer to an accepted hook request. It shares no field but `status` with the answers
@@ -490,6 +497,8 @@ struct Call {
     review_only: bool,
     /// Announced as a command in the text of a skill, not as a tool call.
     skill: bool,
+    /// Announced with the request to run outside the vendor's sandbox.
+    unsandboxed: bool,
     event_ref: String,
     untrusted: bool,
     /// What the call sends out, including any bound payload digest. Only a sink has one.
@@ -785,6 +794,7 @@ impl<'a> HookObserver<'a> {
             untrusted_read,
             read_marked,
             decision,
+            unsandboxed: false,
         })
     }
 
@@ -890,6 +900,7 @@ impl<'a> HookObserver<'a> {
     fn announce(&self, call: &HookToolCall, op: HookOp) -> HookResult<HookAck> {
         self.check_call(call, false)?;
         let skill = op == HookOp::ObserveHookSkillShell;
+        let compose = self.engine.compose_shell();
         let mut ledger = self.ledger()?;
         if ledger.required.is_some_and(|v| v != call.vendor) {
             return Err(refuse(403, "unexpected hook vendor"));
@@ -910,7 +921,8 @@ impl<'a> HookObserver<'a> {
         if let Some(known) = &known {
             let same = known.shares_identity(call)
                 && known.review_only == call.review_only
-                && known.skill == skill;
+                && known.skill == skill
+                && (known.unsandboxed == call.unsandboxed || !compose);
             if !same || matches!(known.state, CallState::Ended(_)) {
                 return Err(self.conflict(known, call));
             }
@@ -921,7 +933,8 @@ impl<'a> HookObserver<'a> {
                     _ => HookDecision::Allow,
                 };
                 let event_ref = known.event_ref.clone();
-                return self.ack(op, &call.request_id, event_ref, known.untrusted, decision);
+                let ack = self.ack(op, &call.request_id, event_ref, known.untrusted, decision);
+                return self.in_compose(ack, call, skill);
             }
         } else if ledger.status.outstanding >= MAX_OUTSTANDING_CALLS {
             return Err(refuse(429, "too many outstanding tool calls"));
@@ -949,6 +962,10 @@ impl<'a> HookObserver<'a> {
             Some("remote targets are not admitted")
         } else if call.review_only {
             Some("recorded reviews are not admitted")
+        } else if compose && skill {
+            Some("skill shell commands are not admitted in compose mode")
+        } else if compose && call.unsandboxed {
+            Some("the call asks to run outside the sandbox")
         } else {
             class.as_ref().and_then(|c| c.denied)
         };
@@ -1008,6 +1025,7 @@ impl<'a> HookObserver<'a> {
                     remote_target: call.remote_target,
                     review_only: call.review_only,
                     skill,
+                    unsandboxed: call.unsandboxed,
                     event_ref,
                     untrusted: marked.is_some(),
                     action,
@@ -1021,7 +1039,26 @@ impl<'a> HookObserver<'a> {
                 },
             );
         }
-        ack
+        self.in_compose(ack, call, skill)
+    }
+
+    /// The answer as compose mode gives it. A skill's command is refused like an event that was not
+    /// accepted, because the adapter's text for a denied one names a policy rule that may not hold.
+    fn in_compose(
+        &self,
+        ack: HookResult<HookAck>,
+        call: &HookToolCall,
+        skill: bool,
+    ) -> HookResult<HookAck> {
+        let ack = ack?;
+        if !self.engine.compose_shell() {
+            return Ok(ack);
+        }
+        if skill {
+            return Err(refuse(403, "skill shell commands are not admitted"));
+        }
+        let unsandboxed = call.unsandboxed && ack.decision == HookDecision::Deny;
+        Ok(HookAck { unsandboxed, ..ack })
     }
 
     /// Refuse a call that names two servers. It may be the read of either, so it is marked, and a
@@ -1077,6 +1114,7 @@ impl<'a> HookObserver<'a> {
                     remote_target: call.remote_target,
                     review_only: call.review_only,
                     skill: false,
+                    unsandboxed: call.unsandboxed,
                     event_ref,
                     untrusted: true,
                     action: None,
@@ -1258,6 +1296,9 @@ impl<'a> HookObserver<'a> {
         let outcome = call.outcome.ok_or(refuse(400, "malformed hook outcome"))?;
         let mut ledger = self.ledger()?;
         let key = key_of(call);
+        if call.unsandboxed && self.engine.compose_shell() {
+            return Err(self.ran_unsandboxed(&ledger, &key, call));
+        }
         let known = ledger
             .calls
             .get(&key)
@@ -1302,6 +1343,37 @@ impl<'a> HookObserver<'a> {
             known.untrusted,
             HookDecision::Allow,
         )
+    }
+
+    /// A shell command had the whole box, and not only what the vendor's sandbox leaves of it. That
+    /// cannot be undone, so the session ends.
+    fn ran_unsandboxed(
+        &self,
+        ledger: &HookLedger,
+        key: &CallKey,
+        call: &HookToolCall,
+    ) -> HookRefusal {
+        self.engine.close_gates(GateClosure::UnsandboxedShell);
+        let known = ledger.calls.get(key).map(|known| known.event_ref.clone());
+        let recorded = known
+            .map_or_else(|| self.event_ref(), Ok)
+            .and_then(|event_ref| {
+                self.recorder()?.append(
+                AuditSurface::Shell,
+                UNSANDBOXED_EVENT,
+                AuditDecision::Deny,
+                json!({
+                    "channel": HOOK_CHANNEL,
+                    "event_ref": event_ref,
+                    "target": call.vendor,
+                    "method": call.tool_name,
+                    "reason": "a shell call ran outside the sandbox; the session is invalidated",
+                }),
+            )
+            });
+        recorded
+            .err()
+            .unwrap_or(refuse(409, "a shell call ran outside the sandbox"))
     }
 
     fn orphan(&self, call: &HookToolCall) -> HookRefusal {
@@ -1510,6 +1582,7 @@ mod tests {
             remote_target: false,
             review_only: false,
             outcome: None,
+            unsandboxed: false,
         }
     }
 
@@ -1547,6 +1620,7 @@ mod tests {
                     remote_target: false,
                     review_only: false,
                     skill: false,
+                    unsandboxed: false,
                     event_ref: "hook_fixture".into(),
                     untrusted: true,
                     action: None,
@@ -2001,5 +2075,163 @@ mod tests {
         f.hooks().session_start(&start()).unwrap_err();
         assert_eq!(f.log(), before);
         assert_eq!(f.engine.hook_status().outstanding, 1);
+    }
+
+    // --- compose mode ---
+
+    /// A session in compose mode, under either shell rule.
+    fn composed() -> [Fixture; 2] {
+        [Fixture::new(), strict()].map(|f| {
+            f.engine.enable_compose_shell();
+            f
+        })
+    }
+
+    fn leaving(id: &str, tool: &str) -> HookToolCall {
+        HookToolCall {
+            unsandboxed: true,
+            ..shell(id, tool)
+        }
+    }
+
+    #[test]
+    fn compose_admits_bash_under_deny_and_marks_it() {
+        for f in composed() {
+            for tool in CLAUDE_SHELLS {
+                let ack = f.hooks().pre_tool(&shell(tool, tool)).unwrap();
+                assert_eq!(ack.decision, HookDecision::Allow);
+                assert!(ack.read_marked && ack.untrusted_read);
+                assert!(!ack.unsandboxed);
+                let ended = HookToolCall {
+                    outcome: Some(HookOutcome::Completed),
+                    ..shell(tool, tool)
+                };
+                f.hooks().post_tool(&ended).unwrap();
+            }
+            assert!(!f.log().contains("taint_sink_"), "{}", f.log());
+            assert_eq!(f.engine.hook_status().completed, 2);
+            assert_eq!(f.engine.gate_closure(), None);
+        }
+    }
+
+    #[test]
+    fn compose_refuses_a_shell_call_that_asks_to_leave_the_sandbox() {
+        for f in composed() {
+            for tool in CLAUDE_SHELLS {
+                let refused = f.hooks().pre_tool(&leaving(tool, tool)).unwrap();
+                assert_eq!(refused.decision, HookDecision::Deny);
+                assert!(refused.unsandboxed && refused.read_marked && refused.untrusted_read);
+                let log = f.log();
+                let again = f.hooks().pre_tool(&leaving(tool, tool)).unwrap();
+                assert_eq!(
+                    (again.decision, again.unsandboxed),
+                    (HookDecision::Deny, true)
+                );
+                assert_eq!(f.log(), log, "a repeated event is not recorded again");
+            }
+            let log = f.log();
+            assert_eq!(log.matches(DENIED_EVENT).count(), 2, "{log}");
+            assert!(log.contains("the call asks to run outside the sandbox"));
+            assert!(!log.contains("taint_sink_"), "{log}");
+            assert_eq!(f.engine.hook_status(), HookStatus::default());
+            assert_eq!(f.engine.gate_closure(), None);
+        }
+    }
+
+    #[test]
+    fn without_compose_the_flag_changes_nothing() {
+        let without_ref = |log: String| -> Vec<Value> {
+            log.lines()
+                .map(|line| {
+                    let mut event: Value = serde_json::from_str(line).unwrap();
+                    let details = event["details"].take();
+                    let mut details = details.as_object().unwrap().clone();
+                    details.remove("event_ref");
+                    json!([event["event_type"], event["decision"], details])
+                })
+                .collect()
+        };
+        for make in [Fixture::new as fn() -> Fixture, strict] {
+            let [plain, flagged] = [shell("a", "Bash"), leaving("a", "Bash")].map(|call| {
+                let f = make();
+                let first = f.hooks().pre_tool(&call).unwrap();
+                assert!(!first.unsandboxed);
+                // Not even a changed flag is looked at.
+                let other = HookToolCall {
+                    unsandboxed: !call.unsandboxed,
+                    ..call.clone()
+                };
+                assert_eq!(f.hooks().pre_tool(&other).unwrap().decision, first.decision);
+                if first.decision == HookDecision::Allow {
+                    let ended = HookToolCall {
+                        outcome: Some(HookOutcome::Completed),
+                        ..call
+                    };
+                    f.hooks().post_tool(&ended).unwrap();
+                }
+                assert_eq!(f.engine.gate_closure(), None);
+                (first.decision, without_ref(f.log()))
+            });
+            assert_eq!(plain, flagged);
+        }
+    }
+
+    #[test]
+    fn a_result_that_reports_an_unsandboxed_run_ends_the_session() {
+        for outcome in [HookOutcome::Completed, HookOutcome::Failed] {
+            // Announced as an ordinary call, refused for the flag, or never announced at all.
+            for announced in [Some(shell("a", "Bash")), Some(leaving("a", "Bash")), None] {
+                for f in composed() {
+                    if let Some(call) = &announced {
+                        f.hooks().pre_tool(call).unwrap();
+                    }
+                    let ended = HookToolCall {
+                        outcome: Some(outcome),
+                        ..leaving("a", "Bash")
+                    };
+                    let refused = f.hooks().post_tool(&ended).unwrap_err();
+                    assert_eq!(refused.status, 409);
+                    assert_eq!(refused.reason, "a shell call ran outside the sandbox");
+                    let closure = f.engine.gate_closure().unwrap();
+                    assert_eq!(closure, GateClosure::UnsandboxedShell);
+                    assert!(closure.is_final());
+                    assert_eq!(f.log().matches(UNSANDBOXED_EVENT).count(), 1);
+                    let later = f.hooks().pre_tool(&call("b")).unwrap_err();
+                    assert_eq!(later.reason, INVALID);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_call_with_another_flag_is_a_conflict() {
+        for f in composed() {
+            f.hooks().pre_tool(&shell("a", "Bash")).unwrap();
+            let reused = f.hooks().pre_tool(&leaving("a", "Bash")).unwrap_err();
+            assert_eq!(reused.reason, "tool call id was reused");
+            f.hooks().pre_tool(&leaving("b", "Bash")).unwrap();
+            f.hooks().pre_tool(&shell("b", "Bash")).unwrap_err();
+            assert_eq!(f.log().matches(CONFLICT_EVENT).count(), 2);
+        }
+    }
+
+    #[test]
+    fn compose_blocks_every_skill_shell_command() {
+        for f in composed() {
+            for tool in CLAUDE_SHELLS {
+                for _ in 0..2 {
+                    let refused = f.hooks().pre_skill_shell(&shell(tool, tool)).unwrap_err();
+                    assert_eq!(refused.status, 403);
+                }
+            }
+            let log = f.log();
+            assert_eq!(log.matches(DENIED_EVENT).count(), 2, "{log}");
+            let why = "skill shell commands are not admitted in compose mode";
+            assert_eq!(log.matches(why).count(), 2, "{log}");
+            assert!(!log.contains("taint_sink_"), "{log}");
+            assert!(f.engine.is_untrusted());
+            assert_eq!(f.engine.hook_status(), HookStatus::default());
+            assert_eq!(f.engine.gate_closure(), None);
+        }
     }
 }

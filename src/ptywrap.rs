@@ -342,12 +342,22 @@ impl ShellEnforcement {
     /// Refuse a hook configuration that leaves shell commands in skills to the hook alone, or that
     /// is for the other mode.
     pub(crate) fn check_configuration(self, guard: Option<&HookGuard>) -> Result<()> {
-        // No configuration can turn the vendor's sandbox on yet.
-        if self == Self::ComposeSandbox {
-            return Err(compose::refuse(
-                "the hook configuration does not turn the vendor sandbox on; emit it with \
-                 --compose-sandbox",
-            ));
+        let sandboxed = guard.is_some_and(|guard| guard.manifest().compose.is_some());
+        match (self == Self::ComposeSandbox, sandboxed) {
+            (true, false) => {
+                return Err(compose::refuse(
+                    "the hook configuration does not turn the vendor sandbox on; emit it with \
+                     --compose-sandbox",
+                ))
+            }
+            // That sandbox cannot start under Landlock, so the agent would have no shell at all.
+            (false, true) => {
+                return Err(compose::refuse(
+                    "the hook configuration turns the vendor sandbox on, which only works with \
+                     --sandbox-mode compose-bwrap",
+                ))
+            }
+            _ => {}
         }
         if self == Self::Denied && !guard.is_some_and(|guard| guard.manifest().deny_shell) {
             return Err(TaintLockError::Hook(
@@ -419,6 +429,9 @@ pub async fn run_supervised(
         .transpose()?;
     shell_enforcement.check_configuration(hook_guard.as_ref())?;
     if compose {
+        if let Some(guard) = &hook_guard {
+            guard.check_compose(cfg, &options.config_dir)?;
+        }
         ComposePlan::available()?;
     }
     let command = match &hook_guard {

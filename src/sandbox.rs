@@ -522,7 +522,7 @@ pub(crate) fn checked_workspace(cfg: &Config, base_dir: &Path, home_dir: &Path) 
     Ok(workspace)
 }
 
-fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
+pub(crate) fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
     if raw == "~" {
         home_dir.to_path_buf()
     } else if let Some(rest) = raw.strip_prefix("~/") {

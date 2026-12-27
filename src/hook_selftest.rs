@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::audit::AuditLogger;
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
-use crate::hook_adapter::{Denial, HookEvent, EXIT_BLOCK, SHELL_DENIED};
+use crate::hook_adapter::{Denial, Fault, HookEvent, EXIT_BLOCK, SHELL_DENIED};
 use crate::hook_guard::{handler_command, HookGuard};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcServer, SESSION_ID_ENV};
@@ -157,6 +157,38 @@ impl Steps {
             self.engine.clear_taint_supervisor_internal();
         }
 
+        // In compose mode the shell runs, under either rule, but only inside the vendor's sandbox.
+        if self.engine.compose_shell() {
+            let shell = |id: &str, unsandboxed: bool| {
+                let input = json!({
+                    "command": "true", "dangerouslyDisableSandbox": unsandboxed,
+                });
+                self.call(id, "Bash", input)
+            };
+            let leaving = shell("self-test-unsandboxed", true);
+            let answer = self.handle(HookEvent::PreToolUse, leaving)?;
+            let recorded = fs::read_to_string(&self.log).unwrap_or_default();
+            require(
+                refused(&answer, Denial::Unsandboxed)
+                    && self.engine.hook_status().outstanding == 0
+                    && recorded.contains("the call asks to run outside the sandbox"),
+                "a shell call outside the sandbox was not denied and recorded",
+            )?;
+            self.engine.clear_taint_supervisor_internal();
+            let announced = shell("self-test-shell", false);
+            let answer = self.handle(HookEvent::PreToolUse, announced.clone())?;
+            let marked = self.engine.is_untrusted();
+            let mut ended = announced;
+            ended["error"] = json!("self-test");
+            let failure = self.handle(HookEvent::PostToolUseFailure, ended)?;
+            let status = self.engine.hook_status();
+            require(
+                allowed(&answer) && marked && allowed(&failure) && status.outstanding == 0,
+                "a sandboxed shell call was not admitted and marked",
+            )?;
+            self.engine.clear_taint_supervisor_internal();
+        }
+
         let read = |id: &str| match self.vendor {
             HookVendor::Claude => {
                 self.call(id, "Read", json!({"file_path": "/nonexistent/self-test"}))
@@ -183,6 +215,7 @@ impl Steps {
         )?;
 
         if HookEvent::of(self.vendor).contains(&HookEvent::PostToolUseFailure) {
+            let failed_before = self.engine.hook_status().failed;
             let announced = self.handle(HookEvent::PreToolUse, read("self-test-3"))?;
             let mut ended = read("self-test-3");
             ended["error"] = json!("self-test");
@@ -191,7 +224,8 @@ impl Steps {
             require(
                 allowed(&announced)
                     && allowed(&failure)
-                    && (status.outstanding, status.completed, status.failed) == (0, 1, 1),
+                    && (status.outstanding, status.completed) == (0, 1)
+                    && status.failed == failed_before + 1,
                 "a failure was not linked to its call",
             )?;
         }
@@ -202,7 +236,10 @@ impl Steps {
             skill["command_source"] = json!("self-test");
             skill["invoked_by"] = json!("other");
             let answer = self.handle(HookEvent::PreSkillShellCommand, skill)?;
-            let decided = if self.engine.denies_shell() {
+            let decided = if self.engine.compose_shell() {
+                blocked(&answer)
+                    && answer.stderr == format!("{}\n", Fault::Refused.reason()).as_bytes()
+            } else if self.engine.denies_shell() {
                 blocked(&answer) && answer.stderr == format!("{SHELL_DENIED}\n").as_bytes()
             } else {
                 allowed(&answer)

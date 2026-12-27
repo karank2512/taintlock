@@ -8,7 +8,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::audit::{absolute, explain_audit_entry, verify_audit_log, AuditLogger};
-use crate::compose;
+use crate::compose::{self, ComposeRender};
 use crate::config::{AuthMode, Config, SandboxMode};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
@@ -299,6 +299,13 @@ pub enum HookConfigSubcommand {
         /// policy with `shell_network_write: deny`.
         #[arg(long)]
         deny_shell: bool,
+        /// Also turn Claude Code's own shell sandbox on and strict, for a session with
+        /// `--sandbox-mode compose-bwrap` under the policy named by --config.
+        #[arg(long, requires_all = ["config", "vendor_bin"])]
+        compose_sandbox: bool,
+        /// Policy whose denied paths go into the settings. Emit again after changing it.
+        #[arg(short, long, requires = "compose_sandbox")]
+        config: Option<PathBuf>,
     },
     /// Check the files named in a manifest and the settings around a workspace.
     Verify {
@@ -857,6 +864,9 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         )?;
         enforcement.check_configuration(guard.as_ref())?;
         if compose.is_some() {
+            if let Some(guard) = &guard {
+                guard.check_compose(&cfg, config_parent(&args.config))?;
+            }
             compose::ComposePlan::available()?;
         }
         if let Some(notice) = enforcement.notice(shell_policy) {
@@ -935,11 +945,16 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
             install_path,
             vendor_bin,
             deny_shell,
+            compose_sandbox: _,
+            config,
         } => {
             let bin = match taintlock_bin {
                 Some(path) => path,
                 None => env::current_exe().map_err(TaintLockError::io_no_path)?,
             };
+            let render = config
+                .map(|config| compose_render(&config, &output_dir))
+                .transpose()?;
             let (manifest_path, manifest) = hook_guard::emit(
                 vendor,
                 &bin,
@@ -947,6 +962,7 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
                 install_path.as_deref(),
                 vendor_bin.as_deref(),
                 deny_shell,
+                render.as_ref(),
             )?;
             println!(
                 "wrote {} hook configuration for {}\nconfig_sha256: {}\nmanifest: {}",
@@ -982,6 +998,20 @@ fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the vendor settings deny for a policy, with the manifest that `emit` will write.
+fn compose_render(config: &Path, output_dir: &Path) -> Result<ComposeRender> {
+    let cfg = Config::from_file(config)?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    let base_dir = config_parent(config);
+    let workspace = checked_workspace(&cfg, base_dir, &home)?;
+    let output_dir =
+        fs::canonicalize(output_dir).map_err(|err| TaintLockError::io(output_dir, err))?;
+    let manifest = output_dir.join(hook_guard::MANIFEST_FILE);
+    ComposeRender::from_policy(&cfg, &workspace, base_dir, &home, &manifest)
 }
 
 fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {

@@ -880,7 +880,7 @@ impl Launch {
     fn pin(&mut self, bin: &Path, dir: &Path, deny_shell: bool) {
         let program = Some(self.program.as_path());
         let (manifest, content) =
-            hook_guard::emit(self.vendor, bin, dir, None, program, deny_shell).unwrap();
+            hook_guard::emit(self.vendor, bin, dir, None, program, deny_shell, None).unwrap();
         self.manifest = manifest;
         self.config = content.config_path;
     }

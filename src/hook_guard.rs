@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::compose::{self, ComposeRender};
+use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::{parse_strict_object, HookEvent, SUBCOMMAND, VENDOR_TIMEOUT_SECS};
 use crate::hook_policy::HookVendor;
@@ -100,6 +102,9 @@ pub struct HookManifest {
     /// The configuration also turns off shell commands in the text of skills.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_shell: bool,
+    /// The configuration also turns the vendor's own shell sandbox on, with these paths denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeRender>,
 }
 
 /// A file by its canonical path and the digest of its whole content.
@@ -191,15 +196,18 @@ fn codex_handler(bin: &str, event: &str) -> String {
 /// a placeholder instead. Its description names the user, project and plugin sources, not skills
 /// that come with the program or with administrator settings. Those are left to the hook.
 const SKILL_SHELL_SETTING: &str = "disableSkillShellExecution";
+/// Claude Code merges parts of this setting across layers, so no other layer may have it.
+const SANDBOX_SETTING: &str = "sandbox";
 
 /// The configuration that registers the adapter for every event it handles.
 /// `managed` says that the file is the vendor's administrator configuration, and `deny_shell` that
-/// the policy denies every shell call.
+/// the policy denies every shell call. `compose` turns the vendor's shell sandbox on and strict.
 pub fn render_config(
     vendor: HookVendor,
     bin: &Path,
     managed: bool,
     deny_shell: bool,
+    compose: Option<&ComposeRender>,
 ) -> Result<String> {
     let path = plain_path(bin)?;
     match vendor {
@@ -208,13 +216,19 @@ pub fn render_config(
             if managed {
                 root["allowManagedHooksOnly"] = json!(true);
             }
-            if deny_shell {
+            if deny_shell || compose.is_some() {
                 root[SKILL_SHELL_SETTING] = json!(true);
+            }
+            if let Some(render) = compose {
+                root[SANDBOX_SETTING] = render.vendor_sandbox();
             }
             serde_json::to_string_pretty(&root)
                 .map(|text| text + "\n")
                 .map_err(|_| hook_error("could not encode the hook configuration"))
         }
+        HookVendor::Codex if compose.is_some() => Err(hook_error(
+            "only Claude Code has the shell sandbox that compose mode needs",
+        )),
         HookVendor::Codex if deny_shell => Err(hook_error(
             "only Claude Code has a setting for shell commands in skills",
         )),
@@ -241,7 +255,8 @@ pub fn render_config(
 
 /// Write the configuration and its manifest as new read-only files in `out_dir`.
 /// `install_path` is where the configuration will be placed, if not there. `vendor_bin` is the
-/// vendor CLI to pin. `deny_shell` is for a policy with `shell_network_write: deny`.
+/// vendor CLI to pin. `deny_shell` is for a policy with `shell_network_write: deny`, and `compose`
+/// for a session in compose mode.
 pub fn emit(
     vendor: HookVendor,
     bin: &Path,
@@ -249,6 +264,7 @@ pub fn emit(
     install_path: Option<&Path>,
     vendor_bin: Option<&Path>,
     deny_shell: bool,
+    compose: Option<&ComposeRender>,
 ) -> Result<(PathBuf, HookManifest)> {
     let bin = fs::canonicalize(bin).map_err(|err| TaintLockError::io(bin, err))?;
     let out_dir = fs::canonicalize(out_dir).map_err(|err| TaintLockError::io(out_dir, err))?;
@@ -261,7 +277,7 @@ pub fn emit(
         return Err(hook_error("the install path must be absolute"));
     }
     let managed = config_path == managed_config_path(vendor, Path::new("/"));
-    let config = render_config(vendor, &bin, managed, deny_shell)?;
+    let config = render_config(vendor, &bin, managed, deny_shell, compose)?;
     let manifest = HookManifest {
         schema: MANIFEST_SCHEMA.to_string(),
         vendor,
@@ -271,6 +287,7 @@ pub fn emit(
         config_sha256: sha256_hex(config.as_bytes()),
         vendor_bin: vendor_bin.map(PinnedFile::pin).transpose()?,
         deny_shell,
+        compose: compose.cloned(),
     };
     let encoded = serde_json::to_string_pretty(&manifest)
         .map_err(|_| hook_error("could not encode the manifest"))?;
@@ -555,6 +572,24 @@ impl HookGuard {
         files
     }
 
+    /// Whether the pinned settings deny what this policy, home and workspace need denied.
+    pub(crate) fn check_compose(&self, cfg: &Config, base_dir: &Path) -> Result<()> {
+        let expected = ComposeRender::from_policy(
+            cfg,
+            &self.workspace,
+            base_dir,
+            &self.home,
+            &self.options.manifest_path,
+        )?;
+        if self.manifest.compose.as_ref() != Some(&expected) {
+            return Err(compose::refuse(
+                "the hook configuration was generated for another policy, home or workspace; emit \
+                 it again",
+            ));
+        }
+        Ok(())
+    }
+
     fn is_managed(&self) -> bool {
         let managed = managed_config_path(self.vendor(), &self.options.managed_root);
         self.manifest.config_path == managed
@@ -619,6 +654,7 @@ impl HookGuard {
             &self.manifest.taintlock_bin,
             self.is_managed(),
             self.manifest.deny_shell,
+            self.manifest.compose.as_ref(),
         )?;
         if config != expected {
             return Err(hook_error(
@@ -713,9 +749,16 @@ impl HookGuard {
         let reopens = settings
             .get(SKILL_SHELL_SETTING)
             .is_some_and(|v| v != &Value::Bool(true));
-        if self.manifest.deny_shell && reopens {
+        let compose = self.manifest.compose.is_some();
+        if (self.manifest.deny_shell || compose) && reopens {
             return Err(hook_error(
                 "another settings layer sets disableSkillShellExecution to something else than true",
+            ));
+        }
+        // Lists in it are added up and not replaced, so even an innocent one is refused.
+        if compose && settings.contains_key(SANDBOX_SETTING) {
+            return Err(hook_error(
+                "another settings layer has a sandbox key; compose mode takes sandbox settings from the pinned file only",
             ));
         }
         // It makes the vendor ignore every hook that is not managed, without an error.
@@ -915,5 +958,327 @@ fn read_layer(path: &Path) -> Result<Option<String>> {
     match read() {
         Ok(Some(text)) if text.len() as u64 <= MAX_CONFIG_BYTES => Ok(Some(text)),
         _ => Err(hook_error("a settings layer cannot be read")),
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::*;
+    use crate::compose::ComposeRender;
+    use crate::config::Config;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CLAUDE: HookVendor = HookVendor::Claude;
+
+    /// A workspace, a home and the generated files, all in one temporary directory.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        cfg: Config,
+        manifest: PathBuf,
+        config: PathBuf,
+    }
+
+    fn policy(extra: &str) -> Config {
+        let base = Config::starter_yaml(crate::config::AuthMode::OauthCompat);
+        let text = base.replace(
+            "secrets: []",
+            "secrets:\n  - name: FAKE\n    source: {type: env_file, path: vault.env, key: FAKE}\n    \
+             inject: [{host: api.anthropic.com, methods: [POST], path_prefix: /, header: x-api-key}]",
+        );
+        Config::from_yaml_str(&text.replace("    - .env\n", &format!("    - .env\n{extra}")))
+            .unwrap()
+    }
+
+    impl Fixture {
+        fn new(compose: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            for name in ["ws", "home", "hooks", "other"] {
+                fs::create_dir(root.join(name)).unwrap();
+            }
+            for name in ["taintlock", "claude"] {
+                fs::write(root.join(name), name).unwrap();
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let cfg = policy("");
+            let manifest = root.join("hooks").join(MANIFEST_FILE);
+            let render = compose.then(|| {
+                let [ws, home] = ["ws", "home"].map(|name| root.join(name));
+                ComposeRender::from_policy(&cfg, &ws, &root, &home, &manifest).unwrap()
+            });
+            let (manifest, content) = emit(
+                CLAUDE,
+                &root.join("taintlock"),
+                &root.join("hooks"),
+                None,
+                Some(&root.join("claude")),
+                false,
+                render.as_ref(),
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                root,
+                cfg,
+                manifest,
+                config: content.config_path,
+            }
+        }
+
+        fn guard(&self, home: &str) -> Result<HookGuard> {
+            let options = HookGuardOptions {
+                managed_root: self.root.join("managed"),
+                ..HookGuardOptions::new(CLAUDE, self.manifest.clone())
+            };
+            HookGuard::verify_files(options, &self.root.join("ws"), &self.root.join(home))
+        }
+
+        fn overwrite(&self, path: &Path, text: &str) {
+            fs::remove_file(path).unwrap();
+            write_read_only(path, text).unwrap();
+        }
+    }
+
+    fn settings(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn compose_settings_hold_every_strict_key() {
+        let f = Fixture::new(true);
+        let mut written = settings(&f.config);
+        let manifest = settings(&f.manifest);
+        let sandbox = written.as_object_mut().unwrap().remove("sandbox").unwrap();
+        assert_eq!(
+            sandbox,
+            json!({
+                "enabled": true,
+                "failIfUnavailable": true,
+                "allowUnsandboxedCommands": false,
+                "autoAllowBashIfSandboxed": false,
+                "excludedCommands": [],
+                "network": {"httpProxyPort": 28772, "socksProxyPort": 28773},
+                "filesystem": {
+                    "denyRead": manifest["compose"]["deny_read"],
+                    "denyWrite": manifest["compose"]["deny_write"],
+                },
+            })
+        );
+        // Beyond that it is the ordinary configuration with skill commands off.
+        let bin = f.root.join("taintlock");
+        let plain = render_config(CLAUDE, &bin, false, true, None).unwrap();
+        assert_eq!(written, serde_json::from_str::<Value>(&plain).unwrap());
+        let text = fs::read_to_string(&f.config).unwrap();
+        for never in [
+            "enableWeakerNestedSandbox",
+            "enableWeakerNetworkIsolation",
+            "allowNestedUserNamespaces",
+            "allowLocalBinding",
+            "allowUnixSockets",
+            "allowAllUnixSockets",
+            "disabled",
+            "allowWrite",
+        ] {
+            assert!(!text.contains(never), "{never}");
+        }
+        let render = ComposeRender {
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+        };
+        render_config(HookVendor::Codex, &bin, true, false, Some(&render)).unwrap_err();
+    }
+
+    /// Digests of what was generated before compose mode existed.
+    #[test]
+    fn render_is_unchanged_without_compose() {
+        for (vendor, managed, deny_shell, digest) in [
+            (
+                CLAUDE,
+                false,
+                false,
+                "8ca5222532188ba141533f54a176b880af8f53b89b30723207bc3190dcfa330a",
+            ),
+            (
+                CLAUDE,
+                true,
+                false,
+                "2b261f175b9ca19aa3ee66028e5f6b4c208d8eb29ff1b5c6e00f59bedfc7d9fb",
+            ),
+            (
+                CLAUDE,
+                false,
+                true,
+                "1b14a0b887d63a7dba04959e7e7e1b0ab5d851f9fd7b1d7a47f7fc977f70f4e3",
+            ),
+            (
+                CLAUDE,
+                true,
+                true,
+                "877ac5d5a317d5049f185edae75ee868441d7175ed5dbf7d01686eb52c10ed90",
+            ),
+            (
+                HookVendor::Codex,
+                true,
+                false,
+                "3ce2134987e376602c5d5e97015e13216141709d6c70186808a6012bb3efca27",
+            ),
+        ] {
+            let bin = Path::new("/opt/taintlock");
+            let text = render_config(vendor, bin, managed, deny_shell, None).unwrap();
+            assert_eq!(sha256_hex(text.as_bytes()), digest);
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_compose_keeps_its_bytes() {
+        let manifest = HookManifest {
+            schema: MANIFEST_SCHEMA.into(),
+            vendor: CLAUDE,
+            taintlock_bin: "/opt/taintlock".into(),
+            taintlock_bin_sha256: "0".repeat(64),
+            config_path: "/x".into(),
+            config_sha256: "1".repeat(64),
+            vendor_bin: None,
+            deny_shell: true,
+            compose: None,
+        };
+        let expected = format!(
+            r#"{{"schema":"taintlock.hook-manifest.v1","vendor":"claude","taintlock_bin":"/opt/taintlock","taintlock_bin_sha256":"{}","config_path":"/x","config_sha256":"{}","deny_shell":true}}"#,
+            "0".repeat(64),
+            "1".repeat(64)
+        );
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), expected);
+        assert!(settings(&Fixture::new(false).manifest)
+            .get("compose")
+            .is_none());
+    }
+
+    #[test]
+    fn the_deny_lists_follow_policy_home_and_workspace() {
+        let f = Fixture::new(true);
+        let render = f.guard("home").unwrap().manifest().compose.clone().unwrap();
+        let path = |name: &str| f.root.join(name);
+        for denied in [
+            "home/.ssh",
+            "home/.git-credentials",
+            "home/.cargo/credentials.toml",
+            "home/.codex",
+            // From the policy: a relative entry, the vaulted file and the granted login.
+            "ws/.env",
+            "vault.env",
+            "home/.claude",
+            "hooks/hook-manifest.json",
+        ] {
+            assert!(render.deny_read.contains(&path(denied)), "{denied}");
+        }
+        assert!(render.deny_write.contains(&path("ws/.git/hooks")));
+        for list in [&render.deny_read, &render.deny_write] {
+            assert!(list.iter().all(|p| p.is_absolute()));
+            assert!(list.windows(2).all(|pair| pair[0] < pair[1]), "{list:?}");
+        }
+        // The vendor may read these as patterns, and then the path itself would stay open.
+        for odd in ["    - keys*\n", "    - \"a[b]\"\n", "    - \"a?\"\n"] {
+            let cfg = policy(odd);
+            let refused =
+                ComposeRender::from_policy(&cfg, &path("ws"), &f.root, &path("home"), &f.manifest);
+            assert!(
+                refused.unwrap_err().to_string().contains("pattern"),
+                "{odd}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_policy_home_or_workspace_needs_a_new_emit() {
+        let f = Fixture::new(true);
+        f.guard("home")
+            .unwrap()
+            .check_compose(&f.cfg, &f.root)
+            .unwrap();
+        let refused = |guard: HookGuard, cfg: &Config, base: &Path| {
+            let message = guard.check_compose(cfg, base).unwrap_err().to_string();
+            assert!(message.contains("compose mode: "), "{message}");
+            assert!(message.contains("emit it again"), "{message}");
+        };
+        refused(
+            f.guard("home").unwrap(),
+            &policy("    - more.env\n"),
+            &f.root,
+        );
+        refused(f.guard("other").unwrap(), &f.cfg, &f.root);
+        // The vaulted file is named relative to the policy.
+        refused(f.guard("home").unwrap(), &f.cfg, &f.root.join("other"));
+        let mut elsewhere = f.guard("home").unwrap();
+        elsewhere.workspace = f.root.join("other");
+        refused(elsewhere, &f.cfg, &f.root);
+    }
+
+    #[test]
+    fn a_changed_port_or_key_in_the_file_is_not_the_generated_text() {
+        let f = Fixture::new(true);
+        let original = fs::read_to_string(&f.config).unwrap();
+        for (from, to) in [
+            ("28772", "28771"),
+            (
+                "\"failIfUnavailable\": true",
+                "\"failIfUnavailable\": false",
+            ),
+            (
+                "\"excludedCommands\": []",
+                "\"excludedCommands\": [\"git\"]",
+            ),
+        ] {
+            let edited = original.replacen(from, to, 1);
+            assert_ne!(edited, original, "{from}");
+            f.overwrite(&f.config, &edited);
+            let mut manifest = settings(&f.manifest);
+            manifest["config_sha256"] = json!(sha256_hex(edited.as_bytes()));
+            f.overwrite(&f.manifest, &manifest.to_string());
+            let refused = f.guard("home").unwrap_err().to_string();
+            assert!(
+                refused.contains("differs from the generated one"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layer_with_a_sandbox_key_is_refused_only_in_compose() {
+        for compose in [true, false] {
+            let f = Fixture::new(compose);
+            fs::create_dir_all(f.root.join("home/.claude")).unwrap();
+            fs::create_dir_all(f.root.join(".claude")).unwrap();
+            let drop_ins = managed_config_path(CLAUDE, &f.root.join("managed"))
+                .with_file_name("managed-settings.d");
+            fs::create_dir_all(&drop_ins).unwrap();
+            for layer in [
+                f.root.join("home/.claude/settings.json"),
+                f.root.join(".claude/settings.local.json"),
+                drop_ins.join("10-site.json"),
+            ] {
+                for value in ["{}", "null", "false", "{\"excludedCommands\": [\"git\"]}"] {
+                    fs::write(&layer, format!("{{\"sandbox\": {value}}}")).unwrap();
+                    let judged = f.guard("home");
+                    assert_eq!(judged.is_ok(), !compose, "{}: {value}", layer.display());
+                    if let Err(refused) = judged {
+                        let told = refused.to_string();
+                        assert!(
+                            told.contains("another settings layer has a sandbox key"),
+                            "{told}"
+                        );
+                    }
+                }
+                fs::write(&layer, "{\"disableSkillShellExecution\": false}").unwrap();
+                assert_eq!(f.guard("home").is_ok(), !compose, "{}", layer.display());
+                fs::write(&layer, "{\"model\": \"fixture\"}").unwrap();
+                f.guard("home").unwrap();
+                // The same layer, changed while a session runs.
+                let running = f.guard("home").unwrap();
+                fs::write(&layer, "{\"sandbox\": {}}").unwrap();
+                running.check_configuration().unwrap_err();
+                fs::remove_file(&layer).unwrap();
+            }
+        }
     }
 }

@@ -2,13 +2,20 @@
 //! commands run one level further in, in the sandbox that Claude Code builds itself. `THREAT_MODEL.md`
 //! section 5 says what that gives and what it gives up.
 //!
-//! So far this module only decides whether a session may ask for that mode. No session can start
-//! in it yet.
+//! So far this module decides whether a session may ask for that mode, and generates the settings
+//! that turn the vendor's sandbox on. No session can start in it yet.
 
-use crate::config::{Config, SandboxMode};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::{AuthMode, Config, SandboxMode};
 use crate::error::{Result, TaintLockError};
 use crate::hook_guard::HookLaunch;
 use crate::hook_policy::HookVendor;
+use crate::sandbox::{expand_path, resolve_canonical_path, resolved_deny_read};
 
 /// Paths under the home directory that hold credentials or an agent's own state. The shell never
 /// sees them, and no policy entry can bind one of them into the box for it.
@@ -31,6 +38,13 @@ pub const COMPOSE_SENSITIVE_HOME: [&str; 17] = [
     ".claude.json",
     ".codex",
 ];
+
+/// Ports on the loopback of the box. It has a network namespace of its own, so they cannot collide
+/// with the host, and they lie below the range the kernel hands out by itself. Being fixed, they can
+/// stand in settings that are pinned by digest.
+pub const BOX_AGENT_PORT: u16 = 28771;
+pub const BOX_SHELL_PORT: u16 = 28772;
+pub const BOX_SOCKS_PORT: u16 = 28773;
 
 pub(crate) const NOTICE: &str =
     "taintlock notice: compose mode: the agent's shell runs inside Claude Code's sandbox and \
@@ -105,6 +119,66 @@ impl ComposePlan {
     /// The last check, for as long as the box itself does not exist.
     pub(crate) fn available() -> Result<()> {
         Err(refuse("not available in this build"))
+    }
+}
+
+/// What the pinned vendor settings deny to the shell: absolute paths, sorted, each once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeRender {
+    pub deny_read: Vec<PathBuf>,
+    pub deny_write: Vec<PathBuf>,
+}
+
+impl ComposeRender {
+    /// The lists for one policy, home and workspace. `base_dir` is the directory of the policy file
+    /// and `manifest` the hook manifest, which tells where everything else is.
+    pub fn from_policy(
+        cfg: &Config,
+        workspace: &Path,
+        base_dir: &Path,
+        home: &Path,
+        manifest: &Path,
+    ) -> Result<Self> {
+        let home = resolve_canonical_path(home);
+        let resolved =
+            |entry: &String| resolve_canonical_path(&expand_path(entry, workspace, &home));
+        let mut deny_read = BTreeSet::from([manifest.to_path_buf()]);
+        deny_read.extend(COMPOSE_SENSITIVE_HOME.map(|p| resolve_canonical_path(&home.join(p))));
+        deny_read.extend(resolved_deny_read(cfg, workspace, base_dir, &home));
+        if cfg.profile.auth_mode == AuthMode::OauthCompat {
+            deny_read.extend(cfg.sandbox.allow_oauth_paths.iter().map(resolved));
+        }
+        let deny_write: BTreeSet<_> = cfg.sandbox.deny_write.iter().map(resolved).collect();
+        for path in deny_read.iter().chain(&deny_write) {
+            // The vendor skips what looks like a pattern to it, and then nothing denies the path.
+            let plain = path
+                .to_str()
+                .is_some_and(|p| !p.contains(['*', '?', '[', ']']));
+            if !plain {
+                return Err(refuse(format!(
+                    "the denied path {} looks like a pattern to the vendor sandbox",
+                    path.display()
+                )));
+            }
+        }
+        Ok(Self {
+            deny_read: deny_read.into_iter().collect(),
+            deny_write: deny_write.into_iter().collect(),
+        })
+    }
+
+    /// The `sandbox` entry of the pinned settings: on, strict, and without a way around it.
+    pub(crate) fn vendor_sandbox(&self) -> Value {
+        json!({
+            "enabled": true,
+            "failIfUnavailable": true,
+            "allowUnsandboxedCommands": false,
+            "autoAllowBashIfSandboxed": false,
+            "excludedCommands": [],
+            "network": {"httpProxyPort": BOX_SHELL_PORT, "socksProxyPort": BOX_SOCKS_PORT},
+            "filesystem": {"denyRead": self.deny_read, "denyWrite": self.deny_write},
+        })
     }
 }
 

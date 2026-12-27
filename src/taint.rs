@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -34,6 +35,7 @@ pub enum GateClosure {
     AuditFailed,
     OrphanCompletion,
     HookConfigChanged,
+    UnsandboxedShell,
 }
 
 impl GateClosure {
@@ -44,6 +46,7 @@ impl GateClosure {
             Self::AuditFailed => "an audit record could not be written",
             Self::OrphanCompletion => "a tool completed without an admitted hook call",
             Self::HookConfigChanged => "the hook configuration changed during the session",
+            Self::UnsandboxedShell => "a shell call reported that it ran outside the sandbox",
         }
     }
 
@@ -495,6 +498,7 @@ pub struct TaintEngine {
     mcp_servers: Vec<McpServerConfig>,
     policy_sha256: String,
     hooks: Mutex<HookLedger>,
+    compose_shell: AtomicBool,
 }
 
 impl fmt::Debug for TaintEngine {
@@ -518,6 +522,7 @@ impl TaintEngine {
             mcp_servers: cfg.mcp_servers.clone(),
             policy_sha256: cfg.decision_policy_sha256()?,
             hooks: Mutex::new(HookLedger::default()),
+            compose_shell: AtomicBool::new(false),
         })
     }
 
@@ -588,9 +593,20 @@ impl TaintEngine {
         self.hooks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the policy refuses the shell to an agent. Its command is unknown, so all of them are.
+    /// The session runs in compose mode: the vendor's sandbox confines every shell call, and its
+    /// network is decided where it leaves the box. Called once, before the session starts.
+    pub fn enable_compose_shell(&self) {
+        self.compose_shell.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn compose_shell(&self) -> bool {
+        self.compose_shell.load(Ordering::SeqCst)
+    }
+
+    /// Whether a shell call of the agent is refused before it runs, because the policy denies the
+    /// shell and nothing else confines it. Its command is unknown, so all of them are.
     pub(crate) fn denies_shell(&self) -> bool {
-        self.sink_policy.shell_network_write == TaintSinkAction::Deny
+        !self.compose_shell() && self.sink_policy.shell_network_write == TaintSinkAction::Deny
     }
 
     pub(crate) fn mcp_servers(&self) -> &[McpServerConfig] {

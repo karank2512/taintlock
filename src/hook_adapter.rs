@@ -55,9 +55,16 @@ pub const MAX_JSON_DEPTH: usize = 64;
 /// refusal for a fault that another attempt or another shell could get around.
 pub const SHELL_DENIED: &str = "TaintLock policy disables every shell call in this session (shell_network_write: deny); do not retry it or use another shell";
 
+/// What the agent is told when a session in compose mode refuses a call for that one parameter.
+pub const UNSANDBOXED_DENIED: &str = "TaintLock refused this shell call: it asked to run outside the sandbox (dangerouslyDisableSandbox), which this session never allows; do not set that parameter";
+
 const DENIED: &str = "TaintLock policy denied this call";
 
-/// The only text ever written to stdout, with one of the two fixed reasons above.
+/// The parameter of a Claude Code shell call that asks to run it outside the vendor's sandbox. The
+/// result of a call carries it too.
+const UNSANDBOXED_KEY: &str = "dangerouslyDisableSandbox";
+
+/// The only text ever written to stdout, with one of the three fixed reasons above.
 fn denial(reason: &str) -> String {
     format!(
         r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"{reason}"}}}}"#
@@ -169,17 +176,22 @@ impl Fault {
 }
 
 /// How a refusal by the policy is told to the vendor. The adapter derives it from the event it
-/// handles, never from text it was sent.
+/// handles and from fixed fields of the answer, never from text it was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Denial {
     Tool,
     Shell,
     SkillShell,
+    /// The call asks to leave the vendor's sandbox, in a session where that sandbox is required.
+    Unsandboxed,
 }
 
 impl Denial {
-    fn of(op: &IpcOp) -> Self {
+    fn of(op: &IpcOp, ack: &HookAck) -> Self {
         match op {
+            IpcOp::ObserveHookRead(call) if ack.unsandboxed && call.unsandboxed => {
+                Self::Unsandboxed
+            }
             IpcOp::ObserveHookSkillShell(_) => Self::SkillShell,
             // A remote call or a recorded review is refused under every policy.
             IpcOp::ObserveHookRead(call)
@@ -198,6 +210,7 @@ impl Denial {
         match self {
             Self::Tool => Some(denial(DENIED)),
             Self::Shell => Some(denial(SHELL_DENIED)),
+            Self::Unsandboxed => Some(denial(UNSANDBOXED_DENIED)),
             Self::SkillShell => None,
         }
     }
@@ -300,7 +313,7 @@ fn exchange(vendor: HookVendor, event: HookEvent) -> Checked<Option<Denial>> {
     verify_ack(&op, &ack, &session.id, &request_id)?;
     Ok(match ack.decision {
         HookDecision::Allow => None,
-        HookDecision::Deny => Some(Denial::of(&op)),
+        HookDecision::Deny => Some(Denial::of(&op, &ack)),
     })
 }
 
@@ -684,6 +697,11 @@ pub fn parse_event(
     {
         return Err(Fault::Contract);
     }
+    // Anything but a literal `false` counts, so an odd value is never taken for harmless.
+    let flagged = |field: &str| {
+        let value = object.get(field).and_then(|v| v.get(UNSANDBOXED_KEY));
+        value.is_some_and(|value| value != &Value::Bool(false))
+    };
     let call = HookToolCall {
         request_id: request_id.to_string(),
         vendor,
@@ -692,6 +710,9 @@ pub fn parse_event(
         turn: owned("turn_id"),
         agent: owned("agent_id"),
         tool_use_id: needed("tool_use_id")?,
+        unsandboxed: vendor == HookVendor::Claude
+            && is_shell(vendor, &tool_name)
+            && (flagged("tool_input") || flagged("tool_response")),
         payload_sha256: publish_payload_sha256(&tool_name, &object["tool_input"]),
         tool_name,
         mcp_server: object.get("mcp_server").map(server_identity).transpose()?,
@@ -1109,5 +1130,98 @@ mod tests {
         ] {
             assert_eq!(reported_outcome(&response), outcome, "{response}");
         }
+    }
+
+    fn flagged_calls(vendor: HookVendor, tool: &str, flag: Option<Value>) -> [HookToolCall; 3] {
+        let mut input = json!({"command": "TL_FAKE_ONLY_COMMAND"});
+        let mut result = json!({"stdout": "TL_FAKE_ONLY_OUTPUT"});
+        if let Some(flag) = &flag {
+            input["dangerouslyDisableSandbox"] = flag.clone();
+            result["dangerouslyDisableSandbox"] = flag.clone();
+        }
+        let plain = json!({"command": "TL_FAKE_ONLY_COMMAND"});
+        let event = |name: &str, input: &Value, result: Option<&Value>| {
+            let mut event = claude_pre(tool, input.clone());
+            event["hook_event_name"] = json!(name);
+            if vendor == HookVendor::Codex {
+                event["model"] = json!("fixture");
+                event["turn_id"] = json!("turn-1");
+            }
+            if let Some(result) = result {
+                event["tool_response"] = result.clone();
+            }
+            event
+        };
+        [
+            (HookEvent::PreToolUse, event("PreToolUse", &input, None)),
+            (
+                HookEvent::PostToolUse,
+                event("PostToolUse", &input, Some(&json!("done"))),
+            ),
+            (
+                HookEvent::PostToolUse,
+                event("PostToolUse", &plain, Some(&result)),
+            ),
+        ]
+        .map(|(kind, event)| {
+            let op = parse(vendor, kind, &event).unwrap();
+            let sent = serde_json::to_string(&op).unwrap();
+            assert!(!sent.contains("TL_FAKE_ONLY"), "{sent}");
+            assert!(!sent.contains("dangerously"), "{sent}");
+            match op {
+                IpcOp::ObserveHookRead(call) | IpcOp::ObserveHookPostTool(call) => {
+                    assert_eq!(sent.contains("unsandboxed"), call.unsandboxed, "{sent}");
+                    call
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn the_adapter_sends_one_boolean_and_no_command() {
+        for flag in [json!(true), json!("true"), json!(1), json!(null), json!({})] {
+            for call in flagged_calls(HookVendor::Claude, "Bash", Some(flag.clone())) {
+                assert!(call.unsandboxed, "{flag}");
+            }
+        }
+        for flag in [None, Some(json!(false))] {
+            for call in flagged_calls(HookVendor::Claude, "Bash", flag.clone()) {
+                assert!(!call.unsandboxed, "{flag:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_and_bash_are_treated_alike_and_codex_is_never_flagged() {
+        let flag = Some(json!(true));
+        for (vendor, tool, flagged) in [
+            (HookVendor::Claude, "Bash", true),
+            (HookVendor::Claude, "PowerShell", true),
+            // The parameter belongs to a shell. Elsewhere it is somebody else's word.
+            (HookVendor::Claude, "Agent", false),
+            (HookVendor::Codex, "Bash", false),
+            (HookVendor::Codex, "exec_command", false),
+        ] {
+            if tool == "Agent" {
+                let input = json!({"prompt": "x", "dangerouslyDisableSandbox": true});
+                let op = parse(vendor, HookEvent::PreToolUse, &claude_pre(tool, input)).unwrap();
+                assert!(!serde_json::to_string(&op).unwrap().contains("unsandboxed"));
+                continue;
+            }
+            for call in flagged_calls(vendor, tool, flag.clone()) {
+                assert_eq!(call.unsandboxed, flagged, "{vendor:?} {tool}");
+            }
+        }
+    }
+
+    /// The request of an ordinary shell call, byte for byte as before the flag existed.
+    #[test]
+    fn a_request_without_the_flag_has_todays_bytes() {
+        let [call, ..] = flagged_calls(HookVendor::Claude, "Bash", None);
+        assert_eq!(
+            serde_json::to_string(&call).unwrap(),
+            r#"{"request_id":"req","vendor":"claude","session_id":"sess_1","vendor_session":"vendor-1","turn":null,"agent":null,"tool_use_id":"toolu_1","tool_name":"Bash","remote_target":false,"review_only":false,"outcome":null}"#
+        );
     }
 }

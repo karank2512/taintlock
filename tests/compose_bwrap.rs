@@ -6,17 +6,22 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use taintlock::audit::verify_audit_log;
+use taintlock::audit::{verify_audit_log, AuditLogger};
+use taintlock::config::Config;
+use taintlock::hook_adapter::Fault;
 use taintlock::hook_guard;
 use taintlock::hook_policy::HookVendor;
+use taintlock::ipc::{IpcHandle, IpcServer};
+use taintlock::taint::{GateClosure, NonInteractiveDenyGate, TaintEngine};
 
 const CLAUDE: HookVendor = HookVendor::Claude;
 const CODEX: HookVendor = HookVendor::Codex;
@@ -129,8 +134,22 @@ audit:
         fs::create_dir(&dir).unwrap();
         let program = Some(self.program.as_path());
         let (manifest, content) =
-            hook_guard::emit(vendor, installed_bin(), &dir, None, program, false).unwrap();
+            hook_guard::emit(vendor, installed_bin(), &dir, None, program, false, None).unwrap();
         [manifest, content.config_path].map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// `hook-config emit --compose-sandbox` for the policy, home and workspace of this site.
+    fn emit_compose(&self) -> [String; 2] {
+        let dir = self.root.join("hooks/compose");
+        fs::create_dir(&dir).unwrap();
+        let mut emit = self.cli("hook-config");
+        emit.args(["emit", "--vendor", "claude", "--compose-sandbox"]);
+        emit.args(["--config", "policy.yaml", "--vendor-bin"]);
+        emit.arg(&self.program).arg("--output-dir").arg(&dir);
+        let out = emit.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        ["hook-manifest.json", "claude-settings.json"]
+            .map(|name| dir.join(name).to_string_lossy().into_owned())
     }
 
     fn cli(&self, subcommand: &str) -> Command {
@@ -167,6 +186,167 @@ audit:
         assert!(!self.audit().exists(), "{shown}: a session was recorded");
         let left = fs::read_dir(self.root.join("t")).unwrap().count();
         assert_eq!(left, 0, "{shown}: a session directory was left behind");
+    }
+}
+
+// --- the hook adapter against a supervisor in compose mode ----------------------------------------
+
+const SESSION: &str = "sess_0123456789abcdef";
+const MARKER: &str = "TL_FAKE_ONLY_g6c3";
+/// The whole answer to a call that asks to leave the sandbox.
+const UNSANDBOXED_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock refused this shell call: it asked to run outside the sandbox (dangerouslyDisableSandbox), which this session never allows; do not set that parameter"}}"#;
+/// The whole answer to a shell call that the policy refuses outside compose mode.
+const SHELL_DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy disables every shell call in this session (shell_network_write: deny); do not retry it or use another shell"}}"#;
+
+/// A supervisor without a command, reached through the real adapter process.
+struct Supervisor {
+    _site: Site,
+    audit: PathBuf,
+    engine: Arc<TaintEngine>,
+    ipc: IpcHandle,
+}
+
+impl Supervisor {
+    async fn start(shell: &str, compose: bool) -> Self {
+        let site = Site::new();
+        let text = fs::read_to_string(site.root.join("policy.yaml")).unwrap();
+        let rule = format!("shell_network_write: {shell}");
+        let text = text.replace("shell_network_write: prompt", &rule);
+        let engine = TaintEngine::new(&Config::from_yaml_str(&text).unwrap()).unwrap();
+        engine.require_hooks(CLAUDE);
+        if compose {
+            engine.enable_compose_shell();
+        }
+        let engine = Arc::new(engine);
+        let audit = site.audit();
+        let ipc = IpcServer::start(
+            site.root.join("s.sock"),
+            Arc::clone(&engine),
+            Arc::new(NonInteractiveDenyGate),
+            Some(Arc::new(Mutex::new(AuditLogger::open(&audit).unwrap()))),
+            SESSION,
+        )
+        .await
+        .unwrap();
+        let supervisor = Self {
+            _site: site,
+            audit,
+            engine,
+            ipc,
+        };
+        let start = supervisor.hook("SessionStart", json!({"source": "startup"}));
+        assert!(start.status.success(), "{}", stderr(&start));
+        supervisor
+    }
+
+    fn hook(&self, name: &str, extra: Value) -> Output {
+        let mut event = json!({
+            "session_id": "vendor-1", "transcript_path": "/fixture/none.jsonl", "cwd": "/fixture",
+            "hook_event_name": name,
+        });
+        let extra = extra.as_object().unwrap().clone();
+        event.as_object_mut().unwrap().extend(extra);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_taintlock"))
+            .args(["hook-adapter", "--vendor", "claude", "--event", name])
+            .env_clear()
+            .envs(self.ipc.child_env_vars())
+            .env("TAINTLOCK_SESSION_ID", SESSION)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(event.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    }
+}
+
+fn bash(id: &str, flag: Value) -> Value {
+    json!({
+        "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": {"command": MARKER, "dangerouslyDisableSandbox": flag},
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_asks_to_leave_the_sandbox_gets_one_fixed_answer() {
+    for shell in ["deny", "prompt"] {
+        let supervisor = Supervisor::start(shell, true).await;
+        for (id, flag) in [json!(true), json!("true"), json!(1), json!(null)]
+            .into_iter()
+            .enumerate()
+        {
+            let out = supervisor.hook("PreToolUse", bash(&format!("call_{id}"), flag));
+            assert_eq!(out.status.code(), Some(0));
+            let told = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(told, format!("{UNSANDBOXED_DENY}\n"));
+            assert!(out.stderr.is_empty());
+        }
+        let plain = supervisor.hook("PreToolUse", bash("plain", json!(false)));
+        assert!(plain.status.success() && plain.stdout.is_empty());
+        let log = events(&supervisor.audit);
+        assert_eq!(of_type(&log, "hook_tool_denied").len(), 4);
+        let raw = fs::read_to_string(&supervisor.audit).unwrap();
+        assert!(
+            !raw.contains(MARKER) && !raw.contains("dangerously"),
+            "{raw}"
+        );
+
+        // The same parameter in a session that is not in compose mode means nothing.
+        let supervisor = Supervisor::start(shell, false).await;
+        let out = supervisor.hook("PreToolUse", bash("call_1", json!(true)));
+        assert_eq!(out.status.code(), Some(0));
+        let told = String::from_utf8(out.stdout).unwrap();
+        let expected = match shell {
+            "deny" => format!("{SHELL_DENY}\n"),
+            _ => String::new(),
+        };
+        assert_eq!(told, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_from_outside_the_sandbox_is_blocked_and_final() {
+    let supervisor = Supervisor::start("prompt", true).await;
+    let mut call = bash("call_1", json!(false));
+    assert!(supervisor.hook("PreToolUse", call.clone()).status.success());
+    call["tool_response"] = json!({"stdout": MARKER, "dangerouslyDisableSandbox": true});
+    let out = supervisor.hook("PostToolUse", call);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stderr(&out), format!("{}\n", Fault::Refused.reason()));
+    let closure = supervisor.engine.gate_closure();
+    assert_eq!(closure, Some(GateClosure::UnsandboxedShell));
+    let log = events(&supervisor.audit);
+    let record = of_type(&log, "hook_unsandboxed_shell")[0];
+    assert_eq!(
+        (&record["surface"], &record["decision"]),
+        (&json!("shell"), &json!("deny"))
+    );
+    assert!(!fs::read_to_string(&supervisor.audit)
+        .unwrap()
+        .contains(MARKER));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skill_command_is_blocked_with_the_text_of_a_refused_event() {
+    for shell in ["deny", "prompt"] {
+        let supervisor = Supervisor::start(shell, true).await;
+        let mut skill = bash("skill_1", json!(false));
+        skill["command_name"] = json!(MARKER);
+        skill["command_source"] = json!("bundled");
+        skill["invoked_by"] = json!("other");
+        for _ in 0..2 {
+            let out = supervisor.hook("PreSkillShellCommand", skill.clone());
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            assert_eq!(stderr(&out), format!("{}\n", Fault::Refused.reason()));
+        }
+        let log = events(&supervisor.audit);
+        assert_eq!(of_type(&log, "hook_tool_denied").len(), 1);
+        assert_eq!(supervisor.engine.hook_status().outstanding, 0);
+        assert_eq!(supervisor.engine.gate_closure(), None);
     }
 }
 
@@ -276,6 +456,81 @@ fn a_launch_that_cannot_keep_compose_mode_is_refused() {
             let out = site.run(&[mode, options].concat(), &command);
             site.assert_refused(shown, &out, why);
         }
+    }
+}
+
+/// The settings of compose mode turn a sandbox on that cannot start under Landlock.
+#[test]
+fn a_compose_configuration_is_refused_in_default_mode() {
+    let site = Site::new();
+    let [manifest, settings] = site.emit_compose();
+    let hooks = ["--require-hooks", "claude", "--hook-manifest", &manifest];
+    let command = [site.program.to_str().unwrap(), "--settings", &settings];
+    let out = site.run(&hooks, &command);
+    site.assert_refused("run", &out, "turns the vendor sandbox on");
+    let path = format!("{}:/usr/bin:/bin", site.root.join("vendor").display());
+    let mut wrap = site.cli("wrap");
+    wrap.env("PATH", path)
+        .args(["claude", "--config", "policy.yaml", "--dry-run"])
+        .args(["--require-hooks", &manifest]);
+    let out = wrap.output().unwrap();
+    site.assert_refused("dry run", &out, "turns the vendor sandbox on");
+}
+
+/// Everything about the launch is right, except that the box does not exist yet.
+#[test]
+fn a_complete_launch_is_still_refused() {
+    let site = Site::new();
+    let [manifest, settings] = site.emit_compose();
+    let hooks = ["--require-hooks", "claude", "--hook-manifest", &manifest];
+    let command = [site.program.to_str().unwrap(), "--settings", &settings];
+    let out = site.run(&[&COMPOSE[..], &hooks].concat(), &command);
+    site.assert_refused("run", &out, "not available in this build");
+    // Settings for another policy are found first.
+    let policy = site.root.join("policy.yaml");
+    let text = fs::read_to_string(&policy).unwrap();
+    fs::write(&policy, text.replace("[~/.ssh]", "[~/.ssh, more.env]")).unwrap();
+    let out = site.run(&[&COMPOSE[..], &hooks].concat(), &command);
+    site.assert_refused("run", &out, "emit it again");
+}
+
+#[test]
+fn emit_compose_needs_claude_a_policy_and_a_vendor_binary() {
+    let site = Site::new();
+    let vendor = site.program.to_str().unwrap();
+    let dir = site.root.join("hooks");
+    let output = ["--output-dir", dir.to_str().unwrap()];
+    for (options, missing) in [
+        (
+            vec![
+                "--vendor",
+                "codex",
+                "--config",
+                "policy.yaml",
+                "--vendor-bin",
+                vendor,
+            ],
+            "Claude Code",
+        ),
+        (
+            vec!["--vendor", "claude", "--vendor-bin", vendor],
+            "--config",
+        ),
+        (
+            vec!["--vendor", "claude", "--config", "policy.yaml"],
+            "--vendor-bin",
+        ),
+    ] {
+        let mut emit = site.cli("hook-config");
+        emit.args(["emit", "--compose-sandbox"]);
+        let out = emit.args(output).args(options).output().unwrap();
+        assert!(!out.status.success(), "{missing}");
+        assert!(
+            stderr(&out).contains(missing),
+            "{missing}: {}",
+            stderr(&out)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{missing}");
     }
 }
 

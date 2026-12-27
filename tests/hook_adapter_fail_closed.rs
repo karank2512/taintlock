@@ -2377,8 +2377,16 @@ impl Project {
         git(&repo, &["remote", "add", "origin", "../remote.git"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
 
-        let (manifest, content) =
-            hook_guard::emit(vendor, installed_bin(), &config_dir, None, None, false).unwrap();
+        let (manifest, content) = hook_guard::emit(
+            vendor,
+            installed_bin(),
+            &config_dir,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         Self {
             _dir: dir,
             root,
@@ -2874,7 +2882,8 @@ async fn a_binary_replaced_during_a_session_is_found_afterwards() {
     fs::create_dir(&dir).unwrap();
     let bin = dir.join("taintlock");
     fs::copy(installed_bin(), &bin).unwrap();
-    let (manifest, content) = hook_guard::emit(CLAUDE, &bin, &dir, None, None, false).unwrap();
+    let (manifest, content) =
+        hook_guard::emit(CLAUDE, &bin, &dir, None, None, false, None).unwrap();
     project.manifest = manifest;
     project.config = content.config_path;
 
@@ -2994,8 +3003,16 @@ fn pinned_project() -> (Project, PathBuf) {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let out = project.root.join("pinned");
     fs::create_dir(&out).unwrap();
-    let (manifest, content) =
-        hook_guard::emit(CLAUDE, installed_bin(), &out, None, Some(&link), false).unwrap();
+    let (manifest, content) = hook_guard::emit(
+        CLAUDE,
+        installed_bin(),
+        &out,
+        None,
+        Some(&link),
+        false,
+        None,
+    )
+    .unwrap();
     assert_eq!(content.vendor_bin.as_ref().unwrap().path, real);
     project.manifest = manifest;
     project.config = content.config_path;
@@ -3327,7 +3344,8 @@ async fn a_handler_that_does_not_work_is_found_before_the_command_starts() {
         let installed = installed_bin().to_str().unwrap();
         fs::write(&bin, script.replace("INSTALLED", installed)).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
-        let (manifest, content) = hook_guard::emit(CLAUDE, &bin, &dir, None, None, false).unwrap();
+        let (manifest, content) =
+            hook_guard::emit(CLAUDE, &bin, &dir, None, None, false, None).unwrap();
         project.manifest = manifest;
         project.config = content.config_path;
         let steps = json!([{"shell": "echo > started"}, {"start": true}]);
@@ -3433,7 +3451,7 @@ fn preflight_accepts_only_the_generated_claude_settings() {
 fn each_vendor_gets_the_events_it_has() {
     let bin = Path::new("/opt/taintlock");
     let settings: Value =
-        serde_json::from_str(&hook_guard::render_config(CLAUDE, bin, false, false).unwrap())
+        serde_json::from_str(&hook_guard::render_config(CLAUDE, bin, false, false, None).unwrap())
             .unwrap();
     let hooks = settings["hooks"].as_object().unwrap();
     let names: Vec<_> = hooks.keys().map(String::as_str).collect();
@@ -3454,7 +3472,7 @@ fn each_vendor_gets_the_events_it_has() {
         });
         assert_eq!(*groups, json!([{"hooks": [handler]}]));
     }
-    let codex = hook_guard::render_config(CODEX, bin, true, false).unwrap();
+    let codex = hook_guard::render_config(CODEX, bin, true, false, None).unwrap();
     let registered: Vec<_> = codex
         .lines()
         .filter_map(|line| line.strip_prefix("[[hooks.")?.strip_suffix(".hooks]]"))
@@ -3469,7 +3487,7 @@ fn the_deny_shell_configuration_turns_skill_commands_off() {
     let setting = "disableSkillShellExecution";
     let bin = Path::new("/opt/taintlock");
     let render = |deny_shell| -> Value {
-        let text = hook_guard::render_config(CLAUDE, bin, false, deny_shell).unwrap();
+        let text = hook_guard::render_config(CLAUDE, bin, false, deny_shell, None).unwrap();
         serde_json::from_str(&text).unwrap()
     };
     let (open, mut strict) = (render(false), render(true));
@@ -3477,7 +3495,7 @@ fn the_deny_shell_configuration_turns_skill_commands_off() {
     assert_eq!(strict[setting], true);
     strict.as_object_mut().unwrap().remove(setting);
     assert_eq!(strict, open, "nothing else differs");
-    hook_guard::render_config(CODEX, bin, true, true).unwrap_err();
+    hook_guard::render_config(CODEX, bin, true, true, None).unwrap_err();
 
     let mut project = Project::new(CLAUDE);
     let recorded = fs::read_to_string(&project.manifest).unwrap();
@@ -3485,7 +3503,7 @@ fn the_deny_shell_configuration_turns_skill_commands_off() {
     let dir = project.root.join("strict");
     fs::create_dir(&dir).unwrap();
     let (path, manifest) =
-        hook_guard::emit(CLAUDE, installed_bin(), &dir, None, None, true).unwrap();
+        hook_guard::emit(CLAUDE, installed_bin(), &dir, None, None, true, None).unwrap();
     assert!(manifest.deny_shell);
     let layer = project.root.join("home/.claude/settings.json");
     fs::create_dir(layer.parent().unwrap()).unwrap();
@@ -3510,7 +3528,7 @@ fn preflight_refuses_codex_hooks_outside_the_managed_file() {
     let dir = project.root.join("home/.codex");
     fs::create_dir(&dir).unwrap();
     let (manifest, content) =
-        hook_guard::emit(CODEX, installed_bin(), &dir, None, None, false).unwrap();
+        hook_guard::emit(CODEX, installed_bin(), &dir, None, None, false, None).unwrap();
     project.manifest = manifest;
     project.config = content.config_path;
     assert_refused(&project, "/etc/codex/requirements.toml");
@@ -3542,7 +3560,8 @@ fn preflight_refuses_a_missing_or_swapped_binary() {
         fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
     };
     install("#!/bin/sh\nexit 2\n", 0o555);
-    let (manifest, content) = hook_guard::emit(CLAUDE, &bin, &dir, None, None, false).unwrap();
+    let (manifest, content) =
+        hook_guard::emit(CLAUDE, &bin, &dir, None, None, false, None).unwrap();
     project.manifest = manifest;
     project.config = content.config_path;
     project.preflight().unwrap();
