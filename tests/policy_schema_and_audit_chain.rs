@@ -8,6 +8,7 @@ use taintlock::audit::{
 };
 use taintlock::config::{AuthMode, Config};
 use taintlock::error::TaintLockError;
+use taintlock::lockfile::sha256_hex;
 
 fn full_valid_yaml() -> String {
     r#"version: 1
@@ -549,4 +550,129 @@ fn changed_audit_file_fails_closed() {
     }
     symlink(dir.path().join("truncate"), dir.path().join("alias")).unwrap();
     assert!(AuditLogger::open(dir.path().join("alias")).is_err());
+}
+
+// --- compose mode is opt-in ----------------------------------------------------------------------
+
+/// Text, decision policy and serialised form of the three starters, by SHA-256, as they were before
+/// compose mode existed.
+const STARTERS: [[&str; 3]; 3] = [
+    [
+        "43b655b4e7cd47b1986290748046016400558a8cfdcea677bc6599b517d91bb4",
+        "6988fde718ea333f07b14091c4cb3e259924f6ec4293785559fd6ff67ded3527",
+        "84ac90cbdc4adef085ae2fc717dd2585f8a8bc6b979b8e5a40d0152d24c5cfa0",
+    ],
+    [
+        "117d7aae93f8785242b099e1e5add6c5b6d43617158a8498abafdf7699d31b0e",
+        "6988fde718ea333f07b14091c4cb3e259924f6ec4293785559fd6ff67ded3527",
+        "6771a4a5978c9ca3b90ec4b553aa51c8577386423010277a685d694b3d9b308e",
+    ],
+    [
+        "8e2f4050ce270ba6fc54700751980627696865667443a7ddb1ed560ce36929bf",
+        "1183764a151fd1caf26f32bacaa2ea3ce7ebab1d8e7cea146feaac2264cbd8b6",
+        "63451078b0c7f874be099005cb277c81336fb1739525f96cff179babefebb3c6",
+    ],
+];
+
+fn starters() -> [String; 3] {
+    [
+        Config::starter_yaml(AuthMode::ApiKey),
+        Config::starter_yaml(AuthMode::OauthCompat),
+        Config::starter_codex_yaml(),
+    ]
+}
+
+#[test]
+fn starter_policies_and_their_hashes_do_not_change() {
+    for (text, [raw, decisions, _]) in starters().iter().zip(STARTERS) {
+        assert_eq!(sha256_hex(text.as_bytes()), raw);
+        let cfg = Config::from_yaml_str(text).unwrap();
+        assert_eq!(cfg.decision_policy_sha256().unwrap(), decisions);
+    }
+}
+
+#[test]
+fn a_policy_without_the_new_keys_serialises_as_before() {
+    for (text, [_, _, serialised]) in starters().iter().zip(STARTERS) {
+        let cfg = Config::from_yaml_str(text).unwrap();
+        let written = serde_yaml::to_string(&cfg).unwrap();
+        for key in ["mode:", "shell_hosts", "compose_read_paths"] {
+            let named = written.lines().any(|line| line.trim().starts_with(key));
+            assert!(!named, "{key} in {written}");
+        }
+        assert_eq!(sha256_hex(written.as_bytes()), serialised);
+        // Naming the defaults says the same as leaving them out.
+        let spelled = text
+            .replace("egress:\n", "egress:\n  shell_hosts: []\n")
+            .replace(
+                "sandbox:\n",
+                "sandbox:\n  mode: default\n  compose_read_paths: []\n",
+            );
+        assert_ne!(&spelled, text);
+        assert_eq!(Config::from_yaml_str(&spelled).unwrap(), cfg);
+    }
+}
+
+#[test]
+fn the_new_keys_parse_and_validate() {
+    let base = full_valid_yaml();
+    let with = |hosts: &str, mode: &str, paths: &str| {
+        let text = base
+            .replace("egress:\n", &format!("egress:\n  shell_hosts: {hosts}\n"))
+            .replace(
+                "sandbox:\n",
+                &format!("sandbox:\n  mode: {mode}\n  compose_read_paths: {paths}\n"),
+            );
+        Config::from_yaml_str(&text)
+    };
+    let plain = Config::from_yaml_str(&base).unwrap();
+    for mode in ["compose_bwrap", "default"] {
+        let cfg = with("[crates.io, 127.0.0.1]", mode, "[/opt/tools, ~/.rustup]").unwrap();
+        let written = serde_yaml::to_string(&cfg).unwrap();
+        for value in ["- 127.0.0.1", "- /opt/tools", "- ~/.rustup"] {
+            assert!(written.contains(value), "{written}");
+        }
+        let named = written.contains("mode: compose_bwrap");
+        assert_eq!(named, mode == "compose_bwrap", "{written}");
+        assert_eq!(Config::from_yaml_str(&written).unwrap(), cfg);
+        // They decide no sink, so the decision policy is the same one.
+        assert_eq!(
+            cfg.decision_policy_sha256().unwrap(),
+            plain.decision_policy_sha256().unwrap()
+        );
+    }
+
+    let refused =
+        |hosts: &str, mode: &str, paths: &str| with(hosts, mode, paths).unwrap_err().to_string();
+    let model = refused("[api.anthropic.com]", "default", "[]");
+    let why = "the shell door never serves a model host";
+    assert!(model.contains(why), "{model}");
+    for hosts in [
+        "[\"*.example.com\"]",
+        "[crates.io, crates.io]",
+        "[\"a:443\"]",
+    ] {
+        let message = refused(hosts, "default", "[]");
+        assert!(message.contains("egress.shell_hosts"), "{message}");
+    }
+    for path in [
+        "/",
+        "~",
+        "~/",
+        "~/../other",
+        "/opt/*",
+        "~/.ssh",
+        "~/.ssh/config",
+        "~/.claude",
+        "~/.codex/auth.json",
+        "~/.config/gh",
+        "~/.cargo/credentials.toml",
+        "~/.docker/config.json",
+    ] {
+        let message = refused("[]", "compose_bwrap", &format!("[\"{path}\"]"));
+        assert!(message.contains("compose_read_paths"), "{path}: {message}");
+    }
+    with("[]", "compose_bwrap", "[~/.config/ghostty, ~/.sshx]").unwrap();
+    let unknown = refused("[]", "bwrap", "[]");
+    assert!(unknown.contains("compose_bwrap"), "{unknown}");
 }

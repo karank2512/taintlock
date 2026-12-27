@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod ca;
 pub mod cli;
+pub mod compose;
 pub mod config;
 pub mod demo;
 pub mod error;

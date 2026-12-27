@@ -263,6 +263,7 @@ pub async fn run_observed(sc: &Scenario, mode: Mode, tl_bin: &Path) -> Result<Ob
                         upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
                         strict_sandbox: false,
                         hook_guard: None,
+                        compose: None,
                     },
                     &mut pty_out,
                 ),

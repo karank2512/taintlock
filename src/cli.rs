@@ -8,7 +8,8 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::audit::{absolute, explain_audit_entry, verify_audit_log, AuditLogger};
-use crate::config::{AuthMode, Config};
+use crate::compose;
+use crate::config::{AuthMode, Config, SandboxMode};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
 };
@@ -178,6 +179,10 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub strict_sandbox: bool,
 
+    /// How the command is confined. Without this option the policy's `sandbox.mode` decides.
+    #[arg(long, value_enum)]
+    pub sandbox_mode: Option<SandboxModeArg>,
+
     /// Require this vendor's hooks. Checks the files named in --hook-manifest before the command
     /// starts and refuses every sink until the vendor's session start hook reports.
     #[arg(long, value_enum, requires = "hook_manifest")]
@@ -200,6 +205,24 @@ pub struct RunArgs {
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxModeArg {
+    /// Seatbelt on macOS, Landlock on Linux.
+    Default,
+    /// Experimental, Linux only: a bubblewrap namespace box, with Claude Code's own sandbox inside
+    /// it for shell commands.
+    ComposeBwrap,
+}
+
+impl From<SandboxModeArg> for SandboxMode {
+    fn from(mode: SandboxModeArg) -> Self {
+        match mode {
+            SandboxModeArg::Default => Self::Default,
+            SandboxModeArg::ComposeBwrap => Self::ComposeBwrap,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -227,6 +250,10 @@ pub struct WrapArgs {
     /// Refuse to start unless the kernel enforces every requested confinement right (Linux).
     #[arg(long, default_value_t = false)]
     pub strict_sandbox: bool,
+
+    /// How the agent is confined. Without this option the policy's `sandbox.mode` decides.
+    #[arg(long, value_enum)]
+    pub sandbox_mode: Option<SandboxModeArg>,
 
     /// Require the agent's hooks, pinned by this manifest from `taintlock hook-config emit`.
     #[arg(long)]
@@ -689,6 +716,12 @@ fn handle_run(mut args: RunArgs) -> Result<u8> {
     // Fixed once, so that every later check and the log itself mean the same file.
     args.audit = args.audit.as_deref().map(absolute).transpose()?;
     let cfg = Config::from_file(&args.config)?;
+    let compose = compose::requested(args.sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
+    if compose.is_none() {
+        if let Some(notice) = compose::unused_keys_notice(&cfg) {
+            eprintln!("{notice}");
+        }
+    }
     require_host_prerequisite()?;
     let config_dir = config_parent(&args.config).to_path_buf();
 
@@ -774,6 +807,7 @@ fn handle_run(mut args: RunArgs) -> Result<u8> {
         upstream_extra_roots: Vec::new(),
         strict_sandbox: args.strict_sandbox,
         hook_guard,
+        compose,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -813,13 +847,19 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
 
     if args.dry_run {
         let cfg = validate_preflight_policy(&args.config)?;
-        let enforcement = ShellEnforcement::plan(
-            cfg.taint.on_untrusted_read.shell_network_write,
+        let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
+        let compose = compose::requested(args.sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
+        let enforcement = ShellEnforcement::for_mode(
+            compose.is_some(),
+            shell_policy,
             guard.as_ref().map(|guard| (vendor, guard.launch())),
             args.enable_shims,
         )?;
         enforcement.check_configuration(guard.as_ref())?;
-        if let Some(notice) = enforcement.notice() {
+        if compose.is_some() {
+            compose::ComposePlan::available()?;
+        }
+        if let Some(notice) = enforcement.notice(shell_policy) {
             eprintln!("{notice}");
         }
         println!(
@@ -827,6 +867,9 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
             target.binary_name(),
             args.enable_shims
         );
+        if compose.is_some() {
+            println!("sandbox_mode=compose_bwrap: bubblewrap trial not run");
+        }
         if guard.is_some() {
             println!("hooks: pinned files and settings layers match; hook delivery not checked");
         }
@@ -845,6 +888,7 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         pending_ttl_ms: None,
         job_key: None,
         strict_sandbox: args.strict_sandbox,
+        sandbox_mode: args.sandbox_mode,
         require_hooks: guard.is_some().then_some(vendor),
         hook_manifest: args.require_hooks,
         hook_start_timeout_ms: 30_000,

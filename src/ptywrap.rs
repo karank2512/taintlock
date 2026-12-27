@@ -14,7 +14,8 @@ use crate::audit::{
     absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
 };
 use crate::ca::SessionCa;
-use crate::config::{Config, TaintSinkAction};
+use crate::compose::{self, ComposeOptions, ComposePlan};
+use crate::config::{Config, SandboxMode, TaintSinkAction};
 use crate::error::{Result, TaintLockError};
 use crate::hook_guard::{HookGuard, HookGuardOptions, HookLaunch, REMOVED_ENV};
 use crate::hook_policy::{HookVendor, INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
@@ -58,6 +59,8 @@ pub struct SupervisorRunOptions {
     pub strict_sandbox: bool,
     /// Require verified vendor hooks and a session start receipt.
     pub hook_guard: Option<HookGuardOptions>,
+    /// Compose mode instead of the platform's confinement. `None` follows the policy.
+    pub compose: Option<ComposeOptions>,
 }
 
 /// How often a guarded session checks its hook configuration and gates.
@@ -285,10 +288,26 @@ pub(crate) enum ShellEnforcement {
     Denied,
     /// The shims ask about the programs they cover, if those are found through `PATH`.
     PathShimsPartial,
+    /// The vendor's own sandbox confines the shell, and one listener decides about its network.
+    ComposeSandbox,
     None,
 }
 
 impl ShellEnforcement {
+    /// The plan of a session in the default mode or in compose mode.
+    pub(crate) fn for_mode(
+        compose: bool,
+        policy: TaintSinkAction,
+        hooks: Option<(HookVendor, HookLaunch)>,
+        enable_shims: bool,
+    ) -> Result<Self> {
+        if !compose {
+            return Self::plan(policy, hooks, enable_shims);
+        }
+        ComposePlan::check(hooks, enable_shims)?;
+        Ok(Self::ComposeSandbox)
+    }
+
     /// Refuse a `deny` that this launch could not keep. Only a hook sees a shell call before it
     /// runs, and only the pinned program is known to be the one that registered it. An approval
     /// mode answers questions that come up later, so it makes no difference here.
@@ -320,8 +339,16 @@ impl ShellEnforcement {
         }
     }
 
-    /// Refuse a hook configuration that leaves shell commands in skills to the hook alone.
+    /// Refuse a hook configuration that leaves shell commands in skills to the hook alone, or that
+    /// is for the other mode.
     pub(crate) fn check_configuration(self, guard: Option<&HookGuard>) -> Result<()> {
+        // No configuration can turn the vendor's sandbox on yet.
+        if self == Self::ComposeSandbox {
+            return Err(compose::refuse(
+                "the hook configuration does not turn the vendor sandbox on; emit it with \
+                 --compose-sandbox",
+            ));
+        }
         if self == Self::Denied && !guard.is_some_and(|guard| guard.manifest().deny_shell) {
             return Err(TaintLockError::Hook(
                 "the policy says `shell_network_write: deny`, but the hook configuration leaves \
@@ -337,16 +364,23 @@ impl ShellEnforcement {
         match self {
             Self::Denied => "shell_denied",
             Self::PathShimsPartial => "path_shims_partial",
+            Self::ComposeSandbox => "compose_sandbox",
             Self::None => "none",
         }
     }
 
     /// What the operator is told before the command starts.
-    pub(crate) fn notice(self) -> Option<&'static str> {
-        (self == Self::Denied).then_some(
-            "taintlock notice: `shell_network_write: deny` disables every shell call of the \
-             agent, from the first one on, harmless ones included; the default `prompt` does not",
-        )
+    pub(crate) fn notice(self, policy: TaintSinkAction) -> Option<&'static str> {
+        match (self, policy) {
+            (Self::Denied, _) => Some(
+                "taintlock notice: `shell_network_write: deny` disables every shell call of the \
+                 agent, from the first one on, harmless ones included; the default `prompt` does \
+                 not",
+            ),
+            (Self::ComposeSandbox, TaintSinkAction::Prompt) => Some(compose::NOTICE),
+            (Self::ComposeSandbox, TaintSinkAction::Deny) => Some(compose::DENY_NOTICE),
+            (Self::PathShimsPartial | Self::None, _) => None,
+        }
     }
 }
 
@@ -367,7 +401,9 @@ pub async fn run_supervised(
     let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
     let hooks = options.hook_guard.as_ref();
     let hooks = hooks.map(|guard| (guard.vendor, guard.launch));
-    let shell_enforcement = ShellEnforcement::plan(shell_policy, hooks, options.enable_shims)?;
+    let compose = options.compose.is_some() || cfg.sandbox.mode == SandboxMode::ComposeBwrap;
+    let shell_enforcement =
+        ShellEnforcement::for_mode(compose, shell_policy, hooks, options.enable_shims)?;
 
     let home_dir = match options.home_dir_override {
         Some(h) => h,
@@ -382,6 +418,9 @@ pub async fn run_supervised(
         .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
         .transpose()?;
     shell_enforcement.check_configuration(hook_guard.as_ref())?;
+    if compose {
+        ComposePlan::available()?;
+    }
     let command = match &hook_guard {
         Some(guard) => guard.bound_command(&options.command),
         None => options.command,
@@ -591,7 +630,7 @@ pub async fn run_supervised(
         return Err(err);
     }
 
-    if let Some(notice) = shell_enforcement.notice() {
+    if let Some(notice) = shell_enforcement.notice(shell_policy) {
         eprintln!("{notice}");
     }
 
@@ -1075,6 +1114,7 @@ mod session_preflight_tests {
             upstream_extra_roots: Vec::new(),
             strict_sandbox: false,
             hook_guard: None,
+            compose: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

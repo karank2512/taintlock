@@ -169,6 +169,7 @@ echo "CHARGE=$CHARGE_RESP"
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
                 strict_sandbox: false,
                 hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )
@@ -355,6 +356,7 @@ fi
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
                 strict_sandbox: false,
                 hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )
@@ -464,6 +466,7 @@ python3 -c 'import app; assert app.add(10, 20) == 30; print("POST_TAINT_TEST=PAS
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
                 strict_sandbox: false,
                 hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )

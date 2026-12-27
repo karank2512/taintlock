@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::compose::COMPOSE_SENSITIVE_HOME;
 use crate::error::{Result, TaintLockError};
 use crate::lockfile::{canonical_json_string, sha256_hex};
 use crate::provenance::is_canonical_origin;
@@ -59,6 +60,9 @@ pub struct EgressConfig {
     pub tunnel_hosts: Vec<String>,
     #[serde(default)]
     pub llm_hosts: Vec<String>,
+    /// Hosts a sandboxed shell may tunnel to. Read in compose mode only; none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,28 @@ pub struct SandboxConfig {
     pub deny_write: Vec<String>,
     #[serde(default)]
     pub allow_oauth_paths: Vec<String>,
+    /// How the agent is confined. Only the opt-in compose mode is ever written out.
+    #[serde(default, skip_serializing_if = "SandboxMode::is_default")]
+    pub mode: SandboxMode,
+    /// More paths the namespace box shows read-only, such as toolchains. Read in compose mode only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compose_read_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Seatbelt on macOS, Landlock on Linux.
+    #[default]
+    Default,
+    /// An outer bubblewrap box with the vendor's own shell sandbox inside it. Linux only.
+    ComposeBwrap,
+}
+
+impl SandboxMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +290,13 @@ impl Config {
                     host
                 )));
             }
+        }
+
+        let shell_set = validate_host_list(&self.egress.shell_hosts, "egress.shell_hosts")?;
+        if let Some(host) = shell_set.intersection(&llm_set).next() {
+            return Err(TaintLockError::ConfigValidation(format!(
+                "egress.shell_hosts entry '{host}' is also in egress.llm_hosts; the shell door never serves a model host"
+            )));
         }
 
         validate_secrets(&self.secrets, &intercept_set)?;
@@ -438,6 +471,21 @@ fn validate_sandbox(sandbox: &SandboxConfig, auth_mode: AuthMode) -> Result<()> 
         validate_non_empty_clean(entry, "sandbox.deny_write")?;
     }
 
+    for entry in &sandbox.compose_read_paths {
+        validate_narrow_path(entry, "sandbox.compose_read_paths")?;
+        let trimmed = entry.trim();
+        for sensitive in COMPOSE_SENSITIVE_HOME {
+            let below = trimmed
+                .strip_prefix("~/")
+                .is_some_and(|path| Path::new(path).starts_with(sensitive));
+            if below {
+                return Err(TaintLockError::ConfigValidation(format!(
+                    "sandbox.compose_read_paths cannot grant access to sensitive path '{entry}'"
+                )));
+            }
+        }
+    }
+
     match auth_mode {
         AuthMode::ApiKey => {
             if !sandbox.allow_oauth_paths.is_empty() {
@@ -449,19 +497,8 @@ fn validate_sandbox(sandbox: &SandboxConfig, auth_mode: AuthMode) -> Result<()> 
         }
         AuthMode::OauthCompat => {
             for entry in &sandbox.allow_oauth_paths {
-                validate_non_empty_clean(entry, "sandbox.allow_oauth_paths")?;
+                validate_narrow_path(entry, "sandbox.allow_oauth_paths")?;
                 let trimmed = entry.trim();
-                if trimmed == "/"
-                    || trimmed == "~"
-                    || trimmed == "~/"
-                    || trimmed.contains("..")
-                    || trimmed.contains('*')
-                {
-                    return Err(TaintLockError::ConfigValidation(format!(
-                        "sandbox.allow_oauth_paths entry '{}' is too broad or uses path traversal",
-                        entry
-                    )));
-                }
                 for forbidden in FORBIDDEN_OAUTH_PREFIXES {
                     if trimmed == *forbidden || trimmed.starts_with(&format!("{}/", forbidden)) {
                         return Err(TaintLockError::ConfigValidation(format!(
@@ -474,6 +511,18 @@ fn validate_sandbox(sandbox: &SandboxConfig, auth_mode: AuthMode) -> Result<()> 
         }
     }
 
+    Ok(())
+}
+
+/// Refuse an entry that grants a whole disk or home, or that needs interpretation.
+fn validate_narrow_path(entry: &str, field: &str) -> Result<()> {
+    validate_non_empty_clean(entry, field)?;
+    let trimmed = entry.trim();
+    if ["/", "~", "~/"].contains(&trimmed) || trimmed.contains("..") || trimmed.contains('*') {
+        return Err(TaintLockError::ConfigValidation(format!(
+            "{field} entry '{entry}' is too broad or uses path traversal"
+        )));
+    }
     Ok(())
 }
 

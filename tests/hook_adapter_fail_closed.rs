@@ -2460,6 +2460,7 @@ impl Project {
             upstream_extra_roots: Vec::new(),
             strict_sandbox: false,
             hook_guard: Some(guard),
+            compose: None,
         }
     }
 
