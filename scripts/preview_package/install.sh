@@ -1,5 +1,5 @@
 #!/bin/sh
-# User-local installer for an UNSIGNED TaintLock preview bundle (Linux x86_64).
+# User-local installer for an UNSIGNED TaintLock preview bundle (Linux x86_64 or macOS arm64).
 #
 # Writes exactly two files: $PREFIX/bin/taintlock and
 # $PREFIX/share/taintlock/install-receipt (plus a backup of any binary that --force
@@ -26,8 +26,21 @@ die() {
     exit 1
 }
 sha_of() {
-    _line=$(sha256sum <"$1") || die "could not hash $1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        _line=$(sha256sum <"$1")
+    else
+        _line=$(shasum -a 256 <"$1") # macOS
+    fi || die "could not hash $1"
     printf '%s\n' "${_line%% *}"
+}
+check_sums() { # check every line of SHA256SUMS; only GNU sha256sum has --check --strict
+    while IFS= read -r _entry || [ -n "$_entry" ]; do
+        _name=${_entry#*"  "}
+        { [ -f "$here/$_name" ] && [ "$_entry" = "$(sha_of "$here/$_name")  $_name" ]; } || {
+            printf 'install.sh: SHA256SUMS does not match: %s\n' "$_name" >&2
+            return 1
+        }
+    done <"$here/SHA256SUMS"
 }
 field() { # field FILE KEY: read one key=value line as data; the file is never sourced
     sed -n "s/^$2=//p" "$1" | head -n 1
@@ -46,18 +59,26 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || die "this bundle supports Linux x86_64 only"
-command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify the bundle"
+host=$(uname -s)/$(uname -m)
+case $host in
+    Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
+    Darwin/arm64) target=aarch64-apple-darwin ;;
+    *) die "unsupported platform $host (supported: Linux/x86_64, Darwin/arm64)" ;;
+esac
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+    die "sha256sum or shasum is required to verify the bundle"
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 for f in taintlock BUNDLE-INFO SHA256SUMS; do
     [ -f "$here/$f" ] || die "incomplete bundle: $f is missing"
 done
-(cd "$here" && sha256sum --check --strict --quiet SHA256SUMS) ||
-    die "SHA-256 verification failed; nothing was installed"
+check_sums || die "SHA-256 verification failed; nothing was installed"
 new_sha=$(sha_of "$here/taintlock")
 grep -qxF "$new_sha  taintlock" "$here/SHA256SUMS" ||
     die "SHA256SUMS does not cover the taintlock binary; nothing was installed"
+built_for=$(field "$here/BUNDLE-INFO" target)
+[ "$built_for" = "$target" ] ||
+    die "this bundle is for $built_for, but this host is $host; nothing was installed"
 if [ -n "$expected" ] && [ "$expected" != "$new_sha" ]; then
     die "binary digest differs from --expect-binary-sha256; nothing was installed"
 fi
@@ -156,8 +177,12 @@ stage=$(mktemp "$bin_dir/.taintlock-install.XXXXXX")
 cp -- "$here/taintlock" "$stage"
 chmod 755 "$stage"
 [ "$(sha_of "$stage")" = "$new_sha" ] || die "staged copy does not match; nothing was installed"
-version=$("$stage" --version) ||
-    die "the binary does not run here (this bundle needs glibc $(field "$here/BUNDLE-INFO" glibc_floor) or newer)"
+case $target in
+    *-linux-gnu) needs="glibc $(field "$here/BUNDLE-INFO" glibc_floor) or newer" ;;
+    *) needs="macOS $(field "$here/BUNDLE-INFO" macos_minos) or newer, and macOS may block an \
+unsigned file that was downloaded with a browser" ;;
+esac
+version=$("$stage" --version) || die "the binary does not run here (this bundle needs $needs)"
 [ "$version" = "taintlock $(field "$here/BUNDLE-INFO" cargo_version)" ] ||
     die "unexpected version output: $version"
 

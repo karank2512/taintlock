@@ -58,7 +58,11 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
     if [ "$force" -eq 0 ]; then
         { [ -f "$dest" ] && [ ! -L "$dest" ]; } ||
             die "$dest is no longer the installed file; use --force to remove it"
-        line=$(sha256sum <"$dest") || die "could not hash $dest; nothing was removed"
+        if command -v sha256sum >/dev/null 2>&1; then
+            line=$(sha256sum <"$dest")
+        else
+            line=$(shasum -a 256 <"$dest") # macOS
+        fi || die "could not hash $dest; nothing was removed"
         [ "${line%% *}" = "$(field "$receipt" binary_sha256)" ] ||
             die "$dest changed since installation; use --force to remove it"
     fi

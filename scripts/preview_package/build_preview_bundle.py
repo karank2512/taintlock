@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Build an UNSIGNED Linux x86_64 TaintLock preview bundle.
+"""Build an UNSIGNED TaintLock preview bundle for this host (Linux x86_64 or macOS arm64).
 
-Produces, in a new directory outside the repository:
-  taintlock-<semver>-preview-linux-x86_64-unsigned.tar.gz
-  taintlock-<semver>-preview-linux-x86_64-unsigned.tar.gz.sha256
+Produces, in a new directory outside the repository, with PLATFORM linux-x86_64 or macos-arm64:
+  taintlock-<semver>-preview-PLATFORM-unsigned.tar.gz
+  taintlock-<semver>-preview-PLATFORM-unsigned.tar.gz.sha256
   candidate-manifest.json
+
+The root install.sh downloads the first two by exactly these names.
 
 No signing, tagging, uploading or root access. The tarball depends only on the source
 commit, the toolchain and this script; host facts go in the manifest alone. The manifest
@@ -22,12 +24,23 @@ import re
 import subprocess
 import sys
 import tarfile
-import tomllib
 from pathlib import Path
+
+if sys.version_info < (3, 12):  # macOS ships an older python3
+    raise SystemExit("FAIL: Python 3.12 or newer is needed")
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-TARGET = "x86_64-unknown-linux-gnu"
+# (system, machine) of the build host: platform label in the asset names, Cargo target.
+PLATFORMS = {
+    ("Linux", "x86_64"): ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+    ("Darwin", "arm64"): ("macos-arm64", "aarch64-apple-darwin"),
+}
+# Rust's own minimum for the macOS target. Set so that C code is compiled for it as well,
+# whatever the shell exports. The bundle records what the finished binary says.
+MACOS_DEPLOYMENT_TARGET = "11.0"
+MACOS_SYSTEM_LIBRARIES = ("/usr/lib/", "/System/Library/")
 # Everything that decides the compiled product, recorded as git object ids.
 PRODUCT_PATHS = ["Cargo.toml", "Cargo.lock", "src"]
 # Only these variables reach cargo, so ambient RUSTFLAGS, CARGO_PROFILE_* or
@@ -56,20 +69,39 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def host_platform():
+    """The platform label and Cargo target of this host. There is no cross-compilation."""
+    host = (platform.system(), platform.machine())
+    if host not in PLATFORMS:
+        fail(f"unsupported platform {'/'.join(host)} (supported: Linux/x86_64, Darwin/arm64)")
+    return PLATFORMS[host]
+
+
 def preview_version(cargo_version):
     """`0.1.0` -> `0.1.0-preview`; a version that is already a pre-release is unchanged."""
     return cargo_version if "-" in cargo_version else f"{cargo_version}-preview"
 
 
-def cargo_env(target_dir):
+def bundle_root(cargo_version, label):
+    return f"taintlock-{preview_version(cargo_version)}-{label}-unsigned"
+
+
+def checksum_line(digest, name):
+    """The only form that the root install.sh accepts."""
+    return f"{digest}  {name}\n"
+
+
+def cargo_env(target_dir, target):
     env = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["LC_ALL"] = "C"
+    if target.endswith("-apple-darwin"):
+        env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_DEPLOYMENT_TARGET
     return env
 
 
-def build_binary(target_dir):
-    env = cargo_env(target_dir)
+def build_binary(target_dir, target):
+    env = cargo_env(target_dir, target)
     cargo_home = Path(env.get("CARGO_HOME") or Path(env["HOME"]) / ".cargo").resolve()
     sysroot = run(["rustc", "--print", "sysroot"], env=env)
     # Local paths would otherwise be embedded in panic messages and C asserts.
@@ -88,12 +120,12 @@ def build_binary(target_dir):
 
     print("+ cargo build --locked --release", flush=True)
     proc = subprocess.run(
-        ["cargo", "build", "--locked", "--release", "--target", TARGET, "--bin", "taintlock"],
+        ["cargo", "build", "--locked", "--release", "--target", target, "--bin", "taintlock"],
         cwd=REPO, env=env,
     )
     if proc.returncode != 0:
         fail(f"cargo build exited {proc.returncode}")
-    binary = target_dir / TARGET / "release" / "taintlock"
+    binary = target_dir / target / "release" / "taintlock"
     data = binary.read_bytes()
     leaked = [new for old, new in remaps if old.encode() in data]
     if leaked or str(Path.home()).encode() in data:
@@ -106,7 +138,8 @@ def build_binary(target_dir):
     return binary, data, toolchain
 
 
-def inspect_abi(binary):
+def inspect_linux(binary):
+    """The GLIBC floor and the names of the shared libraries."""
     symbols = run(["objdump", "-T", str(binary)])
     versions = {
         tuple(int(p) for p in v.split(".")) for v in re.findall(r"GLIBC_(\d+(?:\.\d+)+)", symbols)
@@ -118,7 +151,48 @@ def inspect_abi(binary):
         fail(f"unresolved shared library:\n{ldd}")
     # Load addresses vary per run and library paths per distribution; keep the names.
     libraries = sorted({Path(line.split()[0]).name for line in ldd.splitlines() if line.strip()})
-    return ".".join(str(p) for p in max(versions)), libraries
+    return {"glibc_floor": ".".join(str(p) for p in max(versions))}, libraries
+
+
+def macos_libraries(listing):
+    """Install names in `otool -L` output. Anything macOS itself does not ship is refused."""
+    lines = [line.strip() for line in listing.splitlines() if line[:1].isspace() and line.strip()]
+    names = {line.partition(" (compatibility version ")[0] for line in lines}
+    if not names:
+        fail("otool -L lists no shared library")
+    foreign = sorted(n for n in names
+                     if not n.startswith(MACOS_SYSTEM_LIBRARIES) or ".." in n.split("/"))
+    if foreign:
+        fail(f"the binary needs libraries that are not part of macOS: {', '.join(foreign)}")
+    return sorted(names)
+
+
+def macos_build_version(load_commands):
+    """Minimum macOS and SDK in `otool -l` or `vtool -show-build` output, None if absent."""
+    found = []
+    for command in re.split(r"^Load command \d+$", load_commands, flags=re.MULTILINE)[1:]:
+        fields = dict(re.findall(r"^\s*(cmd|platform|minos|sdk)\s+(\S+)\s*$", command, re.MULTILINE))
+        if fields.get("cmd") == "LC_BUILD_VERSION":
+            found.append(fields)
+    if not found:
+        return None
+    # otool prints the platform as a number, vtool as a name.
+    if len(found) != 1 or found[0].get("platform") not in ("1", "MACOS"):
+        fail("the binary is not built for macOS alone")
+    versions = {"macos_minos": found[0].get("minos", ""), "macos_sdk": found[0].get("sdk", "")}
+    if not all(re.fullmatch(r"\d+(\.\d+)+", v) for v in versions.values()):
+        fail(f"unreadable LC_BUILD_VERSION: {versions}")
+    return versions
+
+
+def inspect_macos(binary):
+    """The minimum macOS, the SDK and the install names of the shared libraries."""
+    libraries = macos_libraries(run(["otool", "-L", str(binary)]))
+    versions = (macos_build_version(run(["otool", "-l", str(binary)]))
+                or macos_build_version(run(["vtool", "-show-build", str(binary)])))
+    if not versions:
+        fail("no LC_BUILD_VERSION found; cannot state a minimum macOS version")
+    return versions, libraries
 
 
 def compiled_packages(metadata):
@@ -184,14 +258,14 @@ def render_notices(packages):
     ])
 
 
-def third_party_notices(target_dir):
-    env = cargo_env(target_dir)
+def third_party_notices(target_dir, target):
+    env = cargo_env(target_dir, target)
     # The build fetched only what it compiles, while `cargo metadata` also reads
     # dev-dependencies. Fetch those first so that the listing itself is offline.
-    run(["cargo", "fetch", "--locked", "--target", TARGET], env=env)
+    run(["cargo", "fetch", "--locked", "--target", target], env=env)
     metadata = json.loads(run(
         ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-         "--filter-platform", TARGET], env=env))
+         "--filter-platform", target], env=env))
     notices = render_notices(compiled_packages(metadata))
     cargo_home = Path(env.get("CARGO_HOME") or Path(env["HOME"]) / ".cargo")
     private = {str(p) for base in (REPO, target_dir, cargo_home, Path.home())
@@ -231,6 +305,46 @@ def make_tarball(root_name, members, epoch):
     return packed.getvalue()
 
 
+def assemble(label, target, cargo_version, commit, epoch, abi, binary, notices):
+    """The candidate ID, the bundle's files and the tarball. Depends on the arguments and files
+    of this commit alone."""
+    candidate_id = f"taintlock-{preview_version(cargo_version)}+g{commit[:12]}.{label}.unsigned"
+    info = {
+        "product": "taintlock",
+        "cargo_version": cargo_version,
+        "candidate_id": candidate_id,
+        "source_commit": commit,
+        "target": target,
+        **abi,
+        "signed": "no",
+    }
+    members = {
+        "taintlock": (0o755, binary),
+        "LICENSE": (0o644, (REPO / "LICENSE").read_bytes()),
+        "THIRD_PARTY_NOTICES.txt": (0o644, notices),
+        "README.md": (0o644, (REPO / "README.md").read_bytes()),
+        "install.sh": (0o755, (HERE / "install.sh").read_bytes()),
+        "uninstall.sh": (0o755, (HERE / "uninstall.sh").read_bytes()),
+        "BUNDLE-INFO": (0o644, "".join(f"{k}={v}\n" for k, v in info.items()).encode()),
+    }
+    members["SHA256SUMS"] = (
+        0o644,
+        "".join(checksum_line(sha256(d), n) for n, (_, d) in sorted(members.items())).encode(),
+    )
+    return candidate_id, members, make_tarball(bundle_root(cargo_version, label), members, epoch)
+
+
+def build_host():
+    """Facts about this machine, for the manifest only."""
+    if platform.system() == "Darwin":
+        return {"kernel": platform.release(), "macos": platform.mac_ver()[0]}
+    return {
+        "kernel": platform.release(),
+        "lsm": read_optional("/sys/kernel/security/lsm"),
+        "glibc": " ".join(platform.libc_ver()),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out-dir", required=True, type=Path,
@@ -239,8 +353,7 @@ def main():
                         help="cargo target directory (default: $CARGO_TARGET_DIR, else target/)")
     args = parser.parse_args()
 
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        fail("this script builds on Linux x86_64 only")
+    label, target = host_platform()
     out_dir = args.out_dir.resolve()
     if out_dir == REPO or REPO in out_dir.parents:
         fail("--out-dir must be outside the repository")
@@ -253,8 +366,8 @@ def main():
 
     cargo_version = tomllib.loads((REPO / "Cargo.toml").read_text())["package"]["version"]
     target_dir = (args.target_dir or Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target"))
-    binary, binary_data, toolchain = build_binary(target_dir.resolve())
-    notices = third_party_notices(target_dir.resolve())
+    binary, binary_data, toolchain = build_binary(target_dir.resolve(), target)
+    notices = third_party_notices(target_dir.resolve(), target)
     if run(["git", "status", "--porcelain", "--untracked-files=all"]) or run(
         ["git", "rev-parse", "HEAD"]
     ) != commit:
@@ -263,35 +376,11 @@ def main():
     version_output = run([str(binary), "--version"])
     if version_output != f"taintlock {cargo_version}":
         fail(f"`taintlock --version` printed {version_output!r}, Cargo.toml says {cargo_version}")
-    glibc_floor, libraries = inspect_abi(binary)
+    abi, libraries = (inspect_macos if label == "macos-arm64" else inspect_linux)(binary)
 
-    semver = preview_version(cargo_version)
-    root_name = f"taintlock-{semver}-linux-x86_64-unsigned"
-    candidate_id = f"taintlock-{semver}+g{commit[:12]}.linux-x86_64.unsigned"
-    info = {
-        "product": "taintlock",
-        "cargo_version": cargo_version,
-        "candidate_id": candidate_id,
-        "source_commit": commit,
-        "target": TARGET,
-        "glibc_floor": glibc_floor,
-        "signed": "no",
-    }
-    members = {
-        "taintlock": (0o755, binary_data),
-        "LICENSE": (0o644, (REPO / "LICENSE").read_bytes()),
-        "THIRD_PARTY_NOTICES.txt": (0o644, notices),
-        "README.md": (0o644, (REPO / "README.md").read_bytes()),
-        "install.sh": (0o755, (HERE / "install.sh").read_bytes()),
-        "uninstall.sh": (0o755, (HERE / "uninstall.sh").read_bytes()),
-        "BUNDLE-INFO": (0o644, "".join(f"{k}={v}\n" for k, v in info.items()).encode()),
-    }
-    members["SHA256SUMS"] = (
-        0o644,
-        "".join(f"{sha256(d)}  {n}\n" for n, (_, d) in sorted(members.items())).encode(),
-    )
-    tarball = make_tarball(root_name, members, epoch)
-    tarball_name = f"{root_name}.tar.gz"
+    candidate_id, members, tarball = assemble(
+        label, target, cargo_version, commit, epoch, abi, binary_data, notices)
+    tarball_name = f"{bundle_root(cargo_version, label)}.tar.gz"
     tarball_sha = sha256(tarball)
 
     unverified = "not established by this build; "
@@ -313,7 +402,7 @@ def main():
         "version": {
             "cargo_toml": cargo_version,
             "cli_output": version_output,
-            "package": semver,
+            "package": preview_version(cargo_version),
             "git_tag": None,
         },
         "toolchain": toolchain,
@@ -325,15 +414,11 @@ def main():
         "tarball": {"name": tarball_name, "sha256": tarball_sha, "bytes": len(tarball)},
         "bundle_files": {n: sha256(d) for n, (_, d) in sorted(members.items())},
         "platform": {
-            "os": "linux",
-            "arch": "x86_64",
-            "target": TARGET,
-            "glibc_floor": glibc_floor,
-            "build_host": {
-                "kernel": platform.release(),
-                "lsm": read_optional("/sys/kernel/security/lsm"),
-                "glibc": " ".join(platform.libc_ver()),
-            },
+            "os": label.split("-")[0],
+            "arch": platform.machine(),
+            "target": target,
+            **abi,
+            "build_host": build_host(),
         },
         "verification_scope": {
             "hosted_ci": {
@@ -357,12 +442,13 @@ def main():
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / tarball_name).write_bytes(tarball)
-    (out_dir / f"{tarball_name}.sha256").write_text(f"{tarball_sha}  {tarball_name}\n")
+    (out_dir / f"{tarball_name}.sha256").write_text(checksum_line(tarball_sha, tarball_name))
     (out_dir / "candidate-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"candidate      {candidate_id}")
     print(f"binary sha256  {manifest['binary']['sha256']}")
     print(f"tarball sha256 {tarball_sha}")
-    print(f"glibc floor    {glibc_floor}")
+    for key, value in abi.items():
+        print(f"{key:<14} {value}")
     print(f"UNSIGNED bundle written to {out_dir}")
 
 

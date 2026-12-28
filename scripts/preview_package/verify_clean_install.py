@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Clean-install smoke test for an UNSIGNED TaintLock preview bundle.
 
+Runs on the platform the bundle was built for: Linux x86_64 or macOS arm64.
 Shares no code with the builder. It works from the bundle files alone, in a disposable
 directory outside any git checkout, and runs the whole cycle twice: once with an empty
 home and once with a populated one that must stay untouched.
@@ -16,9 +17,11 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -28,6 +31,10 @@ from pathlib import Path
 
 BUNDLE_FILES = {"taintlock", "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md", "install.sh",
                 "uninstall.sh", "BUNDLE-INFO", "SHA256SUMS"}
+PLATFORMS = {
+    ("Linux", "x86_64"): ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+    ("Darwin", "arm64"): ("macos-arm64", "aarch64-apple-darwin"),
+}
 LEDGER = "mock-sink-ledger.jsonl"
 PENDING_ID = re.compile(r"pend_[0-9a-f]{32}")
 
@@ -144,7 +151,7 @@ class Steps:
             entry["result"] = "PASS"
             return value
         except (CheckFailed, OSError, subprocess.SubprocessError, ValueError, KeyError,
-                tarfile.TarError) as err:
+                tarfile.TarError, struct.error) as err:
             entry["error"] = f"{type(err).__name__}: {err}"
             raise CheckFailed(name) from err
         finally:
@@ -165,6 +172,14 @@ def call(cmd, env, cwd, expect=0, timeout=60):
 # --- bundle --------------------------------------------------------------------------
 
 
+def host_platform():
+    """The label in the bundle name and the target, for this host."""
+    host = (platform.system(), platform.machine())
+    if host not in PLATFORMS:
+        raise SystemExit("FAIL: this smoke test runs on Linux x86_64 and macOS arm64 only")
+    return PLATFORMS[host]
+
+
 def check_bundle(bundle_dir):
     manifest_path = bundle_dir / "candidate-manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -178,10 +193,34 @@ def check_bundle(bundle_dir):
           "manifest does not describe this tarball")
     check(manifest["unsigned"] is True and tarball.name.endswith("-unsigned.tar.gz"),
           "bundle is not labelled unsigned")
+    label, target = host_platform()
+    check(tarball.name.endswith(f"-{label}-unsigned.tar.gz")
+          and manifest["platform"]["target"] == target, f"this host needs a {label} bundle")
     check(set(manifest["verification_scope"]) == {
         "hosted_ci", "clean_install", "platform_confinement", "live_vendor_compat"},
         "manifest must keep four separate verification fields")
     return tarball, manifest, digest, sha256(manifest_path)
+
+
+def platform_floor(binary):
+    """What the binary itself says it needs, read without any platform tool."""
+    if platform.system() == "Linux":
+        found = re.findall(rb"GLIBC_(\d+)\.(\d+)", binary)
+        check(found, "the binary names no GLIBC version")
+        return {"glibc_floor": "%d.%d" % max((int(a), int(b)) for a, b in found)}
+    # Mach-O 64-bit header: magic, CPU type (arm64), subtype, file type (executable), command count.
+    magic, cpu, _subtype, kind, count = struct.unpack_from("<5I", binary)
+    check((magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 2), "not an arm64 macOS executable")
+    offset, versions = 32, []
+    for _ in range(count):
+        command, size = struct.unpack_from("<2I", binary, offset)
+        check(size >= 8, "malformed load command")
+        if command == 0x32:  # LC_BUILD_VERSION: platform (1 is macOS), minimum version, SDK
+            versions.append(struct.unpack_from("<3I", binary, offset + 8))
+        offset += size
+    check(len(versions) == 1 and versions[0][0] == 1, "the binary is not built for macOS alone")
+    return {key: f"{v >> 16}.{v >> 8 & 255}" + (f".{v & 255}" if v & 255 else "")
+            for key, v in zip(("macos_minos", "macos_sdk"), versions[0][1:])}
 
 
 def extract(tarball, manifest, dest):
@@ -201,10 +240,10 @@ def extract(tarball, manifest, dest):
     check(actual["taintlock"] == manifest["binary"]["sha256"], "binary digest mismatch")
     info = dict(line.split("=", 1) for line in (bundle / "BUNDLE-INFO").read_text().splitlines())
     check(info["source_commit"] == manifest["source"]["commit"]
-          and info["candidate_id"] == manifest["candidate_id"], "BUNDLE-INFO disagrees")
-    found = re.findall(rb"GLIBC_(\d+)\.(\d+)", (bundle / "taintlock").read_bytes())
-    floor = max((int(a), int(b)) for a, b in found)
-    check("%d.%d" % floor == manifest["platform"]["glibc_floor"], "GLIBC floor mismatch")
+          and info["candidate_id"] == manifest["candidate_id"]
+          and info["target"] == manifest["platform"]["target"], "BUNDLE-INFO disagrees")
+    for key, value in platform_floor((bundle / "taintlock").read_bytes()).items():
+        check(value == manifest["platform"][key] == info[key], f"{key} mismatch")
     return bundle
 
 
@@ -336,6 +375,11 @@ def hold(user):
     tools.mkdir()
     (tools / "gh").write_text(CANARY_GH)
     (tools / "gh").chmod(0o755)
+    if platform.system() == "Darwin":
+        # /usr/bin/python3 is a stub there: it needs developer tools and writes caches to the home.
+        (tools / "python3").write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B -I "$@"\n')
+        (tools / "python3").chmod(0o755)
     user.tl("validate", "--config", "taintlock.yaml")
     proc = user.tl(
         "run", "--config", "taintlock.yaml", "--non-interactive", "hold",
@@ -361,6 +405,25 @@ def evidence(user):
     return {str(p): snapshot(p) for p in (user.pending, user.sink, user.proj)}
 
 
+def wait_until_blocked(proc):
+    """Wait until the review is stuck on the full pipe, or has ended."""
+    if platform.system() == "Darwin":
+        # No /proc there. A review takes far less than this, so one still running is stuck.
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+        try:
+            if "pipe" in Path(f"/proc/{proc.pid}/wchan").read_text():
+                return
+        except OSError:
+            return
+
+
 def interrupted_review(user, pending_id, state):
     """SIGKILL a review while it is blocked writing its report, then open it again."""
     before = evidence(user)
@@ -368,7 +431,8 @@ def interrupted_review(user, pending_id, state):
     try:
         # Fill the pipe so the review cannot finish writing before it is killed.
         os.set_blocking(write_end, False)
-        fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)
+        if hasattr(fcntl, "F_SETPIPE_SZ"):  # Linux only; a full pipe of any size will do
+            fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)
         try:
             while True:
                 os.write(write_end, b"x")
@@ -381,14 +445,7 @@ def interrupted_review(user, pending_id, state):
             env=user.env, cwd=user.proj, stdin=subprocess.DEVNULL, stdout=write_end,
             stderr=subprocess.DEVNULL)
         try:
-            deadline = time.monotonic() + 10
-            blocked = False
-            while time.monotonic() < deadline and proc.poll() is None and not blocked:
-                time.sleep(0.05)
-                try:
-                    blocked = "pipe" in Path(f"/proc/{proc.pid}/wchan").read_text()
-                except OSError:
-                    break
+            wait_until_blocked(proc)
             check(proc.poll() is None, "review ended before it could be interrupted")
         finally:
             proc.kill()
@@ -445,8 +502,10 @@ def uninstall(user, bundle):
     expected = {"home", "t", "proj", "pending", "mock-sink"}
     check({p.name for p in user.root.iterdir()} == expected, "unexpected files beside the home")
     check(list(user.tmp.iterdir()) == [], "files were left in TMPDIR")
-    call(["sh", "-c", "command -v taintlock"], user.env, user.root, expect=None if shutil.which(
-        "taintlock", path="/usr/bin:/bin") else 127)
+    # The status for "not found" differs between shells: 127 in dash, 1 in bash.
+    found = call(["sh", "-c", "command -v taintlock"], user.env, user.root, expect=None)
+    check(found.returncode != 0 or shutil.which("taintlock", path="/usr/bin:/bin"),
+          "taintlock is still on PATH")
 
 
 def cycle(step, label, user, bundle, manifest, work):
@@ -476,12 +535,13 @@ def cycle(step, label, user, bundle, manifest, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bundle-dir", required=True, type=Path)
-    parser.add_argument("--work-root", type=Path, default=Path(tempfile.gettempdir()),
+    # The per-user temporary directory of macOS is too long for the session's socket path.
+    default_root = "/tmp" if platform.system() == "Darwin" else tempfile.gettempdir()
+    parser.add_argument("--work-root", type=Path, default=Path(default_root),
                         help="where to create the disposable directory (keep the path short)")
     parser.add_argument("--report", type=Path, help="write a JSON report here")
     args = parser.parse_args()
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise SystemExit("FAIL: this smoke test runs on Linux x86_64 only")
+    host_platform()
 
     work = Path(tempfile.mkdtemp(prefix="tl-", dir=args.work_root.resolve()))
     step, started = Steps(), time.monotonic()
@@ -509,7 +569,8 @@ def main():
         "steps": step.items,
         "total_elapsed_ms": round((time.monotonic() - started) * 1000, 1),
         "host": {"kernel": platform.release(), "arch": platform.machine(),
-                 "glibc": " ".join(platform.libc_ver())},
+                 **({"macos": platform.mac_ver()[0]} if platform.system() == "Darwin" else
+                    {"glibc": " ".join(platform.libc_ver())})},
         "scope": {
             "covers": "install, SIMULATED pending workflow and uninstall on this one host",
             "does_not_cover": ["hosted_ci", "platform_confinement", "live_vendor_compat"],
