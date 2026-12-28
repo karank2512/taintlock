@@ -92,13 +92,13 @@ set_origin() {
 }
 
 # The project's releases may redirect to GitHub's download hosts. That list has only been
-# tested offline; which hosts the live service uses is UNVERIFIED. Any other release location
-# may redirect only within its own scheme, host and port.
+# tested offline; which hosts the live service uses is UNVERIFIED. An overridden location, even
+# one naming the same URL, may redirect only within its own scheme, host and port.
 redirect_allowed() {
     set_origin "$base"
     base_origin=$origin
     set_origin "$1"
-    if [ "$base" = "$RELEASES" ]; then
+    if [ "$custom_base" -eq 0 ]; then
         case $origin in
             https://github.com | https://objects.githubusercontent.com | \
                 https://release-assets.githubusercontent.com) return 0 ;;
@@ -281,8 +281,10 @@ main() {
     done
 
     base=$RELEASES
+    custom_base=0
     if [ -n "${TAINTLOCK_RELEASE_BASE_URL:-}" ]; then
         base=${TAINTLOCK_RELEASE_BASE_URL%/}
+        custom_base=1
         tag=${tag:-$TREE_TAG}
     fi
     check_base_url "$base"

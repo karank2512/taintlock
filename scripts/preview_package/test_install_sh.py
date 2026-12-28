@@ -647,6 +647,38 @@ class Refusals(InstallTest):
                     self.assertEqual(seen, ["CONNECT mirror.example:443"] * 2)
                     self.assert_refused(proc, "refused a redirect")
 
+    def test_explicit_default_url_is_not_given_the_github_hosts(self):
+        """Naming the project's own URL is still an override. Unset or empty is the default."""
+        context, trust = self.certificate()
+        tls = self.serve(context)
+        self.publish(release(fake_binary()), server=tls)
+        prefix = "/karank2512/taintlock/releases/download"
+        tls.files = {prefix + path: data for path, data in tls.files.items()}
+        start = f"{prefix}/{TAG}/{ASSET}"
+        tls.files["/asset"] = tls.files[start]
+        self.proxy.tunnels = {f"{host}:443": tls.server_port for host in RELEASE_HOSTS}
+        first = "CONNECT github.com:443"
+        explicit = f"https://github.com{prefix}"
+        for name, tools in self.downloaders():
+            for base in (explicit, f"{explicit}/", None, ""):
+                for host in RELEASE_HOSTS:
+                    with self.subTest(name, base=base, host=host):
+                        tls.redirects = {start: f"https://{host}/asset"}
+                        proc = self.install("--no-demo", "--version", TAG, PATH=tools,
+                                            **{**trust, "TAINTLOCK_RELEASE_BASE_URL": base})
+                        seen = self.proxy.seen[:]
+                        self.proxy.seen.clear()
+                        try:
+                            if base and host != "github.com":
+                                self.assertEqual((proc.returncode, seen), (1, [first, first]))
+                                self.assert_refused(proc, "refused a redirect")
+                            else:
+                                self.assertEqual((proc.returncode, seen),
+                                                 (0, [first, first, f"CONNECT {host}:443"]))
+                                self.assert_installed(proc, fake_binary())
+                        finally:
+                            self.clear_home()
+
     def test_client_settings_cannot_turn_redirects_back_on(self):
         tls, _secure, context, trust = self.mirror()
         other = self.serve(context)
