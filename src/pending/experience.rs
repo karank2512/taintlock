@@ -9,6 +9,7 @@ use super::provenance::{
 };
 use super::*;
 use crate::provenance::READ_INTENT_LABEL;
+use crate::taint::LATE_APPROVAL_EVENT;
 
 pub(crate) const REVIEW_SCHEMA_VERSION: u64 = 1;
 /// Optional file inside `--dir` naming the retained parts by relative path.
@@ -937,10 +938,14 @@ fn no_item(
             ),
         )
     };
-    // How many refusals carry this pre-human verdict on this basis.
+    let late = decisions()
+        .filter(|d| d.event_type == LATE_APPROVAL_EVENT)
+        .count();
+    // How many other refusals carry this pre-human verdict on this basis.
     let refused_by = |basis: &str, value: &str| {
         decisions()
             .filter(|d| matches!(d.outcome, "denied" | "killed"))
+            .filter(|d| d.event_type != LATE_APPROVAL_EVENT)
             .filter(|d| d.rule["basis"] == basis && (value.is_empty() || d.rule["value"] == value))
             .count()
     };
@@ -952,7 +957,11 @@ fn no_item(
             (refused_by("recorded", "deny"), "refused outright by a deny rule."),
             (
                 refused_by("recorded", "prompt"),
-                "stopped by a prompt rule: the policy asked for a person, and no approval took effect in the session.",
+                "stopped by a prompt rule: the policy asked for a person, and no approval was given for them.",
+            ),
+            (
+                late,
+                "approved by a person only after the caller had stopped waiting, so that approval had no effect.",
             ),
             (
                 refused_by("inferred", ""),
@@ -966,6 +975,10 @@ fn no_item(
         text
     };
     let approved_once = count("approved_once_in_session");
+    let undelivered = match count("approval_not_delivered") {
+        0 => String::new(),
+        n => format!(" {n} of these approvals could not be delivered: the caller had gone, so it did not act on it."),
+    };
     let mut missing = Vec::new();
     if audit.records().is_none() {
         missing.push("Audit timeline: not supplied, so no session can be explained.");
@@ -1004,7 +1017,7 @@ fn no_item(
             },
             "after_approval": {
                 "text": if approved_once > 0 {
-                    format!("{approved_once} action(s) were approved once during the session. The audit records that permission, not the result.")
+                    format!("{approved_once} action(s) were approved once during the session.{undelivered} The audit records that permission, not the result.")
                 } else {
                     "No approval is recorded.".to_string()
                 },
@@ -1181,6 +1194,9 @@ fn safe_sources(sources: &Value) -> Vec<Value> {
             });
             if s["evidence"] == READ_INTENT_LABEL {
                 row["evidence"] = json!(READ_INTENT_LABEL);
+            }
+            if s["restored"] == true {
+                row["restored"] = json!(true);
             }
             row
         })
@@ -1399,16 +1415,17 @@ fn append_missing_evidence(doc: &mut Value, note: String) {
     }
 }
 
-/// Fold repeated `(event_type, source, label)` rows in a redacted handoff so a noisy session
+/// Fold repeated `(event_type, source, label, restored)` rows in a redacted handoff so a noisy session
 /// stays reopenable under `MAX_SNAPSHOT_BYTES` while keeping every distinct source and repeat count.
 fn fold_handoff_sources(sources: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    let mut index: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut index: BTreeMap<(String, String, String, bool), usize> = BTreeMap::new();
     for s in sources {
         let key = (
             s["event_type"].to_string(),
             s["source"].to_string(),
             s["label"].to_string(),
+            s["restored"] == true,
         );
         if let Some(&at) = index.get(&key) {
             let extra = s["repeat_count"].as_u64().unwrap_or(0).saturating_add(1);
@@ -1691,13 +1708,17 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
     // One untrusted MCP read is logged as an observation, as an untrusted read and as a mark
     // on the session; show it once.
     let key = |s: &Value| (s["event_type"].to_string(), s["source"].to_string());
-    let seen: BTreeSet<_> = sources.iter().map(key).collect();
+    // A label that was raised again is no read, so it neither hides one nor counts as a repeat.
+    let restored = |s: &Value| s["restored"] == true;
+    let reads = sources.iter().filter(|s| !restored(s));
+    let seen: BTreeSet<_> = reads.map(key).collect();
     let logged = |kind: &str, s: &Value| {
         seen.contains(&(Value::from(kind).to_string(), s["source"].to_string()))
     };
     let (trusted, others): (Vec<&Value>, Vec<&Value>) = sources
         .iter()
         .filter(|s| match s["event_type"].as_str() {
+            _ if restored(s) => true,
             Some("taint_marked_untrusted") => !logged("mcp_untrusted_read", s),
             Some("source_read_observed") if s["label"] == UNTRUSTED_OBSERVED => {
                 !logged("mcp_untrusted_read", s) && !logged("taint_marked_untrusted", s)
@@ -1711,7 +1732,7 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
     let mut index = BTreeMap::new();
     for s in others {
         let at = *index
-            .entry((key(s), s["label"].to_string()))
+            .entry((key(s), s["label"].to_string(), restored(s)))
             .or_insert(rows.len());
         match rows.get_mut(at) {
             Some((_, repeats)) => repeats.push(s),
@@ -1758,7 +1779,8 @@ fn push_sources(out: &mut Vec<String>, v: &Value) {
             String::new()
         };
         out.push(format!(
-            "   Observed  {}: {} -> {} ({place}{again}{attempted})",
+            "   {}  {}: {} -> {} ({place}{again}{attempted})",
+            if restored(s) { "Restored" } else { "Observed" },
             shown(&s["event_type"]),
             shown(&s["source"]),
             shown(&s["label"])
@@ -1940,8 +1962,13 @@ pub(crate) fn render_text(v: &Value) -> String {
             }
         }
         for s in array(&v["audit"]["sessions"]) {
+            let observed = array(&s["observed_sources"]).iter();
+            let restored = match observed.filter(|o| o["restored"] == true).count() {
+                0 => String::new(),
+                n => format!(" ({n} restored)"),
+            };
             out.push(format!(
-                "  SESSION {} | {} | {} source event(s), {} decision(s)",
+                "  SESSION {} | {} | {} source event(s){restored}, {} decision(s)",
                 shown(&s["session_id"]),
                 shown(&s["ended"]),
                 s["observed_sources_total"],

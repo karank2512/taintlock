@@ -357,7 +357,7 @@ impl ShellDoor {
             action.clone(),
         );
         let caller = Caller::of(link).map_err(TaintLockError::io_no_path)?;
-        let waits = caller.waits();
+        let waits = caller.waits_for_tunnel();
         let enforced = tokio::task::spawn_blocking(move || {
             engine.enforce_sink_for(&asked, gate.as_ref(), &waits)
         })

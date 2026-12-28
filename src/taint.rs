@@ -766,24 +766,29 @@ impl TaintEngine {
         guard.seq
     }
 
-    /// Raise the labels of `before` again, together with what was marked since. Returns the new
-    /// revisions, in the order untrusted, sensitive, or `None` for a label that `before` lacks.
-    pub(crate) fn restore_taint(&self, before: &TaintSnapshot) -> (Option<u64>, Option<u64>) {
+    /// Raise the labels of `before` again, together with what was marked since. Returns one mark per
+    /// distinct source, each with its new revision: untrusted ones first, and the latest one last.
+    pub(crate) fn restore_taint(&self, before: &TaintSnapshot) -> Vec<(u64, TaintEventRecord)> {
         let mut guard = self.lock_state();
         if guard.sealed {
-            return (None, None);
+            return Vec::new();
         }
-        let mut raise = |raised: bool| {
-            raised.then(|| {
-                guard.seq += 1;
-                guard.seq
-            })
-        };
-        let revisions = (raise(before.untrusted_read), raise(before.sensitive_read));
+        let mut seen = BTreeSet::new();
+        let latest_first = before.sources.iter().rev();
+        let mut marks: Vec<_> = latest_first
+            .filter(|s| seen.insert((&s.label, s.surface, &s.source)))
+            .collect();
+        marks.reverse();
+        marks.sort_by_key(|s| s.label != "UNTRUSTED_READ");
+        let mut restored = Vec::new();
+        for mark in marks {
+            guard.seq += 1;
+            restored.push((guard.seq, mark.clone()));
+        }
         guard.untrusted_read |= before.untrusted_read;
         guard.sensitive_read |= before.sensitive_read;
         guard.sources.splice(0..0, before.sources.iter().cloned());
-        revisions
+        restored
     }
 
     /// Apply the pure evaluator to the current state. Labels and revision are read under one
@@ -931,7 +936,7 @@ impl TaintEngine {
                     record.late_approval = Some(answer);
                     SinkEnforcementOutcome::Denied {
                         action_sha256,
-                        reason: "the approval came after the caller had gone".to_string(),
+                        reason: "the caller no longer waited when the approval came".to_string(),
                     }
                 } else {
                     match answer {

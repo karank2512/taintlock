@@ -76,8 +76,10 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 * An approval that a person gives after the caller has gone, such as a shim that timed out, no longer
   clears taint or counts as an approval. It is recorded as `taint_sink_approval_late`. If the caller
   leaves just before the answer is written, `taint_sink_approval_undelivered` follows the approval and
-  cleared labels are raised again. A caller that leaves with the answer already in its socket buffer
-  is not noticed.
+  cleared labels are raised again, with a record for every source. The shell door of compose mode also
+  takes a client as gone if its sending side has ended before the tunnel is open, because it sees only
+  that of a client behind the forwarder. The supervisor socket still answers a caller that ended just
+  its sending side. A caller that leaves with the answer already in its socket buffer is not noticed.
 * `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
   and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could
   show later decisions as unchanged. Exports say of each hooked call whether it was a shell call, and

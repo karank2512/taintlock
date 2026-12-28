@@ -112,12 +112,21 @@ allows an action, that the caller still holds its connection:
   it as a prompt that was not approved.
 * **The caller leaves before the answer is written** (supervisor socket only). The approval is on
   record by then, because records are written before an answer. `taint_sink_approval_undelivered`
-  follows it, and labels that were cleared are raised again with new `taint_marked_*` records
-  (`restored: true`). Another sink that is decided in between sees the cleared session.
+  follows it, and labels that were cleared are raised again with a new `taint_marked_*` record
+  (`restored: true`) for every distinct source. `review` lists these as `Restored`, not as further
+  reads. Another sink that is decided in between sees the cleared session.
 * **The caller leaves after the answer was written.** This is not noticed. A successful write means that
   the kernel holds the answer in the caller's receive buffer, not that the caller read it. A caller that
   gives up at that moment leaves an approval, and a cleared session, that it never used. An approval on
   record is permission, never evidence that the action ran.
+
+What counts as gone depends on the connection. A caller of the supervisor socket may end its sending
+side and still wait, so only a closed connection counts there. The shell door serves `CONNECT`, whose
+client needs a sending side that is open for the tunnel. In compose mode the door is connected to
+`taintlock __box-init`, not to the client, and that forwarder keeps its receiving side open until it has
+an answer. It does pass on the end of what the client sends. So the door also takes a client as gone
+once its sending side has ended before `200`. A client that only ended its sending side is refused in
+the same way, and so is one that sent data ahead of the answer, because the end could be behind it.
 
 The HTTP proxy needs no such check: it sends an approved request itself, whether or not the client still
 waits. At the shell door an approved tunnel can still fail to open, which has its own record. An MCP
@@ -620,7 +629,8 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   fold repeated source rows and, if still above the 1 MiB snapshot reader limit, drop listed
   trusted rows, omit per-decision `observed_source_seqs` links, or cap excess source rows
   (retaining distinct untrusted sources first, in audit order) while adding a `missing_evidence`
-  note for every omission. Older entries without a recorded verdict are labelled `inferred`.
+  note for every omission. `restored: true` marks a source whose label was raised again after an
+  approval that could not be delivered. Older entries without a recorded verdict are labelled `inferred`.
 * `--workspace` checks for changes since the hold.
 * `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or `ws/`. An
   optional `review-bundle.json` can name `pending_store`, `audit` and `workspace` by paths

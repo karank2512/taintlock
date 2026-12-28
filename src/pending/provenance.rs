@@ -45,6 +45,8 @@ pub(super) struct SourceEvent {
     pub raised_state: Option<bool>,
     /// A vendor hook announced the read. Nothing shows that it happened or returned anything.
     pub attempted: bool,
+    /// A label that was raised again because the clear before it was taken back. Not another read.
+    pub restored: bool,
     cleared: bool,
 }
 
@@ -57,6 +59,9 @@ impl SourceEvent {
         });
         if self.attempted {
             row["evidence"] = json!(READ_INTENT_LABEL);
+        }
+        if self.restored {
+            row["restored"] = json!(true);
         }
         row
     }
@@ -179,6 +184,7 @@ impl SessionLog {
                         .filter(|_| kind == SOURCE_READ_EVENT),
                     attempted: r.details["channel"] == HOOK_CHANNEL
                         && r.details["stage"] == READ_INTENT_STAGE,
+                    restored: r.details["restored"] == true,
                     cleared: false,
                 });
             }

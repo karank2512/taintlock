@@ -1,6 +1,6 @@
 use std::fs;
 use std::future::Future;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -158,6 +158,22 @@ impl Caller {
                 let sent = link.as_ref().write(&[]);
                 sent.map_or_else(|e| matches!(e.kind(), Interrupted | WouldBlock), |_| true)
             })
+        }
+    }
+
+    /// `waits` for a client of `CONNECT`, which needs its sending side for the tunnel and may not
+    /// use it before the answer. So one that ended it has gone, and that is all there is to see of a
+    /// client behind a forwarder, which keeps its own receiving side open. Data ahead of the answer
+    /// counts as gone too: an end behind it could not be seen, and the read here takes a byte of it.
+    pub(crate) fn waits_for_tunnel(&self) -> impl Fn() -> bool + Send + 'static {
+        let (link, receives) = (Arc::downgrade(&self.0), self.waits());
+        move || {
+            let nothing_sent = link.upgrade().is_some_and(|link| {
+                // The socket does not block, because tokio opened it.
+                let sent = link.as_ref().read(&mut [0]);
+                sent.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            });
+            nothing_sent && receives()
         }
     }
 }
@@ -325,13 +341,7 @@ impl IpcState {
         let Ok(_guard) = self.enter_unsealed() else {
             return;
         };
-        let restored = cleared.as_ref().map(|before| {
-            let (untrusted, sensitive) = self.taint.restore_taint(before);
-            [
-                ("taint_marked_untrusted", "UNTRUSTED_READ", untrusted),
-                ("taint_marked_sensitive", "SENSITIVE_READ", sensitive),
-            ]
-        });
+        let restored = cleared.as_ref().map(|b| self.taint.restore_taint(b));
         let answer = match cleared {
             Some(_) => ApprovalDecision::ClearTaintAndAllow,
             None => ApprovalDecision::AllowOnce,
@@ -351,18 +361,18 @@ impl IpcState {
                 "reason": "the approval could not be delivered because the caller had gone"
             })),
         );
-        let sources = cleared.map(|before| before.sources).unwrap_or_default();
-        for (event_type, label, state_seq) in restored.into_iter().flatten() {
-            let last = sources.iter().rev().find(|s| s.label == label);
-            let (Some(state_seq), Some(last)) = (state_seq, last) else {
-                continue;
+        for (state_seq, mark) in restored.into_iter().flatten() {
+            let event_type = if mark.label == "UNTRUSTED_READ" {
+                "taint_marked_untrusted"
+            } else {
+                "taint_marked_sensitive"
             };
             let _ = self.record_audit(
-                last.surface,
+                mark.surface,
                 event_type,
                 OwaspTag::None,
                 AuditDecision::Info,
-                json!({"source": last.source, "taint_state_seq": state_seq, "restored": true}),
+                json!({"source": mark.source, "taint_state_seq": state_seq, "restored": true}),
             );
         }
     }
