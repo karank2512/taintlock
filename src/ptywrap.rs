@@ -14,6 +14,7 @@ use crate::audit::{
     absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
 };
 use crate::ca::SessionCa;
+use crate::claude_config::{self, CONFIG_DIR_ENV};
 use crate::compose::{
     self, ComposeOptions, ComposePlan, ComposeSession, Confinement, SessionParts,
 };
@@ -433,7 +434,7 @@ pub async fn run_supervised(
     };
 
     let workspace = checked_workspace(cfg, &options.config_dir, &home_dir)?;
-    let hook_guard = options
+    let mut hook_guard = options
         .hook_guard
         .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
         .transpose()?;
@@ -563,6 +564,14 @@ pub async fn run_supervised(
     if let Some(guard) = &hook_guard {
         spec.extra_read_files = guard.readable_files();
     }
+    if let (Some(guard), None) = (&mut hook_guard, &compose) {
+        let chosen = claude_config::is_chosen(env::var_os(CONFIG_DIR_ENV).as_deref());
+        if guard.vendor() == HookVendor::Claude && !chosen {
+            let dir = claude_config::create(session_root, &spec)?;
+            guard.watch_config_dir(&dir);
+            spec.claude_config_dir = Some(dir);
+        }
+    }
 
     let confinement = match &compose {
         Some(compose) => Confinement::ComposeBwrap(Box::new(compose.spec.clone())),
@@ -591,6 +600,10 @@ pub async fn run_supervised(
             &spec.home_dir,
         ),
     };
+    if let Some(dir) = &spec.claude_config_dir {
+        let dir = dir.to_string_lossy().into_owned();
+        env_set.push((CONFIG_DIR_ENV.to_string(), dir));
+    }
     // Child-scoped IPC UDS env vars (admin_nonce is never exposed).
     for (k, v) in ipc.child_env_vars() {
         env_set.push((k.to_string(), v));

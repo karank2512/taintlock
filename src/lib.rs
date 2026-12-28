@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod boxinit;
 pub mod ca;
+mod claude_config;
 pub mod cli;
 pub mod compose;
 mod compose_stubs;

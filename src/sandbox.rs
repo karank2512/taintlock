@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claude_config::SESSION_STATE;
 use crate::config::{AuthMode, Config, SecretSource};
 use crate::error::{Result, TaintLockError};
 
@@ -25,6 +26,10 @@ pub struct SandboxSpec {
     /// Single files outside the usual roots that the command may read and execute.
     #[serde(default)]
     pub extra_read_files: Vec<PathBuf>,
+    /// The session's own Claude Code configuration, if it has one: readable, and writable only
+    /// below `session-env`. Nothing in it can be executed by path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<PathBuf>,
 }
 
 /// Concrete OS-level command wrapper ready to spawn under kernel confinement.
@@ -88,6 +93,7 @@ impl SandboxSpec {
             allow_oauth_paths,
             strict: false,
             extra_read_files: Vec::new(),
+            claude_config_dir: None,
         })
     }
 }
@@ -207,6 +213,13 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> String {
     sb.push_str(
         "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
     );
+
+    // Reads are allowed everywhere, so only the writes of the client's session state need a rule.
+    if let Some(config) = &spec.claude_config_dir {
+        let state = escape_sbpl(&config.join(SESSION_STATE).to_string_lossy());
+        sb.push_str(&format!("(allow file-write* (subpath \"{state}\"))\n"));
+        sb.push_str(&format!("(deny process-exec* (subpath \"{state}\"))\n"));
+    }
 
     // Last-match-wins explicit persistence write denials (e.g. .git/hooks inside workspace).
     for path in &spec.deny_write {
@@ -422,6 +435,30 @@ pub fn apply_landlock_and_exec(
             .map_err(|err| {
                 TaintLockError::Sandbox(format!("landlock read file rule failed: {}", err))
             })?;
+    }
+
+    // The session's own client configuration. No right to execute, and in the writable part no links,
+    // sockets, pipes or devices.
+    if let Some(config) = &spec.claude_config_dir {
+        let read = AccessFs::ReadFile | AccessFs::ReadDir;
+        let write = AccessFs::WriteFile
+            | AccessFs::Truncate
+            | AccessFs::MakeReg
+            | AccessFs::MakeDir
+            | AccessFs::RemoveFile
+            | AccessFs::RemoveDir;
+        for (dir, access) in [
+            (config.clone(), read),
+            (config.join(SESSION_STATE), read | write),
+        ] {
+            let failed = |err: &dyn std::fmt::Display| {
+                TaintLockError::Sandbox(format!("landlock client configuration rule failed: {err}"))
+            };
+            let fd = PathFd::new(&dir).map_err(|err| failed(&err))?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(fd, access))
+                .map_err(|err| failed(&err))?;
+        }
     }
 
     // Request read access to configured paths in oauth-compat mode.
@@ -654,5 +691,35 @@ mod workspace_scope_tests {
         assert!(denied
             .to_string()
             .contains("resolved workspace is too broad"));
+    }
+}
+
+#[cfg(test)]
+mod claude_config_tests {
+    use super::*;
+
+    /// A session without its own client configuration keeps the rules and the stored form that every
+    /// session had before there was one. Here that is checked as text, on any platform.
+    #[test]
+    fn only_a_session_with_its_own_configuration_gets_another_rule() {
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let [base, home, tmp] = ["/fixture/ws", "/fixture/home", "/fixture/s/tmp"].map(Path::new);
+        let [sock, ca] = ["/fixture/s/tmp/x.sock", "/fixture/s/ca.pem"].map(Path::new);
+        let mut spec = SandboxSpec::from_config(&cfg, base, home, tmp, 1, sock, ca).unwrap();
+        let plain = generate_seatbelt_profile(&spec);
+        assert!(!plain.contains("claude-config") && !plain.contains("process-exec"));
+        let stored = serde_json::to_string(&spec).unwrap();
+        assert!(!stored.contains("claude_config_dir"), "{stored}");
+
+        spec.claude_config_dir = Some("/fixture/s/claude-config".into());
+        let own = generate_seatbelt_profile(&spec);
+        let added: Vec<_> = own.lines().filter(|line| !plain.contains(line)).collect();
+        let state = r#"(subpath "/fixture/s/claude-config/session-env")"#;
+        let expected = [
+            format!("(allow file-write* {state})"),
+            format!("(deny process-exec* {state})"),
+        ];
+        assert_eq!(added, expected);
+        assert_eq!(own.lines().count(), plain.lines().count() + 2);
     }
 }

@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::claude_config::CONFIG_DIR_ENV;
 use crate::compose::{self, ComposeRender};
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
@@ -495,6 +496,8 @@ pub struct HookGuard {
     manifest: HookManifest,
     workspace: PathBuf,
     home: PathBuf,
+    /// The session's own configuration directory of the client, see `watch_config_dir`.
+    config_dir: Option<PathBuf>,
     layers: Layers,
 }
 
@@ -526,6 +529,7 @@ impl HookGuard {
             manifest,
             workspace: workspace.to_path_buf(),
             home: resolve_canonical_path(home),
+            config_dir: None,
             layers: Layers::new(),
         };
         guard.layers = guard.read_layers()?;
@@ -591,6 +595,13 @@ impl HookGuard {
             ));
         }
         Ok(())
+    }
+
+    /// Also watch the user settings of a configuration directory that was made for this session.
+    /// There are none in it, and none may appear.
+    pub(crate) fn watch_config_dir(&mut self, dir: &Path) {
+        self.config_dir = Some(dir.to_path_buf());
+        self.layers.insert(dir.join("settings.json"), None);
     }
 
     fn is_managed(&self) -> bool {
@@ -690,8 +701,11 @@ impl HookGuard {
                     json_layers.insert(root.join(".claude/settings.json"));
                     json_layers.insert(root.join(".claude/settings.local.json"));
                 }
-                if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+                if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV) {
                     json_layers.insert(Path::new(&dir).join("settings.json"));
+                }
+                if let Some(dir) = &self.config_dir {
+                    json_layers.insert(dir.join("settings.json"));
                 }
                 let managed = managed_config_path(HookVendor::Claude, &self.options.managed_root);
                 let drop_ins = list_directory(&managed.with_file_name("managed-settings.d"))?;
