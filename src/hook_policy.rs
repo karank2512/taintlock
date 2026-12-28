@@ -19,7 +19,7 @@ use crate::hook_adapter::HookEvent;
 use crate::lockfile::{sha256_hex, validate_raw_sha256_hex};
 use crate::provenance::{
     classify_tool_read, new_ref, Classification, HOOK_CHANNEL, ORPHAN_BASIS, PRETOOL_BASIS,
-    PROVENANCE_SCHEMA, READ_INTENT_STAGE, SOURCE_READ_EVENT,
+    PROVENANCE_SCHEMA, READ_INTENT_STAGE, RESUMED_BASIS, SOURCE_READ_EVENT,
 };
 use crate::taint::{GateClosure, SinkAction, SinkEvaluation, SinkKind, TaintEngine};
 
@@ -34,6 +34,8 @@ pub const REQUEST_ID_BYTES: usize = 16;
 pub const MAX_TOOL_NAME_BYTES: usize = 128;
 
 pub const SESSION_START_EVENT: &str = "hook_session_start";
+/// A call of a planning tool, which is allowed and not a read.
+pub const ADMITTED_EVENT: &str = "hook_tool_admitted";
 pub const COMPLETED_EVENT: &str = "hook_tool_completed";
 pub const FAILED_EVENT: &str = "hook_tool_failed";
 pub const DENIED_EVENT: &str = "hook_tool_denied";
@@ -261,44 +263,155 @@ type HookResult<T> = std::result::Result<T, HookRefusal>;
 // Classification
 // ---------------------------------------------------------------------------------------------
 
-/// Tools whose result can carry text the operator did not write. Edits are included because they
-/// return surrounding file content, and delegation because the delegate reads on its own.
-const CLAUDE_READS: [&str; 10] = [
-    "Read",
-    "Glob",
-    "Grep",
-    "WebFetch",
-    "WebSearch",
-    "Edit",
-    "Write",
-    "NotebookEdit",
-    "Agent",
-    "Workflow",
+/// What a vendor's own tool is, and with that what happens to a call of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinClass {
+    /// Every shell call counts as a read, whatever it runs. Parsing for `cat` or `curl` would miss
+    /// pipelines, redirects, scripts, interpreters and aliases, so false positives are accepted.
+    Shell,
+    /// Reads or edits one file. An edit returns the content around it.
+    LocalFile,
+    /// Searches many files.
+    LocalSweep,
+    NetworkRead,
+    /// The delegate reads on its own.
+    Delegation,
+    /// Its input is written by the model. It returns the model's own earlier text, the operator's
+    /// answer or descriptions of tools. The only class that is allowed without a mark.
+    Planning,
+    /// Loads instructions whose shell lines run without `PreToolUse`. Refused until a live run shows
+    /// that `disableSkillShellExecution` keeps them off.
+    Skill,
+    /// Reaches an MCP server without its name in the tool name. The server is in the tool's input,
+    /// which the adapter does not send, so the policy cannot be asked about it.
+    McpResource,
+    /// Known, and refused for this reason.
+    Denied(&'static str),
+}
+
+impl BuiltinClass {
+    /// Whether a call counts as an untrusted read. A refused one does, in case the client runs it
+    /// all the same.
+    pub fn is_marked(self) -> bool {
+        self != Self::Planning
+    }
+
+    /// Why a call must not run, whatever the taint state and the policy.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Skill => Some("skills are not admitted"),
+            Self::McpResource => Some("the MCP server of this call is not known"),
+            Self::Denied(reason) => Some(reason),
+            Self::Shell
+            | Self::LocalFile
+            | Self::LocalSweep
+            | Self::NetworkRead
+            | Self::Delegation
+            | Self::Planning => None,
+        }
+    }
+
+    fn surface(self) -> AuditSurface {
+        match self {
+            Self::Shell => AuditSurface::Shell,
+            _ => AuditSurface::Supervisor,
+        }
+    }
+}
+
+const RUNS_CODE: BuiltinClass =
+    BuiltinClass::Denied("the tool can run code that no shell hook reports");
+const OUTWARD: BuiltinClass =
+    BuiltinClass::Denied("the tool can reach outside the session or outlive it");
+const ONBOARDING: BuiltinClass = BuiltinClass::Denied("the tool is not needed in this session");
+
+/// Every built-in tool of Claude Code 2.1.353 that somebody classified. A name that is missing here
+/// is refused and marked. The names come from the client's type list, from strings in its binary and
+/// from tools it was seen to offer. No live session was recorded, so those with a comment are
+/// UNVERIFIED as names a hook reports.
+pub const CLAUDE_BUILTINS: &[(&str, BuiltinClass)] = &[
+    ("Read", BuiltinClass::LocalFile),
+    ("Edit", BuiltinClass::LocalFile),
+    ("Write", BuiltinClass::LocalFile),
+    ("NotebookEdit", BuiltinClass::LocalFile),
+    ("Glob", BuiltinClass::LocalSweep),
+    ("Grep", BuiltinClass::LocalSweep),
+    ("Bash", BuiltinClass::Shell),
+    ("PowerShell", BuiltinClass::Shell),
+    ("WebFetch", BuiltinClass::NetworkRead),
+    ("WebSearch", BuiltinClass::NetworkRead),
+    ("Agent", BuiltinClass::Delegation),
+    ("Workflow", BuiltinClass::Delegation),
+    ("TodoWrite", BuiltinClass::Planning),
+    ("TaskCreate", BuiltinClass::Planning),
+    ("TaskUpdate", BuiltinClass::Planning),
+    // These two are safe only while the task list belongs to this session. The variable that shares
+    // one is therefore in `REMOVED_ENV`.
+    ("TaskGet", BuiltinClass::Planning),
+    ("TaskList", BuiltinClass::Planning),
+    ("TaskStop", BuiltinClass::Planning),
+    ("AskUserQuestion", BuiltinClass::Planning),
+    ("EnterPlanMode", BuiltinClass::Planning),
+    ("ExitPlanMode", BuiltinClass::Planning),
+    ("ToolSearch", BuiltinClass::Planning),
+    ("ScheduleWakeup", BuiltinClass::Planning),
+    ("ReportFindings", BuiltinClass::Planning),
+    ("Skill", BuiltinClass::Skill),
+    ("ListMcpResourcesTool", BuiltinClass::McpResource), // UNVERIFIED
+    ("ReadMcpResourceTool", BuiltinClass::McpResource),  // UNVERIFIED
+    ("ReadMcpResourceDir", BuiltinClass::McpResource),   // UNVERIFIED
+    ("RefreshMcpTools", BuiltinClass::McpResource),      // UNVERIFIED
+    ("Monitor", RUNS_CODE),
+    ("EnterWorktree", RUNS_CODE),
+    ("ExitWorktree", RUNS_CODE),
+    ("LSP", RUNS_CODE),
+    ("RemoteTrigger", OUTWARD),
+    ("CronCreate", OUTWARD),
+    ("CronDelete", OUTWARD),
+    ("CronList", OUTWARD),
+    ("PushNotification", OUTWARD),
+    ("Artifact", OUTWARD),
+    ("Projects", OUTWARD),          // UNVERIFIED
+    ("ReadNotifications", OUTWARD), // UNVERIFIED
+    ("SendMessage", OUTWARD),
+    ("ListAgents", OUTWARD),
+    ("ProposeSkills", OUTWARD), // UNVERIFIED
+    ("SavePlugin", OUTWARD),
+    ("SendToProject", OUTWARD),
+    ("ProposeGoal", ONBOARDING),              // UNVERIFIED
+    ("ShowOnboardingRolePicker", ONBOARDING), // UNVERIFIED
+    ("OfferChromeSetup", ONBOARDING),         // UNVERIFIED
 ];
 /// `read_file` is a plain local function or the namespaced notes tool. The spelling of the latter
 /// is not confirmed against a running build; any other spelling is unknown and therefore denied.
 const CODEX_READS: [&str; 4] = ["apply_patch", "spawn_agent", "read_file", "notes.read_file"];
-/// Every shell call counts as a read, whatever it runs. Parsing for `cat` or `curl` would miss
-/// pipelines, redirects, scripts, interpreters and aliases, so false positives are accepted.
-const CLAUDE_SHELLS: [&str; 2] = ["Bash", "PowerShell"];
 const CODEX_SHELLS: [&str; 3] = ["Bash", "exec_command", "shell"];
+
+/// The class of a vendor's own tool, or `None` for a name nobody classified.
+pub fn builtin_class(vendor: HookVendor, name: &str) -> Option<BuiltinClass> {
+    match vendor {
+        HookVendor::Claude => CLAUDE_BUILTINS
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, class)| *class),
+        HookVendor::Codex if CODEX_SHELLS.contains(&name) => Some(BuiltinClass::Shell),
+        HookVendor::Codex if name == "spawn_agent" => Some(BuiltinClass::Delegation),
+        HookVendor::Codex => CODEX_READS
+            .contains(&name)
+            .then_some(BuiltinClass::LocalFile),
+    }
+}
 
 /// Whether `name` is one of the built-in shells of a vendor.
 pub fn is_shell(vendor: HookVendor, name: &str) -> bool {
-    native_read_surface(vendor, name) == Some(AuditSurface::Shell)
+    builtin_class(vendor, name) == Some(BuiltinClass::Shell)
 }
 
-/// Whether `name` is a built-in tool that is always marked, and the surface it belongs to.
+/// The surface of a built-in tool that is always marked, also of one that is always refused.
 pub fn native_read_surface(vendor: HookVendor, name: &str) -> Option<AuditSurface> {
-    let (reads, shells): (&[&str], &[&str]) = match vendor {
-        HookVendor::Claude => (&CLAUDE_READS, &CLAUDE_SHELLS),
-        HookVendor::Codex => (&CODEX_READS, &CODEX_SHELLS),
-    };
-    if shells.contains(&name) {
-        Some(AuditSurface::Shell)
-    } else {
-        reads.contains(&name).then_some(AuditSurface::Supervisor)
-    }
+    builtin_class(vendor, name)
+        .filter(|class| class.is_marked())
+        .map(BuiltinClass::surface)
 }
 
 /// Class and sink of a configured MCP tool before it runs. No response exists yet, so a tool
@@ -343,7 +456,37 @@ fn unadmitted_mcp(reason: &'static str) -> ToolClass {
     }
 }
 
+/// A name that is neither a classified built-in tool nor an MCP tool, for example the tool of a newer
+/// client. It is marked for the same reason as an MCP call that is not admitted.
+fn unrecognized(vendor: HookVendor) -> ToolClass {
+    ToolClass {
+        surface: AuditSurface::Supervisor,
+        untrusted: true,
+        basis: PRETOOL_BASIS,
+        policy_rule: format!("hooks.{}.unrecognized", vendor.as_str()),
+        mcp: None,
+        sink: None,
+        denied: Some("tool is not recognized"),
+    }
+}
+
 const CONTRADICTION: &str = "reported MCP server contradicts the tool name";
+
+/// Whether `name` has the form `mcp__<server>__<tool>`, with neither part empty. Both may hold the
+/// separator, so only a policy can say where the server ends. Any other name is no MCP tool, also
+/// if it starts like one.
+pub fn is_mcp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("mcp__") else {
+        return false;
+    };
+    // A server takes at least one character, whatever that is.
+    let mut rest = rest.chars();
+    rest.next().is_some()
+        && rest
+            .as_str()
+            .split_once("__")
+            .is_some_and(|(_, tool)| !tool.is_empty())
+}
 
 /// Whether a tool of `server` can be called `tool_name`. Only an MCP tool has a server.
 pub fn names_server(tool_name: &str, server: &str) -> bool {
@@ -359,26 +502,42 @@ fn contradicts(engine: &TaintEngine, call: &HookToolCall) -> bool {
     let Some(reported) = &call.mcp_server else {
         return false;
     };
-    let meant = classify(engine, call.vendor, &call.tool_name).and_then(|class| class.mcp);
+    let meant = classify(engine, call.vendor, &call.tool_name).mcp;
     !names_server(&call.tool_name, reported) || meant.is_some_and(|(server, _)| server != *reported)
 }
 
-/// `None` for a name that is neither a known built-in tool nor an MCP tool. The answer does not
-/// depend on whether hooks are required.
-fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<ToolClass> {
-    if let Some(surface) = native_read_surface(vendor, name) {
-        return Some(ToolClass {
-            surface,
-            untrusted: true,
-            basis: PRETOOL_BASIS,
-            policy_rule: format!("hooks.{}.read_capable", vendor.as_str()),
-            mcp: None,
-            // One command can read and send, and no hook sees how. Only `deny` decides it here:
-            // under `prompt` the shims ask about the programs they cover.
-            sink: (surface == AuditSurface::Shell && engine.denies_shell())
-                .then_some(SinkKind::ShellNetworkWrite),
-            denied: None,
-        });
+/// The answer does not depend on whether hooks are required.
+fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> ToolClass {
+    match builtin_class(vendor, name) {
+        Some(class) => classify_builtin(engine, vendor, class),
+        None => classify_mcp(engine, name).unwrap_or_else(|| unrecognized(vendor)),
+    }
+}
+
+fn classify_builtin(engine: &TaintEngine, vendor: HookVendor, class: BuiltinClass) -> ToolClass {
+    let rule = match class {
+        BuiltinClass::Planning => "planning",
+        _ if class.refusal().is_some() => "denied_builtin",
+        _ => "read_capable",
+    };
+    ToolClass {
+        surface: class.surface(),
+        untrusted: class.is_marked(),
+        basis: PRETOOL_BASIS,
+        policy_rule: format!("hooks.{}.{rule}", vendor.as_str()),
+        mcp: None,
+        // One command can read and send, and no hook sees how. Only `deny` decides it here:
+        // under `prompt` the shims ask about the programs they cover.
+        sink: (class == BuiltinClass::Shell && engine.denies_shell())
+            .then_some(SinkKind::ShellNetworkWrite),
+        denied: class.refusal(),
+    }
+}
+
+/// `None` for a name that is not one of an MCP tool.
+fn classify_mcp(engine: &TaintEngine, name: &str) -> Option<ToolClass> {
+    if !is_mcp_name(name) {
+        return None;
     }
     let rest = name.strip_prefix("mcp__")?;
     let mut configured = engine.mcp_servers().iter().filter_map(|server| {
@@ -389,13 +548,7 @@ fn classify(engine: &TaintEngine, vendor: HookVendor, name: &str) -> Option<Tool
         (Some(only), None) => only,
         // Names that fit two configured servers identify neither.
         (Some(_), Some(_)) => return Some(unadmitted_mcp("MCP server name is ambiguous")),
-        (None, _) => {
-            let (server, tool) = rest.split_once("__")?;
-            if server.is_empty() || tool.is_empty() {
-                return None;
-            }
-            return Some(unadmitted_mcp("MCP server is not in the policy"));
-        }
+        (None, _) => return Some(unadmitted_mcp("MCP server is not in the policy")),
     };
     // A server's defaults describe tools nobody looked at, so they admit nothing here. That
     // includes the exemption of a pure sink from the mark.
@@ -798,6 +951,9 @@ impl<'a> HookObserver<'a> {
         })
     }
 
+    /// A vendor session that continues an earlier one brings that context along, and this supervisor
+    /// saw nothing of it. Unless the same vendor session was announced here before, it is marked.
+    /// That goes for every start but `startup`, also for `clear`, whose context should be empty.
     pub fn session_start(&self, start: &HookSessionStart) -> HookResult<HookAck> {
         self.admit(&start.session_id, &start.request_id)?;
         if !is_wire_id(&start.vendor_session) {
@@ -811,9 +967,16 @@ impl<'a> HookObserver<'a> {
         if ledger.sessions.len() >= MAX_VENDOR_SESSIONS && !ledger.sessions.contains(&session) {
             return Err(refuse(429, "too many vendor sessions"));
         }
+        let surface = AuditSurface::Supervisor;
+        let identity = format!("{}/resumed_context", start.vendor.as_str());
+        let continued =
+            start.source != HookStartSource::Startup && !ledger.sessions.contains(&session);
+        // As for a call, the mark comes first, then the records, then the answer.
+        let marked = continued.then(|| self.engine.mark_untrusted_read(surface, identity.as_str()));
         let event_ref = self.event_ref()?;
-        self.recorder()?.append(
-            AuditSurface::Supervisor,
+        let mut log = self.recorder()?;
+        log.append(
+            surface,
             SESSION_START_EVENT,
             AuditDecision::Info,
             json!({
@@ -826,6 +989,36 @@ impl<'a> HookObserver<'a> {
                 "vendor_session_sha256": sha256_hex(start.vendor_session.as_bytes()),
             }),
         )?;
+        if let Some(seq) = marked {
+            log.append(
+                surface,
+                SOURCE_READ_EVENT,
+                AuditDecision::Info,
+                json!({
+                    "schema": PROVENANCE_SCHEMA,
+                    "channel": HOOK_CHANNEL,
+                    "stage": "context_resumed",
+                    "event_ref": event_ref,
+                    "source_identity": identity,
+                    "classification": TaintSourceClass::Untrusted,
+                    "basis": RESUMED_BASIS,
+                    "policy_rule": "hooks.resumed_context",
+                    "raised_state": true,
+                    "policy_sha256": self.engine.policy_sha256(),
+                    "taint_state_seq": seq,
+                }),
+            )?;
+            log.append(
+                surface,
+                "taint_marked_untrusted",
+                AuditDecision::Info,
+                json!({
+                    "source": identity, "taint_state_seq": seq,
+                    "event_ref": event_ref, "channel": HOOK_CHANNEL,
+                }),
+            )?;
+        }
+        drop(log);
         // Writing the record took time. The receipt counts only if it is still in time now.
         self.engine.open_after_session_start().map_err(closed)?;
         ledger.sessions.insert(session);
@@ -945,9 +1138,9 @@ impl<'a> HookObserver<'a> {
         let class = classify(self.engine, call.vendor, &call.tool_name);
         let origin = if skill { "/skill" } else { "" };
         let identity = format!("{}{origin}/{}", call.vendor.as_str(), call.tool_name);
-        let marked = class.as_ref().filter(|c| c.untrusted).map(|c| {
+        let marked = class.untrusted.then(|| {
             self.engine
-                .mark_untrusted_read(c.surface, identity.as_str())
+                .mark_untrusted_read(class.surface, identity.as_str())
         });
         let mut seq = marked.unwrap_or_else(|| self.engine.revision());
         let event_ref = match &known {
@@ -956,9 +1149,7 @@ impl<'a> HookObserver<'a> {
         };
         let mut log = self.recorder()?;
 
-        let mut denied = if class.is_none() {
-            Some("tool is not recognized")
-        } else if call.remote_target {
+        let mut denied = if call.remote_target {
             Some("remote targets are not admitted")
         } else if call.review_only {
             Some("recorded reviews are not admitted")
@@ -967,28 +1158,38 @@ impl<'a> HookObserver<'a> {
         } else if compose && call.unsandboxed {
             Some("the call asks to run outside the sandbox")
         } else {
-            class.as_ref().and_then(|c| c.denied)
+            class.denied
         };
-        let action = class.as_ref().and_then(|c| {
-            let kind = c.sink?;
-            Some(match &c.mcp {
-                Some((server, tool)) => mcp_action(server, tool, kind, call.payload_sha256.clone()),
-                None => shell_action(call.vendor, &call.tool_name, skill),
-            })
+        let action = class.sink.map(|kind| match &class.mcp {
+            Some((server, tool)) => mcp_action(server, tool, kind, call.payload_sha256.clone()),
+            None => shell_action(call.vendor, &call.tool_name, skill),
         });
-        if let Some(class) = &class {
-            record_intent(&mut log, call, class, &identity, &event_ref, seq, marked)?;
-            if let (Some(action), None) = (&action, denied) {
-                (denied, seq) = self.decide_sink(&mut log, action, &event_ref)?;
-            }
+        if class.untrusted || class.mcp.is_some() {
+            record_intent(&mut log, call, &class, &identity, &event_ref, seq, marked)?;
+        } else if denied.is_none() {
+            // A planning tool is no source, so its call is recorded as admitted and not as a read.
+            log.append(
+                class.surface,
+                ADMITTED_EVENT,
+                AuditDecision::Info,
+                json!({
+                    "schema": PROVENANCE_SCHEMA,
+                    "channel": HOOK_CHANNEL,
+                    "stage": "tool_admitted",
+                    "event_ref": event_ref,
+                    "tool_or_method": call.tool_name,
+                    "policy_rule": class.policy_rule,
+                }),
+            )?;
+        }
+        if let (Some(action), None) = (&action, denied) {
+            (denied, seq) = self.decide_sink(&mut log, action, &event_ref)?;
         }
         // A gated sink already has its own decision record.
         let gated = denied == Some(GATED);
         if let Some(reason) = denied.filter(|_| !gated) {
             log.append(
-                class
-                    .as_ref()
-                    .map_or(AuditSurface::Supervisor, |c| c.surface),
+                class.surface,
                 DENIED_EVENT,
                 AuditDecision::Deny,
                 json!({
@@ -1824,7 +2025,7 @@ mod tests {
 
     #[test]
     fn a_denied_skill_command_is_refused_once_and_owes_no_end() {
-        for tool in CLAUDE_SHELLS {
+        for tool in SHELLS {
             let f = strict();
             let refused = f.hooks().pre_skill_shell(&shell("a", tool)).unwrap();
             assert_eq!(refused.decision, HookDecision::Deny);
@@ -1902,8 +2103,8 @@ mod tests {
             engine.clear_taint_supervisor_internal();
         };
         let close: Change = |engine| engine.close_gates(GateClosure::HookConfigChanged);
-        let claude = CLAUDE_SHELLS.map(|name| (HookVendor::Claude, name, false));
-        let skills = CLAUDE_SHELLS.map(|name| (HookVendor::Claude, name, true));
+        let claude = SHELLS.map(|name| (HookVendor::Claude, name, false));
+        let skills = SHELLS.map(|name| (HookVendor::Claude, name, true));
         let codex = CODEX_SHELLS.map(|name| (HookVendor::Codex, name, false));
         for (vendor, name, skill) in [&claude[..], &skills, &codex].concat() {
             for (point, change, reason, event) in [
@@ -2077,7 +2278,339 @@ mod tests {
         assert_eq!(f.engine.hook_status().outstanding, 1);
     }
 
+    // --- built-in tools ---
+
+    /// One name per line. A `#` starts a comment.
+    const TOOL_NAMES: &str = include_str!("../fixtures/claude-2.1.353-tool-names.txt");
+
+    /// A new client brings a new list, and every new name in it needs a decision.
+    #[test]
+    fn every_name_in_the_pinned_client_fixture_has_a_class() {
+        let names: Vec<&str> = TOOL_NAMES
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default().trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(names.contains(&"Read"), "the fixture is not empty");
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|name| !CLAUDE_BUILTINS.iter().any(|(known, _)| known == *name))
+            .collect();
+        assert!(missing.is_empty(), "not classified: {missing:?}");
+    }
+
+    #[test]
+    fn no_tool_has_two_classes() {
+        let names: BTreeSet<&str> = CLAUDE_BUILTINS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), CLAUDE_BUILTINS.len());
+        let planning = |(_, class): &&(&str, BuiltinClass)| *class == BuiltinClass::Planning;
+        let unmarked = CLAUDE_BUILTINS
+            .iter()
+            .filter(planning)
+            .map(|(name, _)| *name);
+        assert_eq!(unmarked.collect::<Vec<_>>(), PLANNING);
+    }
+
+    fn named(id: &str, tool: &str) -> HookToolCall {
+        HookToolCall {
+            tool_name: tool.into(),
+            ..call(id)
+        }
+    }
+
+    const PLANNING: [&str; 12] = [
+        "TodoWrite",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskGet",
+        "TaskList",
+        "TaskStop",
+        "AskUserQuestion",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "ToolSearch",
+        "ScheduleWakeup",
+        "ReportFindings",
+    ];
+
+    #[test]
+    fn planning_tools_are_allowed_and_leave_the_session_clean() {
+        let refused = PLANNING.into_iter().filter(|tool| {
+            let ack = Fixture::new().hooks().pre_tool(&named("a", tool)).unwrap();
+            ack.decision != HookDecision::Allow
+        });
+        assert_eq!(refused.collect::<Vec<_>>(), [""; 0]);
+        for make in [Fixture::new as fn() -> Fixture, strict] {
+            for tool in PLANNING {
+                let f = make();
+                let ack = f.hooks().pre_tool(&named("a", tool)).unwrap();
+                assert_eq!(ack.decision, HookDecision::Allow, "{tool}");
+                assert!(!ack.read_marked && !ack.untrusted_read, "{tool}");
+                assert_eq!(ack.taint_state_seq, 0, "{tool}");
+                let log = f.log();
+                assert_eq!(log.matches(ADMITTED_EVENT).count(), 1, "{tool}");
+                assert!(!log.contains(SOURCE_READ_EVENT), "{tool}: {log}");
+                let ended = HookToolCall {
+                    outcome: Some(HookOutcome::Completed),
+                    ..named("a", tool)
+                };
+                assert!(!f.hooks().post_tool(&ended).unwrap().read_marked, "{tool}");
+                assert_eq!(f.engine.hook_status().completed, 1, "{tool}");
+                assert!(!f.engine.is_untrusted(), "{tool}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_planning_call_does_not_lower_taint_and_needs_the_audit_log() {
+        let f = Fixture::new();
+        f.hooks().pre_tool(&call("read")).unwrap();
+        let ack = f.hooks().pre_tool(&named("plan", "TodoWrite")).unwrap();
+        assert_eq!(ack.decision, HookDecision::Allow);
+        assert!(ack.untrusted_read && !ack.read_marked);
+
+        let hooks = HookObserver {
+            audit: None,
+            ..f.hooks()
+        };
+        let refused = hooks.pre_tool(&named("next", "TodoWrite")).unwrap_err();
+        assert_eq!(refused.status, 503);
+    }
+
+    #[test]
+    fn read_capable_tools_are_still_allowed_and_marked() {
+        for tool in [
+            "Read",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "Glob",
+            "Grep",
+            "WebFetch",
+            "WebSearch",
+            "Agent",
+            "Workflow",
+            "Bash",
+            "PowerShell",
+        ] {
+            let f = Fixture::new();
+            let ack = f.hooks().pre_tool(&named("a", tool)).unwrap();
+            // Under `prompt` nobody can be asked about a shell here, and it runs.
+            assert_eq!(ack.decision, HookDecision::Allow, "{tool}");
+            assert!(ack.read_marked && ack.untrusted_read, "{tool}");
+            assert!(f.log().contains("hooks.claude.read_capable"), "{tool}");
+        }
+    }
+
+    /// Whatever is refused is marked too, in case the client runs it all the same.
+    fn assert_refused_and_marked(vendor: HookVendor, tool: &str) -> String {
+        let f = Fixture::new();
+        let call = HookToolCall {
+            vendor,
+            ..named("a", tool)
+        };
+        for _ in 0..2 {
+            let ack = f.hooks().pre_tool(&call).unwrap();
+            assert_eq!(ack.decision, HookDecision::Deny, "{tool}");
+            assert!(ack.read_marked && ack.untrusted_read, "{tool}");
+        }
+        assert_eq!(f.engine.hook_status(), HookStatus::default(), "{tool}");
+        let log = f.log();
+        assert_eq!(log.matches(DENIED_EVENT).count(), 1, "{tool}");
+        assert_eq!(log.matches("taint_marked_untrusted").count(), 1, "{tool}");
+        log
+    }
+
+    #[test]
+    fn denied_built_ins_are_denied_and_marked() {
+        for tool in [
+            // Code without a shell hook.
+            "Monitor",
+            "EnterWorktree",
+            "ExitWorktree",
+            "LSP",
+            // Outward or persistent.
+            "RemoteTrigger",
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "PushNotification",
+            "Artifact",
+            "Projects",
+            "ReadNotifications",
+            "SendMessage",
+            "ListAgents",
+            "ProposeSkills",
+            "SavePlugin",
+            "SendToProject",
+            // Onboarding.
+            "ProposeGoal",
+            "ShowOnboardingRolePicker",
+            "OfferChromeSetup",
+            // Until a live run shows that the shell lines of a skill stay off.
+            "Skill",
+            // The server they read is not sent to the supervisor.
+            "ListMcpResourcesTool",
+            "ReadMcpResourceTool",
+            "ReadMcpResourceDir",
+            "RefreshMcpTools",
+        ] {
+            let log = assert_refused_and_marked(HookVendor::Claude, tool);
+            assert!(log.contains("hooks.claude.denied_builtin"), "{tool}");
+            assert!(!log.contains("tool is not recognized"), "{tool}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_built_in_is_denied_and_marked() {
+        for (vendor, tool) in [
+            (HookVendor::Claude, "Teleport"),
+            (HookVendor::Claude, "todowrite"),
+            (HookVendor::Claude, "NewTool"),
+            // These name no server, no tool or neither.
+            (HookVendor::Claude, "mcp__"),
+            (HookVendor::Claude, "mcp__other"),
+            (HookVendor::Claude, "mcp____tool"),
+            (HookVendor::Claude, "mcp__srv__"),
+            (HookVendor::Codex, "mcp__other"),
+            (HookVendor::Codex, "Teleport"),
+            // Codex has none of Claude's planning tools.
+            (HookVendor::Codex, "TodoWrite"),
+        ] {
+            let log = assert_refused_and_marked(vendor, tool);
+            assert!(log.contains("tool is not recognized"), "{tool}");
+            assert!(!log.contains("\"surface\":\"mcp\""), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_mcp_name_with_a_reported_server_is_refused_on_the_mcp_surface() {
+        for tool in ["mcp__", "mcp__other", "mcp____tool", "mcp__srv__"] {
+            let f = Fixture::new();
+            let call = HookToolCall {
+                mcp_server: Some("srv".into()),
+                ..named("a", tool)
+            };
+            assert!(f.hooks().pre_tool(&call).is_err(), "{tool}");
+            assert!(f.engine.is_untrusted(), "{tool}");
+            let log = f.log();
+            assert_eq!(log.matches(DENIED_EVENT).count(), 1, "{tool}");
+            assert!(log.contains("\"surface\":\"mcp\""), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_server_and_a_tool_is_one_of_an_mcp_tool() {
+        for tool in ["mcp__other__fetch", "mcp__a__b__fetch", "mcp____odd__fetch"] {
+            let log = assert_refused_and_marked(HookVendor::Claude, tool);
+            assert!(log.contains("MCP server is not in the policy"), "{tool}");
+            assert!(!log.contains("\"surface\":\"supervisor\""), "{tool}");
+        }
+        // The policy says where the name of a server ends.
+        let mut cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        for (server, tool) in [
+            ("team__notes", "mcp__team__notes__look"),
+            ("__odd", "mcp____odd__look"),
+        ] {
+            cfg.mcp_servers = serde_yaml::from_str(&format!(
+                "[{{name: {server}, command: [x], require_lock: true, default_source: untrusted, \
+                 default_sink: none, tools: {{look: {{source: trusted, sink: none}}}}}}]",
+            ))
+            .unwrap();
+            let mut f = Fixture::new();
+            f.engine = TaintEngine::new(&cfg).unwrap();
+            let ack = f.hooks().pre_tool(&named("a", tool)).unwrap();
+            assert_eq!(ack.decision, HookDecision::Allow, "{tool}");
+            assert!(!ack.read_marked && !ack.untrusted_read, "{tool}");
+        }
+    }
+
+    // --- vendor sessions that continue an earlier one ---
+
+    fn starting(vendor_session: &str, source: HookStartSource) -> HookSessionStart {
+        HookSessionStart {
+            vendor_session: vendor_session.into(),
+            source,
+            ..start()
+        }
+    }
+
+    const CONTINUED: [HookStartSource; 4] = [
+        HookStartSource::Resume,
+        HookStartSource::Fork,
+        HookStartSource::Compact,
+        HookStartSource::Clear,
+    ];
+
+    #[test]
+    fn a_resumed_or_forked_vendor_session_starts_marked() {
+        for source in CONTINUED {
+            let f = Fixture::new();
+            let ack = f.hooks().session_start(&starting("old", source)).unwrap();
+            assert!(ack.untrusted_read && f.engine.is_untrusted(), "{source:?}");
+            assert!(!ack.read_marked, "no call was announced");
+            assert_eq!(ack.taint_state_seq, 1);
+            assert_eq!(f.engine.gate_closure(), None);
+
+            let log = f.log();
+            let records: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let kinds: Vec<_> = records.iter().map(|r| &r["event_type"]).collect();
+            let expected = [
+                SESSION_START_EVENT,
+                SOURCE_READ_EVENT,
+                "taint_marked_untrusted",
+            ];
+            assert_eq!(kinds, expected, "{source:?}");
+            let observed = &records[1]["details"];
+            assert_eq!(observed["policy_rule"], "hooks.resumed_context");
+            assert_eq!(observed["basis"], "resumed_context");
+            assert_eq!(observed["raised_state"], true);
+            for record in &records {
+                assert_eq!(record["details"]["event_ref"], ack.event_ref.as_str());
+            }
+            assert!(!log.contains("\"old\""), "only a digest of the id is kept");
+        }
+    }
+
+    #[test]
+    fn a_vendor_session_this_supervisor_has_seen_is_not_marked_again() {
+        let f = Fixture::new();
+        f.hooks()
+            .session_start(&starting("own", HookStartSource::Startup))
+            .unwrap();
+        for source in CONTINUED {
+            let ack = f.hooks().session_start(&starting("own", source)).unwrap();
+            assert!(!ack.untrusted_read, "{source:?}");
+        }
+        // The id of the other vendor's session is another session.
+        let codex = HookSessionStart {
+            vendor: HookVendor::Codex,
+            ..starting("own", HookStartSource::Resume)
+        };
+        assert!(f.hooks().session_start(&codex).unwrap().untrusted_read);
+        f.hooks().session_start(&codex).unwrap();
+        assert_eq!(f.log().matches("taint_marked_untrusted").count(), 1);
+    }
+
+    #[test]
+    fn a_resumed_session_that_cannot_be_recorded_keeps_its_mark() {
+        let f = Fixture::new();
+        let hooks = HookObserver {
+            audit: None,
+            ..f.hooks()
+        };
+        let refused = hooks.session_start(&starting("old", HookStartSource::Resume));
+        assert_eq!(refused.unwrap_err().status, 503);
+        assert!(f.engine.is_untrusted());
+        assert_eq!(f.engine.gate_closure(), Some(GateClosure::AuditFailed));
+    }
+
     // --- compose mode ---
+
+    const SHELLS: [&str; 2] = ["Bash", "PowerShell"];
 
     /// A session in compose mode, under either shell rule.
     fn composed() -> [Fixture; 2] {
@@ -2097,7 +2630,7 @@ mod tests {
     #[test]
     fn compose_admits_bash_under_deny_and_marks_it() {
         for f in composed() {
-            for tool in CLAUDE_SHELLS {
+            for tool in SHELLS {
                 let ack = f.hooks().pre_tool(&shell(tool, tool)).unwrap();
                 assert_eq!(ack.decision, HookDecision::Allow);
                 assert!(ack.read_marked && ack.untrusted_read);
@@ -2117,7 +2650,7 @@ mod tests {
     #[test]
     fn compose_refuses_a_shell_call_that_asks_to_leave_the_sandbox() {
         for f in composed() {
-            for tool in CLAUDE_SHELLS {
+            for tool in SHELLS {
                 let refused = f.hooks().pre_tool(&leaving(tool, tool)).unwrap();
                 assert_eq!(refused.decision, HookDecision::Deny);
                 assert!(refused.unsandboxed && refused.read_marked && refused.untrusted_read);
@@ -2218,7 +2751,7 @@ mod tests {
     #[test]
     fn compose_blocks_every_skill_shell_command() {
         for f in composed() {
-            for tool in CLAUDE_SHELLS {
+            for tool in SHELLS {
                 for _ in 0..2 {
                     let refused = f.hooks().pre_skill_shell(&shell(tool, tool)).unwrap_err();
                     assert_eq!(refused.status, 403);

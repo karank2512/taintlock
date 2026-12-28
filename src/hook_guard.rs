@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::claude_config::CONFIG_DIR_ENV;
 use crate::compose::{self, ComposeRender};
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
@@ -63,9 +64,9 @@ const PROJECT_LAYERS: [&str; 4] = [
 /// Arguments that turn hooks off, or that let a hook source skip review.
 const BYPASS_FLAGS: [&str; 3] = ["--bare", "--safe-mode", "--dangerously-bypass-hook-trust"];
 
-/// Variables removed from the command's environment. They switch hooks off, or make a shell, a
-/// loader or a script runtime run other code first.
-pub const REMOVED_ENV: [&str; 10] = [
+/// Variables removed from the command's environment. They switch hooks off, make a shell, a
+/// loader or a script runtime run other code first, or bring in text of another session.
+pub const REMOVED_ENV: [&str; 11] = [
     "CLAUDE_CODE_SIMPLE",
     "CLAUDE_CODE_SAFE_MODE",
     "BASH_ENV",
@@ -76,6 +77,9 @@ pub const REMOVED_ENV: [&str; 10] = [
     "DYLD_INSERT_LIBRARIES",
     "NODE_OPTIONS",
     "BUN_OPTIONS",
+    // Would let sessions share one task list, whose text `TaskGet` and `TaskList` return unmarked.
+    // UNVERIFIED: the name was not tried with a client.
+    "CLAUDE_CODE_TASK_LIST_ID",
 ];
 
 fn hook_error(what: impl std::fmt::Display) -> TaintLockError {
@@ -492,6 +496,8 @@ pub struct HookGuard {
     manifest: HookManifest,
     workspace: PathBuf,
     home: PathBuf,
+    /// The session's own configuration directory of the client, see `watch_config_dir`.
+    config_dir: Option<PathBuf>,
     layers: Layers,
 }
 
@@ -523,6 +529,7 @@ impl HookGuard {
             manifest,
             workspace: workspace.to_path_buf(),
             home: resolve_canonical_path(home),
+            config_dir: None,
             layers: Layers::new(),
         };
         guard.layers = guard.read_layers()?;
@@ -588,6 +595,13 @@ impl HookGuard {
             ));
         }
         Ok(())
+    }
+
+    /// Also watch the user settings of a configuration directory that was made for this session.
+    /// There are none in it, and none may appear.
+    pub(crate) fn watch_config_dir(&mut self, dir: &Path) {
+        self.config_dir = Some(dir.to_path_buf());
+        self.layers.insert(dir.join("settings.json"), None);
     }
 
     fn is_managed(&self) -> bool {
@@ -687,8 +701,11 @@ impl HookGuard {
                     json_layers.insert(root.join(".claude/settings.json"));
                     json_layers.insert(root.join(".claude/settings.local.json"));
                 }
-                if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+                if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV) {
                     json_layers.insert(Path::new(&dir).join("settings.json"));
+                }
+                if let Some(dir) = &self.config_dir {
+                    json_layers.insert(dir.join("settings.json"));
                 }
                 let managed = managed_config_path(HookVendor::Claude, &self.options.managed_root);
                 let drop_ins = list_directory(&managed.with_file_name("managed-settings.d"))?;
@@ -1042,6 +1059,11 @@ mod compose_tests {
 
     fn settings(path: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_task_list_shared_between_sessions_is_not_inherited() {
+        assert!(REMOVED_ENV.contains(&"CLAUDE_CODE_TASK_LIST_ID"));
     }
 
     #[test]

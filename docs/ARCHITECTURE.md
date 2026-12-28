@@ -101,6 +101,38 @@ Approving on the terminal can clear the session's label, and the supervised chil
 it itself. Taint is a statement about order, not cause: it does not show that a source
 influenced the model.
 
+### Answers that come too late
+
+The caller can leave while a person decides. A shim, for example, stops waiting after 10 seconds and
+exits `126`. The supervisor socket and the shell door of compose mode therefore check, when a person
+allows an action, that the caller still holds its connection:
+
+* **The caller has gone.** Nothing is allowed and no taint is cleared, also if the person chose to
+  clear it. The record is `taint_sink_approval_late` (`deny`) with the `human_answer`. `replay` counts
+  it as a prompt that was not approved.
+* **The caller leaves before the answer is written** (supervisor socket only). The approval is on
+  record by then, because records are written before an answer. `taint_sink_approval_undelivered`
+  follows it, and labels that were cleared are raised again with a new `taint_marked_*` record
+  (`restored: true`) for every distinct source. `review` lists these as `Restored`, not as further
+  reads. Another sink that is decided in between sees the cleared session.
+* **The caller leaves after the answer was written.** This is not noticed. A successful write means that
+  the kernel holds the answer in the caller's receive buffer, not that the caller read it. A caller that
+  gives up at that moment leaves an approval, and a cleared session, that it never used. An approval on
+  record is permission, never evidence that the action ran.
+
+What counts as gone depends on the connection. A caller of the supervisor socket may end its sending
+side and still wait, so only a closed connection counts there. The shell door serves `CONNECT`, whose
+client needs a sending side that is open for the tunnel. In compose mode the door is connected to
+`taintlock __box-init`, not to the client, and that forwarder keeps its receiving side open until it has
+an answer. It does pass on the end of what the client sends. So the door also takes a client as gone
+once its sending side has ended before `200`. A client that only ended its sending side is refused in
+the same way, and so is one that sent data ahead of the answer, because the end could be behind it.
+
+The HTTP proxy needs no such check: it sends an approved request itself, whether or not the client still
+waits. At the shell door an approved tunnel can still fail to open, which has its own record. An MCP
+proxy that still runs forwards an approved call even if its client gave up on it. The check was tested
+on Linux; on macOS it is UNVERIFIED.
+
 ### What each record says
 
 Every observed read is logged as `source_read_observed`, trusted or not, with the policy entry
@@ -175,6 +207,7 @@ What has been tested, always without a live model:
 | :--- | :--- | :--- |
 | Synthetic events against `run --require-hooks` | yes | yes, with the managed file under a test root |
 | Installed client with a scripted model, in a separate box | yes, handler passed with `--settings` | yes, handler in a **user file, trusted by hash** |
+| Installed client under `wrap --require-hooks` in the default sandbox, scripted model, Linux | yes: a turn without tools, and `Read`, `Edit`, `Bash` and a refused `git push`, each with a fake API key and with a fake login file | not tested |
 | Installed client reading a root-managed hook file | not tested | **not tested:** `/etc/codex/requirements.toml` needs root |
 
 The `codex` client test therefore shows that its hooks reach the adapter. It does not test
@@ -197,6 +230,38 @@ from `/etc/codex/requirements.toml`, which an administrator has to install (`--i
 **What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
 path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
 is recorded with `launch: arbitrary_command` and `qualification_eligible: false`.
+
+**The client's configuration directory.** `claude` makes `session-env/<id>` in its configuration
+directory before it runs its first hook, and runs no hook if it cannot. In the default mode a
+session with `--require-hooks claude` therefore gets a directory of its own, `claude-config` in the
+private session directory, and `CLAUDE_CONFIG_DIR` names it. This applies only if that variable is
+unset or empty. A directory that the caller chose keeps the rights it had.
+
+* On Linux the agent can read the directory. It can make, change and remove files and directories
+  in `session-env` only, and Landlock lets it start no program from there by its path. An interpreter
+  can still read a script there.
+* `~/.claude` is not used, apart from the login file below, but its settings files are still checked
+  before the start and while the session runs.
+* A settings file that another process puts into the directory ends the session.
+* The session does not start if `TMPDIR`, with links resolved, lies in one of these places. Use a
+  private directory elsewhere, for example in `/tmp` or `/var/tmp`.
+  * The workspace, where the whole directory would be writable.
+  * The home directory, where nothing may become writable for this.
+  * A system directory that the sandbox lets the agent read (`/usr`, `/lib`, `/lib64`, `/bin`,
+    `/sbin`, `/etc`, `/proc`, `/sys`, `/dev`, `/opt`, `/run`) or a path of `allow_oauth_paths`.
+    Landlock adds up the rights of all parents, so programs in `session-env` could be started there.
+* With `oauth-compat`, `.credentials.json` in it is a link to `~/.claude/.credentials.json`, if
+  `allow_oauth_paths` covers that file and it is a plain file of the user with one name, reached
+  without links. The token is not copied, and the file stays read-only. The policy already let the
+  agent read it. These checks look at path names once, at the start. They assume that nobody replaces
+  the file or its parent directories afterwards, because the link is a name and not an open file.
+* The directory is removed at the end, unless TaintLock is killed. So `claude` keeps no transcript
+  and says so, a session cannot be resumed, and user settings, memory, plugins and skills from
+  `~/.claude` are not loaded. Interactive use was not tested.
+* On macOS the generated rules allow the same writes, but this was never run: UNVERIFIED. Whether a
+  login in the Keychain is found with another configuration directory is not known.
+
+[Compose mode](#compose-mode) has a home in memory and does not use this directory.
 
 ### Denying the shell
 
@@ -347,8 +412,16 @@ prompts and results are not sent or logged.
   other requests. It does not authenticate the supervisor to the adapter, because every process in
   the session holds the same token.
 
-**Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
-`taint_marked_untrusted`, and only then answers.
+**When a vendor session starts.** Only a `startup` begins clean. A start that reports `resume`,
+`fork`, `compact` or `clear` marks the session as untrusted before it is acknowledged, unless the same
+vendor session already reported a start to this supervisor. Its earlier context may hold text that no
+hook here saw. The records are `source_read_observed` with `policy_rule: hooks.resumed_context`, and
+`taint_marked_untrusted`. A start without a source, or with any other one, is refused. Only `startup`
+and `resume` were recorded from an installed client. The other three names, and which session id each
+of them carries, are UNVERIFIED.
+
+**Before a call.** Unless a rule below says otherwise, the supervisor raises `UNTRUSTED_READ`, writes
+`source_read_observed` and `taint_marked_untrusted`, and only then answers.
 
 * Every shell command counts as a read, because parsing commands for reads would miss some. With
   `deny` it is also refused, see [above](#denying-the-shell). With `prompt` and
@@ -375,8 +448,24 @@ prompts and results are not sent or logged.
   trusts the name. It does not show which program answers, so route the server through
   `taintlock mcp-proxy`, which pins its tool schemas. `prompt` denies here, because nobody can
   answer within the deadline.
-* Unknown tools and Codex calls with a remote target are denied. This includes tools a newer vendor
-  version adds.
+* Claude Code's own tools are listed by name, for version 2.1.353:
+
+| Tools | Answer |
+| :--- | :--- |
+| `Read`, `Edit`, `Write`, `NotebookEdit`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `Workflow` | allowed and marked |
+| `Bash`, `PowerShell` | marked, and refused where the policy denies the shell |
+| `TodoWrite`, `TaskCreate`, `TaskUpdate`, `TaskGet`, `TaskList`, `TaskStop`, `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `ToolSearch`, `ScheduleWakeup`, `ReportFindings` | allowed and not marked, recorded as `hook_tool_admitted` |
+| `Skill` | refused and marked, until a live run shows that its shell lines stay off |
+| `Monitor`, `EnterWorktree`, `ExitWorktree`, `LSP`, which can run code that no shell hook reports | refused and marked |
+| Tools that write to a cloud service, reach other sessions or outlive this one, onboarding tools, and the tools for MCP resources | refused and marked |
+| Any other name, such as a tool of a newer version | refused and marked |
+
+* The tools for MCP resources name their server only in their input, which is not sent, so the policy
+  cannot be asked about it.
+* The names come from the client's type list and binary. No live session was recorded. The ones marked
+  UNVERIFIED in `fixtures/claude-2.1.353-tool-names.txt` may be spelled differently, and are then
+  refused as unknown.
+* Codex calls with a remote target are denied.
 * A session can hold 65,536 calls. New ones are refused after that, so a call id is never forgotten
   and cannot be used twice.
 
@@ -435,7 +524,8 @@ in the session's temporary directory and disappear with it.
 * **Gated:** `git push`, `git send-email`, `git remote add` and `set-url`, all `ssh`, mutating
   `gh api` calls, and every `gh` command not known to be read-only.
 * **Not gated:** other `git` commands, `gh` views, lists and status, and every other program.
-* If the supervisor cannot be reached, a gated command fails closed with exit `126`.
+* If the supervisor cannot be reached or does not answer within 10 seconds, a gated command fails
+  closed with exit `126`. An approval after that [has no effect](#answers-that-come-too-late).
 * Shims are found through `PATH`. A program that calls `/usr/bin/git` directly skips the check;
   only the network and filesystem confinement still applies.
 
@@ -539,7 +629,8 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
   fold repeated source rows and, if still above the 1 MiB snapshot reader limit, drop listed
   trusted rows, omit per-decision `observed_source_seqs` links, or cap excess source rows
   (retaining distinct untrusted sources first, in audit order) while adding a `missing_evidence`
-  note for every omission. Older entries without a recorded verdict are labelled `inferred`.
+  note for every omission. `restored: true` marks a source whose label was raised again after an
+  approval that could not be delivered. Older entries without a recorded verdict are labelled `inferred`.
 * `--workspace` checks for changes since the hold.
 * `--dir` looks for `pending/` or `pending-store/`, `audit.jsonl`, and `workspace/` or `ws/`. An
   optional `review-bundle.json` can name `pending_store`, `audit` and `workspace` by paths
@@ -630,6 +721,7 @@ denials leave no audit record. See
 | Status | Unverified at this revision; earlier revisions ran offline fixture tests | Active in local supervised runs on Linux 6.8 (ABI v4); no dedicated confinement test of an installed package |
 | Reads | Allowed except `deny_read` and vaulted `env_file` paths | Allow-list: system directories, the workspace and the session's temporary directory |
 | Writes | Denied except the workspace, `$TMPDIR` and terminal devices; then `deny_write` applies | Workspace, session temporary directory and terminal devices |
+| Added with `--require-hooks claude` | Writes to `session-env` of the [session's client configuration](#vendor-hooks-experimental) | Reads of that configuration, writes to its `session-env` |
 | `.env`, `.git/hooks` in the workspace | Covered by `deny_read` and `deny_write` | **Not carved out:** the whole workspace is readable and writable |
 | Network | Only the proxy port on localhost and the supervisor socket | TCP connect limited to the proxy port, on Linux 6.7+; UDP is not blocked |
 
@@ -762,7 +854,7 @@ of a skill. A call that reports that it ran outside the sandbox ends the session
 | `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, `box_ports`, `shell_hosts`, the numbers of `read_only_binds`, `masks`, `write_protected` and `unprotected_missing` paths, `tmpdir_bytes`, `project_dir_created`, the `trial` and the `vendor_settings` |
 | `hook_session_verified`, `hook_session_incomplete`, `hook_session_invalidated` | `enforcement_mode` |
 | `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files (the number removed, and the names of those that remain or only look like one), and `project_dir_removed` |
-| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
+| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_approval_late`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
 | `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
 | `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only; after 256 of them one last record |
 | `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which ends the session |

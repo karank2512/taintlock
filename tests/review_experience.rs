@@ -740,6 +740,108 @@ async fn audit_only_explains_denied_and_clean_sessions_without_a_pending_record(
     assert!(empty.contains("this store is empty"));
 }
 
+/// An audited session in which a prompt rule asked about every one of these records.
+fn prompted(kinds: &[&str]) -> Fixture {
+    let fx = fixture();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    log(&logger, SESSION, "session_start", json!({}));
+    for &kind in kinds {
+        let decision = match kind {
+            "taint_sink_approved_once" => AuditDecision::Allow,
+            _ => AuditDecision::Deny,
+        };
+        let event = AuditEvent {
+            session_id: SESSION.into(),
+            surface: AuditSurface::Shell,
+            event_type: kind.into(),
+            owasp_tag: OwaspTag::None,
+            decision,
+            details: json!({
+                "target": "gh", "method": "issue", "path": "issue comment 42",
+                "pre_human_verdict": "prompt", "policy_rule": "untrusted_sink_prompt",
+                "sink_kind": "shell_network_write", "taint_state_seq": 1,
+            }),
+            timestamp: None,
+        };
+        logger.lock().unwrap().append(event).unwrap();
+    }
+    fx
+}
+
+#[test]
+fn an_approval_without_effect_is_told_from_one_that_was_given() {
+    let fx = prompted(&[
+        "taint_sink_approval_late",
+        "taint_sink_approved_once",
+        "taint_sink_approval_undelivered",
+    ]);
+    let audit = ["--audit", p(&fx.audit)];
+    let found = json_of(&fx, &audit);
+    let decisions = found["audit"]["sessions"][0]["decisions"].clone();
+    let outcomes: Vec<&str> = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "denied",
+            "approved_once_in_session",
+            "approval_not_delivered"
+        ]
+    );
+    let screen = text(&fx, &audit);
+    assert!(screen.contains("1 action(s) were denied"), "{screen}");
+    assert!(screen.contains(LATE_ONLY), "{screen}");
+    assert!(screen.contains("1 action(s) were approved once"));
+    assert!(screen.contains(UNDELIVERED_ONLY), "{screen}");
+    let handoff = text(&fx, &[&audit[..], &["--handoff", "--json"]].concat());
+    for kind in [
+        "taint_sink_approval_late",
+        "taint_sink_approval_undelivered",
+    ] {
+        assert!(handoff.contains(kind), "{handoff}");
+    }
+}
+
+const LATE_ONLY: &str = "1 of them: approved by a person only after the caller had stopped waiting, so that approval had no effect.";
+const UNDELIVERED_ONLY: &str =
+    "1 of these approvals could not be delivered: the caller had gone, so it did not act on it.";
+
+/// What is said about one approval must not deny another one of the same session.
+#[test]
+fn a_late_approval_does_not_hide_one_that_was_delivered() {
+    let fx = prompted(&[
+        "taint_sink_approved_once",
+        "taint_sink_approval_late",
+        "taint_sink_denied",
+        "taint_sink_approved_once",
+        "taint_sink_approval_undelivered",
+    ]);
+    let audit = ["--audit", p(&fx.audit)];
+    for args in [&audit[..], &[&audit[..], &["--handoff"]].concat()] {
+        let screen = text(&fx, args);
+        assert!(!screen.contains("no approval took effect"), "{screen}");
+        for said in [
+            "2 action(s) were denied",
+            "1 of them: stopped by a prompt rule: the policy asked for a person, and no approval was given for them.",
+            LATE_ONLY,
+            "2 action(s) were approved once",
+            UNDELIVERED_ONLY,
+        ] {
+            assert!(screen.contains(said), "missing {said:?}\n{screen}");
+        }
+    }
+
+    // Without a correction there is nothing to say about delivery.
+    let fx = prompted(&["taint_sink_approved_once"]);
+    let screen = text(&fx, &["--audit", p(&fx.audit)]);
+    assert!(screen.contains("1 action(s) were approved once"));
+    assert!(!screen.contains("delivered"), "{screen}");
+}
+
 #[test]
 fn trusted_reads_are_shown_and_recorded_verdicts_are_preferred() {
     let fx = fixture();

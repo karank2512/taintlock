@@ -30,6 +30,31 @@ scripts. `--help` lists all options.
 made on Ubuntu 24.04 needs glibc 2.39, so it does not start on Ubuntu 22.04 or Debian 12.
 The installer runs the binary first and stops cleanly if it cannot start.
 
+## Install a published release
+
+The [`install.sh`](../../install.sh) at the repository root downloads a tarball and its
+`.sha256` file, compares them, installs the binary to `~/.local/bin` and runs
+`taintlock demo`. **No release has been published yet**, so for now it stops and says so unless
+you name a release with `--version` or point `TAINTLOCK_RELEASE_BASE_URL` at your own copy.
+`./install.sh --help` lists the options.
+
+It checks each redirect before following it, at most five per file. The project's releases may
+redirect only to `github.com`, `objects.githubusercontent.com` and
+`release-assets.githubusercontent.com`, over HTTPS. A `TAINTLOCK_RELEASE_BASE_URL` may redirect only
+within its own scheme, host and port, and not at all over loopback HTTP. This is tested offline;
+the redirects of the live GitHub hosts are UNVERIFIED.
+
+It is separate from the `install.sh` inside a bundle. It writes no receipt, replaces an
+existing `taintlock` in the target directory, and is undone by deleting that one file. Do not
+use both for the same directory: the bundle's `uninstall.sh` stops if the binary changed.
+
+Its tests need an existing Linux x86_64 binary and use only 127.0.0.1 and disposable homes:
+
+```bash
+TAINTLOCK_TEST_BIN=target/release/taintlock \
+  python3 -B -I scripts/preview_package/test_install_sh.py
+```
+
 ## Build from source instead
 
 With Rust 1.85+ and a C compiler, from a checkout:
@@ -82,6 +107,7 @@ The manifest is not edited after the build. The verifier writes a separate repor
 
 ## Known gaps
 
-* Only Linux x86_64 is packaged. macOS arm64 is queued and unverified.
+* Only Linux x86_64 is packaged. macOS arm64 is queued and unverified. The root `install.sh`
+  knows the macOS asset name, but it has not been run on macOS.
 * The bundled `README.md` is the repository's own file, so its relative links do not
   resolve inside the bundle.

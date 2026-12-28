@@ -44,6 +44,8 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   `wrap --dry-run`.
 * Unsigned Linux x86_64 preview packaging with user-local install and uninstall scripts and a
   clean-install check.
+* A root `install.sh` that checks a release's SHA-256, installs it for one user and runs the demo.
+  No release is published yet, so it is tested only against a local server on Linux x86_64.
 * Example policies, a workflow guide, architecture, research and roadmap pages, a contributing
   guide and issue templates.
 
@@ -63,6 +65,21 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Fixed
 
+* `--require-hooks claude` works with the installed client in the default mode. Claude Code 2.1.353
+  could not make its `session-env` directory, ran no hook, and every session ended before the first
+  model request. If `CLAUDE_CONFIG_DIR` is unset or empty, such a session now gets its own
+  configuration directory, of which only `session-env` can be written. Settings, memory and
+  transcripts of `~/.claude` are not used in it. It is refused if `TMPDIR` lies in the workspace, the
+  home directory, a system directory such as `/run`, or a path of `allow_oauth_paths`. Compose mode,
+  other sessions and a directory that the caller chose are unchanged.
+  Tested offline on Linux with a scripted model; macOS is UNVERIFIED.
+* An approval that a person gives after the caller has gone, such as a shim that timed out, no longer
+  clears taint or counts as an approval. It is recorded as `taint_sink_approval_late`. If the caller
+  leaves just before the answer is written, `taint_sink_approval_undelivered` follows the approval and
+  cleared labels are raised again, with a record for every source. The shell door of compose mode also
+  takes a client as gone if its sending side has ended before the tunnel is open, because it sees only
+  that of a client behind the forwarder. The supervisor socket still answers a caller that ended just
+  its sending side. A caller that leaves with the answer already in its socket buffer is not noticed.
 * `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
   and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could
   show later decisions as unchanged. Exports say of each hooked call whether it was a shell call, and

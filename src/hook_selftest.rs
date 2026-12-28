@@ -145,12 +145,13 @@ impl Steps {
         let unknown = self.call("self-test-1", "TaintLockSelfTest", json!({}));
         let denied = self.handle(HookEvent::PreToolUse, unknown)?;
         require(
-            refused(&denied, Denial::Tool),
-            "an unknown tool was not denied",
+            refused(&denied, Denial::Tool) && self.engine.is_untrusted(),
+            "an unknown tool was not denied and marked",
         )?;
+        // Every refused call marks the session, so each step below starts from a clean one again.
+        self.engine.clear_taint_supervisor_internal();
 
-        // A strict shell rule holds from the first call on. The refused call marks the session like
-        // any read, so the read below starts from a clean one again.
+        // A strict shell rule holds from the first call on.
         if self.engine.denies_shell() {
             let shell = self.call("self-test-shell", "Bash", json!({"command": "true"}));
             let answer = self.handle(HookEvent::PreToolUse, shell)?;

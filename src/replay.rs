@@ -911,10 +911,10 @@ pub fn analyze(
         "comparison": comparison,
         "limitations": LIMITATIONS,
     });
-    let attempted = count(&trace.events, |b| {
-        matches!(b, Body::Source(s)
-            if s.channel == Channel::VendorHook && s.basis != Some(Basis::OrphanCompletion))
-    });
+    let attempted = count(
+        &trace.events,
+        |b| matches!(b, Body::Source(s) if s.is_announced_call()),
+    );
     if attempted > 0 {
         report["faithfulness"]["reads"]["attempted_via_vendor_hook"] = json!(attempted);
     }

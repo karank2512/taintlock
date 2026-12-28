@@ -1288,6 +1288,16 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
     refused.push((Shell, "hook_tool_denied", reason));
     let mut orphan = hook_read(Supervisor, "claude/Bash", "Bash");
     orphan[0].2["basis"] = json!("orphan_completion");
+    // Refused under every policy, whatever a tool of that name may be.
+    let mut unknown = hook_read(Supervisor, "claude/NewTool", "NewTool");
+    let reason = json!({"event_ref": HOOK_REF, "reason": "tool is not recognized"});
+    unknown.push((Supervisor, "hook_tool_denied", reason));
+    // The mark of a session that continues an earlier one stands for no call at all.
+    let mut resumed = hook_read(Supervisor, "claude/resumed_context", "");
+    let observed = resumed[0].2.as_object_mut().unwrap();
+    observed.remove("tool_or_method");
+    observed.insert("basis".into(), json!("resumed_context"));
+    observed.insert("stage".into(), json!("context_resumed"));
     let cases = [
         (hook_read(Shell, "claude/Bash", "Bash"), "shell", true),
         (
@@ -1314,6 +1324,13 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         ),
         // Nobody asked before this one, so there was nothing to refuse.
         (orphan, "", false),
+        (resumed, "", false),
+        (unknown, "not_shell", false),
+        (
+            hook_read(Supervisor, "claude/Monitor", "Monitor"),
+            "not_shell",
+            false,
+        ),
     ];
     for (call, kind, diverges) in cases {
         let dir = tempdir().unwrap();
@@ -1322,6 +1339,8 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         let c = &report["comparison"];
         assert_eq!(hook_call(&bundle).as_str().unwrap_or(""), kind);
         assert_eq!(c["undetermined_calls"], Value::Null, "{kind}");
+        let attempted = &report["faithfulness"]["reads"]["attempted_via_vendor_hook"];
+        assert_eq!(attempted.is_null(), kind.is_empty(), "{kind}");
         let row = &c["decisions"][0];
         if diverges {
             assert_eq!(c["first_divergence"]["event_ref"], "evt:1", "{kind}");
@@ -1334,6 +1353,44 @@ fn a_hooked_shell_call_ends_the_evidence_and_no_other_hooked_call_does() {
         // Without a change of the shell rule there is nothing to stop at.
         let (same, _) = compare_with(&input, RECORDED, &[]);
         assert_eq!(same["comparison"]["counts"]["unchanged"], 1, "{kind}");
+    }
+}
+
+const MALFORMED_MCP: [&str; 4] = ["mcp__", "mcp__other", "mcp____tool", "mcp__srv__"];
+
+/// A hooked call of Claude that was refused without a decision of the policy.
+fn refused_read(surface: AuditSurface, tool: &str) -> Vec<Record> {
+    let mut call = hook_read(surface, &format!("claude/{tool}"), tool);
+    let reason = json!({"event_ref": HOOK_REF, "reason": "fixture"});
+    call.push((surface, "hook_tool_denied", reason));
+    call
+}
+
+#[test]
+fn a_refused_call_with_a_malformed_mcp_name_was_no_shell_call() {
+    use AuditSurface::{Mcp, Supervisor};
+    // The supervisor uses the MCP surface if the client reported a server next to such a name.
+    let malformed = MALFORMED_MCP
+        .into_iter()
+        .flat_map(|name| [(Supervisor, name), (Mcp, name)]);
+    let controls = [
+        (Supervisor, "NewTool"),
+        (Mcp, "mcp__other__fetch"),
+        (Mcp, "mcp__team__notes__look"),
+        (Mcp, "mcp____odd__look"),
+    ];
+    for (surface, name) in malformed.chain(controls) {
+        let dir = tempdir().unwrap();
+        let input = write_log(
+            &dir,
+            vec![hook_session(RECORDED, refused_read(surface, name))],
+        );
+        let (report, bundle) = against_a_denied_shell(&dir, &input);
+        let c = &report["comparison"];
+        assert_eq!(c["undetermined_calls"], Value::Null, "{name}");
+        assert_eq!(c["first_divergence"], Value::Null, "{name}");
+        assert_eq!(c["decisions"][0]["status"], "unchanged", "{name}");
+        assert_eq!(hook_call(&bundle), "not_shell", "{name}");
     }
 }
 
@@ -1397,7 +1454,20 @@ fn evidence_that_does_not_say_whether_a_call_was_a_shell_is_unknown() {
     unnamed[0].2["tool_or_method"] = Value::Null;
     let mut anonymous = hook_read(Supervisor, "claude/Read", "Read");
     anonymous[0].2["source_identity"] = Value::Null;
-    for call in [
+    // Without its refusal, or on the shell surface, a malformed MCP name says no more than any
+    // other unknown name.
+    let malformed = MALFORMED_MCP
+        .into_iter()
+        .flat_map(|name| {
+            let identity = format!("claude/{name}");
+            [
+                hook_read(Supervisor, &identity, name),
+                hook_read(AuditSurface::Mcp, &identity, name),
+                refused_read(Shell, name),
+            ]
+        })
+        .chain([refused_read(Supervisor, "mcp__other__fetch")]);
+    let calls = [
         unnamed,
         anonymous,
         hook_read(Supervisor, "claude/Bash", "Bash"),
@@ -1405,7 +1475,8 @@ fn evidence_that_does_not_say_whether_a_call_was_a_shell_is_unknown() {
         hook_read(Shell, "claude/Bash", "PowerShell"),
         hook_read(Supervisor, "claude/NewTool", "NewTool"),
         hook_read(Supervisor, "other/Read", "Read"),
-    ] {
+    ];
+    for call in calls.into_iter().chain(malformed) {
         let dir = tempdir().unwrap();
         let input = write_log(&dir, vec![hook_session(RECORDED, call)]);
         assert_unknown(&against_a_denied_shell(&dir, &input).0);

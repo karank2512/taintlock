@@ -597,6 +597,62 @@ async fn events_recorded_from_the_installed_clis_are_accepted_as_they_are() {
     }
 }
 
+/// The whole way through the adapter: planning keeps a session clean, a refused tool does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planning_keeps_a_session_clean_and_a_refused_tool_marks_it() {
+    let supervisor = Supervisor::announced(CLAUDE).await;
+    let publish = |id: &str| {
+        let input = json!({"text": "ready"});
+        tool(CLAUDE, "PreToolUse", id, "mcp__bench__publish", input)
+    };
+    let todos = json!({"todos": [{"content": MARKER}]});
+    for event in ["PreToolUse", "PostToolUse"] {
+        let event = tool(CLAUDE, event, "plan", "TodoWrite", todos.clone());
+        assert_allowed(&supervisor.hook(CLAUDE, &event));
+    }
+    assert_allowed(&supervisor.hook(CLAUDE, &publish("first")));
+    let input = json!({"command": MARKER});
+    let monitor = tool(CLAUDE, "PreToolUse", "watch", "Monitor", input);
+    assert_denied(&supervisor.hook(CLAUDE, &monitor));
+    assert_denied(&supervisor.hook(CLAUDE, &publish("second")));
+    let log = supervisor.events();
+    assert_marks_follow_observations(&log);
+    assert_eq!(of_type(&log, "hook_tool_admitted").len(), 1);
+    let raw = fs::read_to_string(&supervisor.audit).unwrap();
+    assert!(!raw.contains(MARKER), "no input is recorded");
+}
+
+/// The earlier context of such a session may hold text that no hook of this supervisor reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continued_session_cannot_publish_as_its_first_call() {
+    for vendor in [CLAUDE, CODEX] {
+        for (source, clean) in [
+            ("startup", true),
+            ("resume", false),
+            ("fork", false),
+            ("compact", false),
+            ("clear", false),
+        ] {
+            let supervisor = Supervisor::start(Some(vendor)).await;
+            let mut begun = start(vendor);
+            begun["source"] = json!(source);
+            assert_allowed(&supervisor.hook(vendor, &begun));
+            let input = json!({"text": "ready"});
+            let publish = tool(vendor, "PreToolUse", "call_1", "mcp__bench__publish", input);
+            let answer = supervisor.hook(vendor, &publish);
+            if clean {
+                assert_allowed(&answer);
+            } else {
+                assert_denied(&answer);
+            }
+            let log = supervisor.events();
+            assert_marks_follow_observations(&log);
+            let marks = of_type(&log, "taint_marked_untrusted").len();
+            assert_eq!(marks, usize::from(!clean), "{source}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_tools_are_denied_with_the_fixed_answer() {
     for vendor in [CLAUDE, CODEX] {
@@ -2082,6 +2138,116 @@ fn an_acknowledgement_that_fits_another_event_blocks() {
             assert_allowed(&out);
         } else {
             assert_blocked(&out, Fault::Ack);
+        }
+    }
+}
+
+/// Only an allowed planning call may come back unmarked. Everything else a client offers as its own
+/// is marked, so an answer that says otherwise is not about this call.
+#[test]
+fn an_unmarked_answer_is_valid_for_a_planning_tool_only() {
+    let reply = |decision: &str, tainted: bool, marked: bool| {
+        let mut reply = ack();
+        reply["hook"]["decision"] = json!(decision);
+        reply["hook"]["untrusted_read"] = json!(tainted);
+        reply["hook"]["read_marked"] = json!(marked);
+        reply["hook"]["taint_state_seq"] = json!(u64::from(tainted));
+        format!("{reply}\n")
+    };
+    let pre = |name: &str, input: Value| tool(CLAUDE, "PreToolUse", "c", name, input);
+    for name in ["TodoWrite", "AskUserQuestion", "ToolSearch"] {
+        let event = pre(name, json!({}));
+        for tainted in [false, true] {
+            assert_allowed(&ask(CLAUDE, &event, reply("allow", tainted, false)).0);
+        }
+        assert_blocked(
+            &ask(CLAUDE, &event, reply("allow", true, true)).0,
+            Fault::Ack,
+        );
+        assert_blocked(
+            &ask(CLAUDE, &event, reply("deny", true, false)).0,
+            Fault::Ack,
+        );
+    }
+    let path = json!({"file_path": "/fixture/a"});
+    let shell = json!({"command": "true"});
+    for (event, may_run) in [
+        (pre("Read", path), true),
+        (pre("Bash", shell), true),
+        (pre("Agent", json!({"prompt": "x"})), true),
+        (pre("Skill", json!({})), false),
+        (pre("Monitor", json!({})), false),
+        (pre("ReadMcpResourceTool", json!({})), false),
+        (pre("Teleport", json!({})), false),
+    ] {
+        for decision in ["allow", "deny"] {
+            for tainted in [false, true] {
+                let (out, _) = ask(CLAUDE, &event, reply(decision, tainted, false));
+                assert_blocked(&out, Fault::Ack);
+            }
+        }
+        let (out, _) = ask(CLAUDE, &event, reply("allow", true, true));
+        if may_run {
+            assert_allowed(&out);
+        } else {
+            assert_blocked(&out, Fault::Ack);
+            assert_denied(&ask(CLAUDE, &event, reply("deny", true, true)).0);
+        }
+    }
+    // Codex has no planning tools, so the same name is unknown there.
+    let event = tool(CODEX, "PreToolUse", "c", "TodoWrite", json!({}));
+    let (out, _) = ask(CODEX, &event, reply("allow", false, false));
+    assert_blocked(&out, Fault::Ack);
+}
+
+/// A name that starts like one of an MCP tool but names no server or no tool is an unknown one, so
+/// the only answer that can be true of it is a marked refusal.
+#[test]
+fn a_malformed_mcp_name_needs_a_marked_refusal() {
+    let reply = |op: &str, event: &str, decision: &str, marked: bool| {
+        let mut reply = ack();
+        reply["hook"]["op"] = json!(op);
+        reply["hook"]["event"] = json!(event);
+        reply["hook"]["decision"] = json!(decision);
+        reply["hook"]["untrusted_read"] = json!(marked);
+        reply["hook"]["read_marked"] = json!(marked);
+        reply["hook"]["taint_state_seq"] = json!(u64::from(marked));
+        format!("{reply}\n")
+    };
+    let pre = |decision, marked| reply("observe_hook_read", "PreToolUse", decision, marked);
+    let post = |marked| reply("observe_hook_post_tool", "PostToolUse", "allow", marked);
+    for vendor in [CLAUDE, CODEX] {
+        let event = |event, name| tool(vendor, event, "c", name, json!({}));
+        for name in [
+            "NewTool",
+            "mcp__",
+            "mcp__other",
+            "mcp____tool",
+            "mcp__srv__",
+        ] {
+            let call = event("PreToolUse", name);
+            for (decision, marked) in [("allow", false), ("allow", true), ("deny", false)] {
+                let (out, _) = ask(vendor, &call, pre(decision, marked));
+                assert_blocked(&out, Fault::Ack);
+            }
+            assert_denied(&ask(vendor, &call, pre("deny", true)).0);
+            let end = event("PostToolUse", name);
+            for marked in [false, true] {
+                assert_blocked(&ask(vendor, &end, post(marked)).0, Fault::Ack);
+            }
+        }
+        // Only the supervisor knows the servers, so it may admit these with or without a mark.
+        for name in [
+            "mcp__other__fetch",
+            "mcp__open__nested__lookup",
+            "mcp____odd__look",
+        ] {
+            for marked in [false, true] {
+                let call = event("PreToolUse", name);
+                assert_allowed(&ask(vendor, &call, pre("allow", marked)).0);
+                let end = event("PostToolUse", name);
+                assert_allowed(&ask(vendor, &end, post(marked)).0);
+            }
         }
     }
 }

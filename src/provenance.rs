@@ -25,6 +25,8 @@ pub const READ_INTENT_LABEL: &str = "attempted read via vendor hook";
 pub const PRETOOL_BASIS: &str = "conservative_pretool";
 /// A completion arrived for a call that no hook announced.
 pub const ORPHAN_BASIS: &str = "orphan_completion";
+/// Basis of the mark for a vendor session that continues one this supervisor never saw.
+pub const RESUMED_BASIS: &str = "resumed_context";
 /// Key in a `tools/call` result's `_meta` object naming the origin URI of the returned data.
 pub const ORIGIN_META_KEY: &str = "taintlock_origin";
 

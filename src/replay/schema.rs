@@ -67,6 +67,7 @@ closed_set!(Basis {
     HostDefault,
     ConservativePretool,
     OrphanCompletion,
+    ResumedContext,
 });
 closed_set!(
     /// What kind of call a hook announced. The command, and whether it ran, are never part of it.
@@ -275,14 +276,20 @@ pub struct Source {
 }
 
 impl Source {
+    /// Whether a hook announced a call here. A completion that nobody announced and the context of
+    /// a resumed session are reported by hooks too, but no call was up for a decision.
+    pub fn is_announced_call(&self) -> bool {
+        self.channel == Channel::VendorHook
+            && !matches!(
+                self.basis,
+                Some(Basis::OrphanCompletion | Basis::ResumedContext)
+            )
+    }
+
     /// Whether this is a shell call that nothing but the shell rule of a policy could refuse.
     /// `None` if the trace does not say.
     pub fn is_open_shell_call(&self) -> Option<bool> {
-        // A completion without an announcement was never up for a decision.
-        if self.channel != Channel::VendorHook
-            || self.server.is_some()
-            || self.basis == Some(Basis::OrphanCompletion)
-        {
+        if !self.is_announced_call() || self.server.is_some() {
             return Some(false);
         }
         let kind = self.hook_call?;

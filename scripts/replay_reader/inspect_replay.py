@@ -27,6 +27,8 @@ from check_redaction import (  # noqa: E402
 
 SCHEMA = 1
 MAX_EVIDENCE = 8
+# Reported by a hook, but not as a call that was about to run.
+NO_CALL = ("orphan_completion", "resumed_context")
 SINK_CLASS = {"none": "local", "local_read": "local", "external_write": "mcp_external_write", "exec": "mcp_exec"}
 TRACE = "header records decisions duplicates without_decision gaps source_and_state sessions"
 FAITHFULNESS = (
@@ -227,7 +229,7 @@ def check_reads(bundle, sessions):
         if body["type"] != "source":
             continue
         out["total"] += 1
-        if body["channel"] == "vendor_hook" and body["basis"] != "orphan_completion":
+        if body["channel"] == "vendor_hook" and body["basis"] not in NO_CALL:
             out["attempted_via_vendor_hook"] = out.get("attempted_via_vendor_hook", 0) + 1
         was, now = body["classification"], classify(policy, body, usable)
         same_policy = start is not None and start["event"]["policy_sha256"] == policy["policy_sha256"]
@@ -376,8 +378,8 @@ def newly_refused_shell(bundle, session, body):
         return False
     if start is None or start["event"]["policy_sha256"] != policy["policy_sha256"]:
         return False
-    # An MCP tool is no shell, and a completion without an announcement was never up for a decision.
-    if body["channel"] != "vendor_hook" or body["server"] is not None or body["basis"] == "orphan_completion":
+    # An MCP tool is no shell, and without an announcement no call was up for a decision.
+    if body["channel"] != "vendor_hook" or body["server"] is not None or body["basis"] in NO_CALL:
         return False
     kind = body.get("hook_call")
     return None if kind is None else kind in ("shell", "skill_shell")

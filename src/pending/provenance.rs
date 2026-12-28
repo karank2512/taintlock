@@ -5,7 +5,7 @@
 use super::*;
 use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
 use crate::provenance::{HOOK_CHANNEL, READ_INTENT_LABEL, READ_INTENT_STAGE, SOURCE_READ_EVENT};
-use crate::taint::GATES_CLOSED_RULE;
+use crate::taint::{GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
 /// Bound on the trusted reads, and on the decisions, listed per session. Reads that were not
@@ -45,6 +45,8 @@ pub(super) struct SourceEvent {
     pub raised_state: Option<bool>,
     /// A vendor hook announced the read. Nothing shows that it happened or returned anything.
     pub attempted: bool,
+    /// A label that was raised again because the clear before it was taken back. Not another read.
+    pub restored: bool,
     cleared: bool,
 }
 
@@ -57,6 +59,9 @@ impl SourceEvent {
         });
         if self.attempted {
             row["evidence"] = json!(READ_INTENT_LABEL);
+        }
+        if self.restored {
+            row["restored"] = json!(true);
         }
         row
     }
@@ -179,6 +184,7 @@ impl SessionLog {
                         .filter(|_| kind == SOURCE_READ_EVENT),
                     attempted: r.details["channel"] == HOOK_CHANNEL
                         && r.details["stage"] == READ_INTENT_STAGE,
+                    restored: r.details["restored"] == true,
                     cleared: false,
                 });
             }
@@ -250,6 +256,8 @@ fn outcome_of(event_type: &str, decision: AuditDecision) -> Option<&'static str>
     Some(match (event_type, decision) {
         (HELD_EVENT_TYPE, _) => "held",
         ("taint_sink_approved_once", _) => "approved_once_in_session",
+        // Not a second refusal: it says what became of the approval before it.
+        (UNDELIVERED_APPROVAL_EVENT, _) => "approval_not_delivered",
         ("taint_sink_allowed", _) => "allowed",
         ("taint_cleared_by_human" | "taint_cleared_by_admin", _) => "taint_cleared",
         (_, AuditDecision::Deny) => "denied",
