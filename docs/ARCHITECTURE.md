@@ -175,6 +175,7 @@ What has been tested, always without a live model:
 | :--- | :--- | :--- |
 | Synthetic events against `run --require-hooks` | yes | yes, with the managed file under a test root |
 | Installed client with a scripted model, in a separate box | yes, handler passed with `--settings` | yes, handler in a **user file, trusted by hash** |
+| Installed client under `wrap --require-hooks` in the default sandbox, scripted model, Linux | yes: a turn without tools, and `Read`, `Edit`, `Bash` and a refused `git push`, each with a fake API key and with a fake login file | not tested |
 | Installed client reading a root-managed hook file | not tested | **not tested:** `/etc/codex/requirements.toml` needs root |
 
 The `codex` client test therefore shows that its hooks reach the adapter. It does not test
@@ -197,6 +198,33 @@ from `/etc/codex/requirements.toml`, which an administrator has to install (`--i
 **What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
 path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
 is recorded with `launch: arbitrary_command` and `qualification_eligible: false`.
+
+**The client's configuration directory.** `claude` makes `session-env/<id>` in its configuration
+directory before it runs its first hook, and runs no hook if it cannot. In the default mode a
+session with `--require-hooks claude` therefore gets a directory of its own, `claude-config` in the
+private session directory, and `CLAUDE_CONFIG_DIR` names it. This applies only if the caller did not
+set that variable. A directory that the caller chose keeps the rights it had.
+
+* On Linux the agent can read the directory. It can make, change and remove files and directories
+  in `session-env` only, and Landlock lets it start no program from there by its path. An interpreter
+  can still read a script there. If `TMPDIR` is below a system directory such as `/run`, the rule for
+  that directory allows starting programs as well.
+* Nothing under the home directory becomes writable. `~/.claude` is not used, apart from the login
+  file below, but its settings files are still checked before the start and while the session runs.
+* A settings file that another process puts into the directory ends the session.
+* A session does not start if `TMPDIR` lies in the workspace, where the whole directory would be
+  writable.
+* With `oauth-compat`, `.credentials.json` in it is a link to `~/.claude/.credentials.json`, if
+  `allow_oauth_paths` covers that file and it is a plain file of the user with one name, reached
+  without links. The token is not copied, and the file stays read-only. The policy already let the
+  agent read it.
+* The directory is removed at the end, unless TaintLock is killed. So `claude` keeps no transcript
+  and says so, a session cannot be resumed, and user settings, memory, plugins and skills from
+  `~/.claude` are not loaded. Interactive use was not tested.
+* On macOS the generated rules allow the same writes, but this was never run: UNVERIFIED. Whether a
+  login in the Keychain is found with another configuration directory is not known.
+
+[Compose mode](#compose-mode) has a home in memory and does not use this directory.
 
 ### Denying the shell
 
@@ -654,6 +682,7 @@ denials leave no audit record. See
 | Status | Unverified at this revision; earlier revisions ran offline fixture tests | Active in local supervised runs on Linux 6.8 (ABI v4); no dedicated confinement test of an installed package |
 | Reads | Allowed except `deny_read` and vaulted `env_file` paths | Allow-list: system directories, the workspace and the session's temporary directory |
 | Writes | Denied except the workspace, `$TMPDIR` and terminal devices; then `deny_write` applies | Workspace, session temporary directory and terminal devices |
+| Added with `--require-hooks claude` | Writes to `session-env` of the [session's client configuration](#vendor-hooks-experimental) | Reads of that configuration, writes to its `session-env` |
 | `.env`, `.git/hooks` in the workspace | Covered by `deny_read` and `deny_write` | **Not carved out:** the whole workspace is readable and writable |
 | Network | Only the proxy port on localhost and the supervisor socket | TCP connect limited to the proxy port, on Linux 6.7+; UDP is not blocked |
 
