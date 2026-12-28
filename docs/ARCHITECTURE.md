@@ -202,22 +202,27 @@ is recorded with `launch: arbitrary_command` and `qualification_eligible: false`
 **The client's configuration directory.** `claude` makes `session-env/<id>` in its configuration
 directory before it runs its first hook, and runs no hook if it cannot. In the default mode a
 session with `--require-hooks claude` therefore gets a directory of its own, `claude-config` in the
-private session directory, and `CLAUDE_CONFIG_DIR` names it. This applies only if the caller did not
-set that variable. A directory that the caller chose keeps the rights it had.
+private session directory, and `CLAUDE_CONFIG_DIR` names it. This applies only if that variable is
+unset or empty. A directory that the caller chose keeps the rights it had.
 
 * On Linux the agent can read the directory. It can make, change and remove files and directories
   in `session-env` only, and Landlock lets it start no program from there by its path. An interpreter
-  can still read a script there. If `TMPDIR` is below a system directory such as `/run`, the rule for
-  that directory allows starting programs as well.
-* Nothing under the home directory becomes writable. `~/.claude` is not used, apart from the login
-  file below, but its settings files are still checked before the start and while the session runs.
+  can still read a script there.
+* `~/.claude` is not used, apart from the login file below, but its settings files are still checked
+  before the start and while the session runs.
 * A settings file that another process puts into the directory ends the session.
-* A session does not start if `TMPDIR` lies in the workspace, where the whole directory would be
-  writable.
+* The session does not start if `TMPDIR`, with links resolved, lies in one of these places. Use a
+  private directory elsewhere, for example in `/tmp` or `/var/tmp`.
+  * The workspace, where the whole directory would be writable.
+  * The home directory, where nothing may become writable for this.
+  * A system directory that the sandbox lets the agent read (`/usr`, `/lib`, `/lib64`, `/bin`,
+    `/sbin`, `/etc`, `/proc`, `/sys`, `/dev`, `/opt`, `/run`) or a path of `allow_oauth_paths`.
+    Landlock adds up the rights of all parents, so programs in `session-env` could be started there.
 * With `oauth-compat`, `.credentials.json` in it is a link to `~/.claude/.credentials.json`, if
   `allow_oauth_paths` covers that file and it is a plain file of the user with one name, reached
   without links. The token is not copied, and the file stays read-only. The policy already let the
-  agent read it.
+  agent read it. These checks look at path names once, at the start. They assume that nobody replaces
+  the file or its parent directories afterwards, because the link is a name and not an open file.
 * The directory is removed at the end, unless TaintLock is killed. So `claude` keeps no transcript
   and says so, a session cannot be resumed, and user settings, memory, plugins and skills from
   `~/.claude` are not loaded. Interactive use was not tested.

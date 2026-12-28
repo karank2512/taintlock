@@ -8,6 +8,12 @@ use crate::claude_config::SESSION_STATE;
 use crate::config::{AuthMode, Config, SecretSource};
 use crate::error::{Result, TaintLockError};
 
+/// The system directories that Landlock lets every command read and execute, with all below them.
+/// `/home` and `/root` are left out on purpose.
+pub(crate) const LINUX_SYSTEM_READ_ROOTS: [&str; 11] = [
+    "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys", "/dev", "/opt", "/run",
+];
+
 /// Resolved OS-confinement specification passed to macOS Seatbelt or Linux Landlock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSpec {
@@ -367,10 +373,7 @@ pub fn apply_landlock_and_exec(
         None => Box::new(std::io::stderr()),
     };
 
-    // Read-only system roots (intentionally excluding /home and /root).
-    for sys_dir in [
-        "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys", "/dev", "/opt", "/run",
-    ] {
+    for sys_dir in LINUX_SYSTEM_READ_ROOTS {
         let p = Path::new(sys_dir);
         if p.exists() {
             if let Ok(fd) = PathFd::new(p) {

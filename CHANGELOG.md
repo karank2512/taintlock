@@ -65,9 +65,11 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 * `--require-hooks claude` works with the installed client in the default mode. Claude Code 2.1.353
   could not make its `session-env` directory, ran no hook, and every session ended before the first
-  model request. A session now gets its own configuration directory, of which only `session-env` can
-  be written, and nothing under the home directory becomes writable. Settings, memory and transcripts
-  of `~/.claude` are not used in such a session. It is refused if `TMPDIR` lies in the workspace.
+  model request. If `CLAUDE_CONFIG_DIR` is unset or empty, such a session now gets its own
+  configuration directory, of which only `session-env` can be written. Settings, memory and
+  transcripts of `~/.claude` are not used in it. It is refused if `TMPDIR` lies in the workspace, the
+  home directory, a system directory such as `/run`, or a path of `allow_oauth_paths`. Compose mode,
+  other sessions and a directory that the caller chose are unchanged.
   Tested offline on Linux with a scripted model; macOS is UNVERIFIED.
 * `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
   and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could

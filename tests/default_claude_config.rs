@@ -471,17 +471,86 @@ fn a_settings_file_that_appears_in_the_session_configuration_ends_the_session() 
     site.assert_no_session_left();
 }
 
+/// Nothing started, and nothing is left in the temporary directory, the workspace or the home.
+fn assert_refused(site: &Site, command: &mut Command, tmpdir: &Path) {
+    let out = command.env("TMPDIR", tmpdir).output().unwrap();
+    let started = fs::read_to_string(site.ws.join("results.json"));
+    assert!(started.is_err(), "{tmpdir:?}: started: {started:?}");
+    assert!(!out.status.success(), "{tmpdir:?}");
+    let told = stderr(&out);
+    assert!(told.contains("set TMPDIR to"), "{tmpdir:?}: {told}");
+    assert!(told.contains("was not started"), "{tmpdir:?}: {told}");
+    assert_eq!(fs::read_dir(tmpdir).unwrap().count(), 0, "{tmpdir:?}");
+    assert!(!site.home.join(".claude").exists(), "{tmpdir:?}");
+}
+
 /// Below the workspace the directory would be writable, so nothing starts.
 #[test]
 fn a_temporary_directory_in_the_workspace_is_refused() {
     let site = Site::new("api-key", "");
     let inside = site.ws.join("t");
     fs::create_dir(&inside).unwrap();
-    let out = site.wrap(&[]).env("TMPDIR", &inside).output().unwrap();
-    assert!(!out.status.success());
-    let told = stderr(&out);
-    assert!(told.contains("TMPDIR"), "{told}");
-    assert!(!site.ws.join("results.json").exists());
+    assert_refused(&site, &mut site.wrap(&[]), &inside);
+}
+
+#[test]
+fn a_temporary_directory_in_the_home_is_refused_under_every_name() {
+    let site = Site::new("api-key", "");
+    let inside = site.home.join("t");
+    fs::create_dir(&inside).unwrap();
+    assert_refused(&site, &mut site.wrap(&[]), &inside);
+    let mut unset = site.wrap(&[]);
+    assert_refused(&site, unset.env("CLAUDE_CONFIG_DIR", ""), &inside);
+
+    let alias = site.root.join("alias");
+    symlink(&inside, &alias).unwrap();
+    assert_refused(&site, &mut site.wrap(&[]), &alias);
+    let home = site.root.join("home-alias");
+    symlink(&site.home, &home).unwrap();
+    assert_refused(&site, site.wrap(&[]).env("HOME", &home), &inside);
+}
+
+/// Landlock adds up the rights of all parents, so below `/dev` or `/run` a file in `session-env`
+/// could be started. `/dev/shm` is the one such place where every user can write.
+#[test]
+fn a_temporary_directory_in_a_system_directory_is_refused_under_every_name() {
+    let site = Site::new("api-key", "");
+    let shared = tempfile::tempdir_in("/dev/shm").unwrap();
+    assert_refused(&site, &mut site.wrap(&[]), shared.path());
+    let alias = site.root.join("alias");
+    symlink(shared.path(), &alias).unwrap();
+    assert_refused(&site, &mut site.wrap(&[]), &alias);
+}
+
+#[test]
+fn a_temporary_directory_in_an_authorized_login_path_is_refused() {
+    let site = Site::new("oauth-compat", "~/.claude");
+    let policy = site.root.join("policy.yaml");
+    let inside = site.root.join("t");
+    let text = fs::read_to_string(&policy).unwrap();
+    let wider = format!("[~/.claude, \"{}\"]", inside.display());
+    fs::write(&policy, text.replace("[~/.claude]", &wider)).unwrap();
+    assert_refused(&site, &mut site.wrap(&[]), &inside);
+}
+
+/// The place matters only for a directory that TaintLock makes.
+#[test]
+fn a_temporary_directory_in_the_home_still_works_without_a_directory_of_the_session() {
+    let site = Site::new("api-key", "");
+    let inside = site.home.join("t");
+    fs::create_dir(&inside).unwrap();
+    let chosen = site.ws.join("chosen");
+    let mut command = site.wrap(&[]);
+    command.env("TMPDIR", &inside);
+    let out = command.env("CLAUDE_CONFIG_DIR", &chosen).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(site.results()["config"], json!(chosen));
+
+    let mut command = site.cli();
+    command.env("TMPDIR", &inside).args(["run", "--config"]);
+    command.arg(site.root.join("policy.yaml"));
+    let out = command.args(["--", "/bin/true"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
 }
 
