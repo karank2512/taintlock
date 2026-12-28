@@ -33,6 +33,12 @@ use taintlock::taint::{GateClosure, NonInteractiveDenyGate, SinkAction, SinkKind
 const SESSION: &str = "sess_0123456789abcdef";
 const MARKER: &str = "TL_FAKE_ONLY_8f2c";
 const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
+/// Where Claude Code looks for administrator settings below a root. It is written out here and not
+/// taken from the product, so that a wrong path there is noticed.
+#[cfg(target_os = "macos")]
+const CLAUDE_MANAGED: &str = "Library/Application Support/ClaudeCode";
+#[cfg(not(target_os = "macos"))]
+const CLAUDE_MANAGED: &str = "etc/claude-code";
 const CLAUDE: HookVendor = HookVendor::Claude;
 const CODEX: HookVendor = HookVendor::Codex;
 
@@ -3350,8 +3356,8 @@ async fn a_refused_preflight_starts_nothing() {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
         }),
         ("allowManagedHooksOnly", |p| {
-            let name = "managed/etc/claude-code/managed-settings.json";
-            layer(p, name, r#"{"allowManagedHooksOnly": true}"#);
+            let name = format!("managed/{CLAUDE_MANAGED}/managed-settings.json");
+            layer(p, &name, r#"{"allowManagedHooksOnly": true}"#);
         }),
         ("disables them", |p| {
             layer(
@@ -3843,6 +3849,8 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
             assert_refused(&project, name);
         }
     }
+    let managed = format!("managed/{CLAUDE_MANAGED}/managed-settings.json");
+    let drop_in = format!("managed/{CLAUDE_MANAGED}/managed-settings.d/x.json");
     for (vendor, name, content, accepted) in [
         (CLAUDE, "home/.claude/settings.json", harmless, true),
         (CLAUDE, "home/.claude/settings.json", off, false),
@@ -3854,12 +3862,10 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
         ),
         (CLAUDE, "home/.claude/settings.json", "{not json", false),
         (CLAUDE, ".claude/settings.json", off, false),
-        (
-            CLAUDE,
-            "managed/etc/claude-code/managed-settings.d/x.json",
-            off,
-            false,
-        ),
+        (CLAUDE, &managed, harmless, true),
+        (CLAUDE, &managed, off, false),
+        (CLAUDE, &drop_in, harmless, true),
+        (CLAUDE, &drop_in, off, false),
         (
             CLAUDE,
             "home/.claude/settings.json",
@@ -3868,13 +3874,13 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
         ),
         (
             CLAUDE,
-            "managed/etc/claude-code/managed-settings.json",
+            &managed,
             r#"{"allowManagedHooksOnly": true}"#,
             false,
         ),
         (
             CLAUDE,
-            "managed/etc/claude-code/managed-settings.d/x.json",
+            &drop_in,
             r#"{"allowManagedHooksOnly": "true"}"#,
             false,
         ),
@@ -3912,12 +3918,14 @@ fn preflight_refuses_settings_layers_it_cannot_examine() {
     let mode = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
+    let managed = format!("managed/{CLAUDE_MANAGED}");
+    let drop_ins = format!("{managed}/managed-settings.d");
     for (vendor, dir) in [
         (CLAUDE, "home/.claude"),
         (CLAUDE, ".claude"),
         (CLAUDE, "ws/.claude"),
-        (CLAUDE, "managed/etc/claude-code"),
-        (CLAUDE, "managed/etc/claude-code/managed-settings.d"),
+        (CLAUDE, &managed),
+        (CLAUDE, &drop_ins),
         (CODEX, "home/.codex"),
         (CODEX, "ws/.codex"),
     ] {

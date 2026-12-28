@@ -1457,6 +1457,27 @@ mod tests {
         assert!(refused.to_string().contains("would turn it off"));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn every_plan_is_refused_outside_linux() {
+        use HookLaunch::{ArbitraryCommand, PinnedVendor};
+        for hooks in [
+            None,
+            Some((HookVendor::Claude, PinnedVendor)),
+            Some((HookVendor::Claude, ArbitraryCommand)),
+            Some((HookVendor::Codex, PinnedVendor)),
+        ] {
+            for shims in [false, true] {
+                assert_eq!(
+                    ComposePlan::check(hooks, shims).unwrap_err().to_string(),
+                    "sandbox error: compose mode: built and checked on Linux only; macOS is \
+                     UNVERIFIED and refused; the command was not started"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_plan_names_the_first_thing_that_is_missing() {
         use HookLaunch::{ArbitraryCommand, PinnedVendor};
