@@ -421,6 +421,25 @@ class Installers(unittest.TestCase):
                 (bundle / "SHA256SUMS").write_text(text + row)
             return _damage
 
+        def symlink_sums(dangling):
+            def _damage(bundle):
+                sums = bundle / "SHA256SUMS"
+                target = bundle / "SHA256SUMS.real"
+                if dangling:
+                    sums.unlink()
+                    sums.symlink_to("SHA256SUMS.missing")
+                else:
+                    sums.rename(target)
+                    sums.symlink_to(target.name)
+            return _damage
+
+        def embed_nul(bundle):
+            sums = bundle / "SHA256SUMS"
+            raw = sums.read_bytes()
+            mutated = raw.replace(b"BUNDLE-INFO", b"BUNDLE-\x00INFO", 1)
+            self.assertNotEqual(mutated, raw)
+            sums.write_bytes(mutated)
+
         expected_entries = (
             "BUNDLE-INFO",
             "LICENSE",
@@ -437,11 +456,15 @@ class Installers(unittest.TestCase):
             "note": rewrite(lambda t: t + "note\n"),
             "blank line": rewrite(lambda t: t + "\n"),
             "last line without a newline": rewrite(lambda t: t + "0" * 64 + "  LICENSE"),
+            "valid file missing trailing newline": rewrite(lambda t: t.rstrip("\n")),
             "one space": rewrite(lambda t: t.replace("  LICENSE", " LICENSE")),
             "empty": rewrite(lambda t: ""),
             "duplicate BUNDLE-INFO": duplicate_row("BUNDLE-INFO"),
             "duplicate binary": duplicate_row("taintlock"),
             "unexpected extra entry": add_extra,
+            "symlinked SHA256SUMS": symlink_sums(False),
+            "dangling SHA256SUMS": symlink_sums(True),
+            "embedded NUL byte in SHA256SUMS": embed_nul,
             **{
                 f"{entry} not listed": rewrite(
                     lambda t, entry=entry: re.sub(rf"(?m)^.*  {re.escape(entry)}\n", "", t)

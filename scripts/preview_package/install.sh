@@ -33,8 +33,19 @@ sha_of() {
     fi || die "could not hash $1"
     printf '%s\n' "${_line%% *}"
 }
+sha_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        _line=$(sha256sum)
+    else
+        _line=$(shasum -a 256) # macOS
+    fi || die "could not hash SHA256SUMS"
+    printf '%s\n' "${_line%% *}"
+}
 check_sums() { # check the seven expected entries in SHA256SUMS exactly once; only GNU sha256sum has --check --strict
     _seen=
+    _rebuilt=
+    _nl='
+'
     while IFS= read -r _entry || [ -n "$_entry" ]; do
         case $_entry in
             *"  "*) ;;
@@ -62,6 +73,7 @@ check_sums() { # check the seven expected entries in SHA256SUMS exactly once; on
             return 1
         }
         _seen="$_seen $_name"
+        _rebuilt="${_rebuilt}${_entry}${_nl}"
     done <"$here/SHA256SUMS"
     for _req in BUNDLE-INFO LICENSE README.md THIRD_PARTY_NOTICES.txt install.sh taintlock uninstall.sh; do
         case " $_seen " in
@@ -72,6 +84,10 @@ check_sums() { # check the seven expected entries in SHA256SUMS exactly once; on
                 ;;
         esac
     done
+    [ "$(printf '%s' "$_rebuilt" | sha_stdin)" = "$(sha_of "$here/SHA256SUMS")" ] || {
+        printf 'install.sh: SHA256SUMS contains unexpected raw bytes\n' >&2
+        return 1
+    }
 }
 field() { # field FILE KEY: read one key=value line as data; the file is never sourced
     sed -n "s/^$2=//p" "$1" | head -n 1
@@ -101,7 +117,8 @@ command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 for f in taintlock BUNDLE-INFO SHA256SUMS; do
-    [ -f "$here/$f" ] || die "incomplete bundle: $f is missing"
+    { [ -f "$here/$f" ] && [ ! -L "$here/$f" ]; } ||
+        die "incomplete bundle: $f is missing or not a regular file; nothing was installed"
 done
 check_sums || die "SHA-256 verification failed; nothing was installed"
 new_sha=$(sha_of "$here/taintlock")

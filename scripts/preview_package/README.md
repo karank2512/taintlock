@@ -7,16 +7,27 @@ labels.
 
 ## Install from a bundle
 
-`<platform>` is `linux-x86_64` or `macos-arm64`. On macOS, use `shasum -a 256 --check` in the
-first line.
+For example, with version `0.1.0-preview` on Linux x86_64:
 
 ```bash
-sha256sum --check taintlock-<version>-<platform>-unsigned.tar.gz.sha256
-tar -xzf taintlock-<version>-<platform>-unsigned.tar.gz
-cd taintlock-<version>-<platform>-unsigned
-./install.sh        # installs to ~/.local/bin/taintlock
-./uninstall.sh      # keep the extracted directory if you want this later
+sha256sum --check taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz &&
+  cd taintlock-0.1.0-preview-linux-x86_64-unsigned &&
+  ./install.sh &&
+  "${PREFIX:-$HOME/.local}/bin/taintlock" demo
 ```
+
+Or on macOS arm64:
+
+```bash
+shasum -a 256 --check taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz &&
+  cd taintlock-0.1.0-preview-macos-arm64-unsigned &&
+  ./install.sh &&
+  "${PREFIX:-$HOME/.local}/bin/taintlock" demo
+```
+
+Keep the extracted directory if you want to run `./uninstall.sh` later.
 
 Use `--prefix DIR` (or `PREFIX=DIR`) for another location, with the same value for both
 scripts. `--help` lists all options.
