@@ -407,6 +407,29 @@ class Installers(unittest.TestCase):
         def rewrite(change):
             return lambda b: (b / "SHA256SUMS").write_text(change((b / "SHA256SUMS").read_text()))
 
+        def add_extra(bundle):
+            extra = bundle / "EXTRA.txt"
+            extra.write_text("extra\n")
+            digest = hashlib.sha256(extra.read_bytes()).hexdigest()
+            with (bundle / "SHA256SUMS").open("a") as fh:
+                fh.write(f"{digest}  EXTRA.txt\n")
+
+        def duplicate_row(name):
+            def _damage(bundle):
+                text = (bundle / "SHA256SUMS").read_text()
+                row = next(line for line in text.splitlines(keepends=True) if line.endswith(f"  {name}\n"))
+                (bundle / "SHA256SUMS").write_text(text + row)
+            return _damage
+
+        expected_entries = (
+            "BUNDLE-INFO",
+            "LICENSE",
+            "README.md",
+            "THIRD_PARTY_NOTICES.txt",
+            "install.sh",
+            "taintlock",
+            "uninstall.sh",
+        )
         cases = {
             "binary": lambda b: (b / "taintlock").write_bytes(script_binary() + b"#"),
             "last file": lambda b: (b / "uninstall.sh").write_text("x"),
@@ -416,7 +439,15 @@ class Installers(unittest.TestCase):
             "last line without a newline": rewrite(lambda t: t + "0" * 64 + "  LICENSE"),
             "one space": rewrite(lambda t: t.replace("  LICENSE", " LICENSE")),
             "empty": rewrite(lambda t: ""),
-            "binary not listed": rewrite(lambda t: re.sub(r"(?m)^.*  taintlock\n", "", t)),
+            "duplicate BUNDLE-INFO": duplicate_row("BUNDLE-INFO"),
+            "duplicate binary": duplicate_row("taintlock"),
+            "unexpected extra entry": add_extra,
+            **{
+                f"{entry} not listed": rewrite(
+                    lambda t, entry=entry: re.sub(rf"(?m)^.*  {re.escape(entry)}\n", "", t)
+                )
+                for entry in expected_entries
+            },
         }
         for host in (LINUX, MACOS):
             path = self.path(host, "shasum" if host == MACOS else "sha256sum")

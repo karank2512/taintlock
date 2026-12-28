@@ -33,14 +33,45 @@ sha_of() {
     fi || die "could not hash $1"
     printf '%s\n' "${_line%% *}"
 }
-check_sums() { # check every line of SHA256SUMS; only GNU sha256sum has --check --strict
+check_sums() { # check the seven expected entries in SHA256SUMS exactly once; only GNU sha256sum has --check --strict
+    _seen=
     while IFS= read -r _entry || [ -n "$_entry" ]; do
+        case $_entry in
+            *"  "*) ;;
+            *)
+                printf 'install.sh: malformed SHA256SUMS line\n' >&2
+                return 1
+                ;;
+        esac
         _name=${_entry#*"  "}
-        { [ -f "$here/$_name" ] && [ "$_entry" = "$(sha_of "$here/$_name")  $_name" ]; } || {
+        case $_name in
+            BUNDLE-INFO | LICENSE | README.md | THIRD_PARTY_NOTICES.txt | install.sh | taintlock | uninstall.sh) ;;
+            *)
+                printf 'install.sh: unexpected SHA256SUMS entry: %s\n' "$_name" >&2
+                return 1
+                ;;
+        esac
+        case " $_seen " in
+            *" $_name "*)
+                printf 'install.sh: duplicate SHA256SUMS entry: %s\n' "$_name" >&2
+                return 1
+                ;;
+        esac
+        { [ -f "$here/$_name" ] && [ ! -L "$here/$_name" ] && [ "$_entry" = "$(sha_of "$here/$_name")  $_name" ]; } || {
             printf 'install.sh: SHA256SUMS does not match: %s\n' "$_name" >&2
             return 1
         }
+        _seen="$_seen $_name"
     done <"$here/SHA256SUMS"
+    for _req in BUNDLE-INFO LICENSE README.md THIRD_PARTY_NOTICES.txt install.sh taintlock uninstall.sh; do
+        case " $_seen " in
+            *" $_req "*) ;;
+            *)
+                printf 'install.sh: SHA256SUMS is missing required entry: %s\n' "$_req" >&2
+                return 1
+                ;;
+        esac
+    done
 }
 field() { # field FILE KEY: read one key=value line as data; the file is never sourced
     sed -n "s/^$2=//p" "$1" | head -n 1
