@@ -24,7 +24,8 @@ use crate::hook_guard::{handler_command, HookGuard};
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcServer, SESSION_ID_ENV};
 use crate::lockfile::sha256_hex;
-use crate::sandbox::SandboxSpec;
+use crate::ptywrap::self_test_socket_path;
+use crate::sandbox::{resolve_canonical_path, SandboxSpec};
 use crate::taint::{mint_random_hex_token, GateClosure, NonInteractiveDenyGate, TaintEngine};
 
 /// Longer than any handler may take, so only a stuck launcher reaches it.
@@ -69,7 +70,7 @@ impl SelfTest<'_> {
         let session = format!("sess_{}", mint_random_hex_token(8)?.as_str());
         // Next to the real socket, because the sandbox may treat other places differently.
         let ipc = IpcServer::start(
-            self.spec.tmpdir.join("self-test.sock"),
+            self_test_socket_path(self.session_root),
             Arc::clone(&engine),
             Arc::new(NonInteractiveDenyGate),
             Some(Arc::new(Mutex::new(AuditLogger::open(&log)?))),
@@ -85,7 +86,8 @@ impl SelfTest<'_> {
         );
         env.push((SESSION_ID_ENV.to_string(), session));
         let mut spec = self.spec.clone();
-        spec.ipc_sock_path = ipc.socket_path().to_path_buf();
+        // The sandbox compares paths with their links resolved.
+        spec.ipc_sock_path = resolve_canonical_path(ipc.socket_path());
         let steps = Steps {
             vendor: self.guard.vendor(),
             taintlock_bin: self.guard.manifest().taintlock_bin.clone(),

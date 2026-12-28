@@ -719,7 +719,7 @@ impl Boxed {
         executable(&site.program, &format!("#!/bin/sh\necho '{STATUS}'\n"));
         let [_, settings] = site.emit_compose();
 
-        let session = site.root.join("t/taintlock-sess-0123456789abcdef");
+        let session = site.root.join("t/tl-0123456789abcdef");
         fs::create_dir_all(session.join("tmp")).unwrap();
         check_tmpdir(&session.join("tmp")).unwrap();
         fs::write(session.join("session-ca.pem"), "fixture").unwrap();
@@ -1978,7 +1978,7 @@ fn a_long_temporary_directory_is_refused() {
     let session = Session::new(&[]);
     let base = session.site.root.join("t");
     // Eighty bytes with the names of the session's own directories.
-    let own = "/taintlock-sess-0123456789abcdef/tmp".len();
+    let own = "/tl-0123456789abcdef/tmp".len();
     let long = base.join("x".repeat(80 - own - base.as_os_str().len() - 1));
     fs::create_dir(&long).unwrap();
     let out = session.cli(&[]).env("TMPDIR", &long).output().unwrap();

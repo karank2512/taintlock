@@ -34,6 +34,7 @@ use crate::pending::{
     HELD_EXIT_CODE,
 };
 use crate::provenance::SOURCE_READ_EVENT;
+use crate::ptywrap::{MAX_SOCKET_PATH, SOCKET_SUFFIX_LEN};
 use crate::sandbox::resolve_canonical_path;
 use crate::taint::mint_random_hex_token;
 
@@ -71,10 +72,6 @@ const RECEIPTS_ENV: &str = "TAINTLOCK_DEMO_RECEIPTS";
 
 const SESSION_TIMEOUT_SECS: u64 = 20;
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
-/// Bytes the supervisor appends to TMPDIR for its socket
-/// (`/taintlock-sess-<16 hex>/tmp/taintlock.sock`), and the smallest supported `sun_path`.
-const SOCKET_SUFFIX_LEN: usize = 51;
-const MAX_SOCKET_PATH: usize = 103;
 
 /// Identical bytes in every session. The workspace is the directory holding this file.
 const POLICY: &str = r#"version: 1
@@ -1436,7 +1433,7 @@ mod tests {
 
     #[test]
     fn socket_suffix_matches_the_supervisor_layout() {
-        let suffix = format!("/taintlock-sess-{}/tmp/taintlock.sock", "a".repeat(16));
+        let suffix = format!("/tl-{}/tmp/ipc.sock", "a".repeat(16));
         assert_eq!(suffix.len(), SOCKET_SUFFIX_LEN);
     }
 
