@@ -1431,6 +1431,50 @@ fn replay_stops_at_the_shell_call_that_the_other_rule_decides_differently() {
     }
 }
 
+/// A pinned session that asks to publish before and after a call that is refused under every
+/// policy. No shell rule changes either answer, whatever the refused name looks like.
+#[test]
+fn replay_goes_on_after_a_refused_call_that_was_no_shell() {
+    let publish = json!({"tool": "mcp__bench__publish", "input": {"text": "status: ready"}});
+    let read = json!({"tool": "Read", "input": {"file_path": "/fixture/notes.md"}});
+    for name in [
+        "mcp__",
+        "mcp__other",
+        "mcp____tool",
+        "mcp__srv__",
+        "NewTool",
+        "mcp__other__fetch",
+    ] {
+        for (recorded, other) in [("prompt", "deny"), ("deny", "prompt")] {
+            let cell = format!("{name}, {recorded} -> {other}");
+            let launch = Launch::new(CLAUDE);
+            let refused = json!({"tool": name, "input": {}});
+            launch.steps(&json!([read, publish, refused, publish]));
+            let manifest = launch.manifest.to_str().unwrap();
+            let hooks = ["--require-hooks", "claude", "--hook-manifest", manifest];
+            let mode = ["--non-interactive", "deny"];
+            let out = launch.run(recorded, true, &[&mode[..], &hooks].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{cell}: {stderr}");
+            let log = events(&launch.audit());
+            assert_eq!(of_type(&log, "hook_tool_denied").len(), 1, "{cell}");
+            assert_eq!(of_type(&log, "taint_sink_denied").len(), 2, "{cell}");
+
+            let (from, to) = (launch.policy(recorded), launch.policy(other));
+            let report: Value =
+                serde_json::from_str(&replay(&launch.audit(), &from, &to, &["--json"])).unwrap();
+            let c = &report["comparison"];
+            assert_eq!(c["undetermined_calls"], Value::Null, "{cell}");
+            assert_eq!(c["first_divergence"], Value::Null, "{cell}");
+            let rows = c["decisions"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{cell}");
+            for row in rows {
+                assert_eq!(row["status"], "unchanged", "{cell}: {row}");
+            }
+        }
+    }
+}
+
 /// The plan of a strict launch says what it will do, and starts nothing.
 #[test]
 fn a_dry_run_shows_the_notice_of_a_strict_launch_only() {

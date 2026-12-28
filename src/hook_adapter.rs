@@ -25,9 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::hook_policy::{
-    builtin_class, is_event_ref, is_server_name, is_shell, is_tool_name, is_wire_id, names_server,
-    BuiltinClass, HookAck, HookDecision, HookOp, HookOutcome, HookReply, HookSessionStart,
-    HookToolCall, HookVendor, REQUEST_ID_BYTES,
+    builtin_class, is_event_ref, is_mcp_name, is_server_name, is_shell, is_tool_name, is_wire_id,
+    names_server, BuiltinClass, HookAck, HookDecision, HookOp, HookOutcome, HookReply,
+    HookSessionStart, HookToolCall, HookVendor, REQUEST_ID_BYTES,
 };
 use crate::ipc::{
     IpcOp, IpcRequest, IPC_SOCK_ENV, IPC_TOKEN_ENV, MAX_IPC_LINE_BYTES, SESSION_ID_ENV,
@@ -397,7 +397,7 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
     let admissible = |call: &HookToolCall| {
         let known = match builtin_class(call.vendor, &call.tool_name) {
             Some(class) => class.refusal().is_none(),
-            None => call.tool_name.starts_with("mcp__"),
+            None => is_mcp_name(&call.tool_name),
         };
         known && !call.remote_target && !call.review_only
     };
@@ -405,7 +405,7 @@ fn verify_ack(op: &IpcOp, ack: &HookAck, session_id: &str, request_id: &str) -> 
     // supervisor has the policy that says whether an MCP call is.
     let marks_fit = |call: &HookToolCall| match builtin_class(call.vendor, &call.tool_name) {
         Some(BuiltinClass::Planning) => allowed && !ack.read_marked,
-        None if call.tool_name.starts_with("mcp__") => true,
+        None if is_mcp_name(&call.tool_name) => true,
         _ => ack.read_marked,
     };
     // The supervisor refuses a call that names two servers, so no answer to one can be true.

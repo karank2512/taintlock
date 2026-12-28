@@ -2200,6 +2200,58 @@ fn an_unmarked_answer_is_valid_for_a_planning_tool_only() {
     assert_blocked(&out, Fault::Ack);
 }
 
+/// A name that starts like one of an MCP tool but names no server or no tool is an unknown one, so
+/// the only answer that can be true of it is a marked refusal.
+#[test]
+fn a_malformed_mcp_name_needs_a_marked_refusal() {
+    let reply = |op: &str, event: &str, decision: &str, marked: bool| {
+        let mut reply = ack();
+        reply["hook"]["op"] = json!(op);
+        reply["hook"]["event"] = json!(event);
+        reply["hook"]["decision"] = json!(decision);
+        reply["hook"]["untrusted_read"] = json!(marked);
+        reply["hook"]["read_marked"] = json!(marked);
+        reply["hook"]["taint_state_seq"] = json!(u64::from(marked));
+        format!("{reply}\n")
+    };
+    let pre = |decision, marked| reply("observe_hook_read", "PreToolUse", decision, marked);
+    let post = |marked| reply("observe_hook_post_tool", "PostToolUse", "allow", marked);
+    for vendor in [CLAUDE, CODEX] {
+        let event = |event, name| tool(vendor, event, "c", name, json!({}));
+        for name in [
+            "NewTool",
+            "mcp__",
+            "mcp__other",
+            "mcp____tool",
+            "mcp__srv__",
+        ] {
+            let call = event("PreToolUse", name);
+            for (decision, marked) in [("allow", false), ("allow", true), ("deny", false)] {
+                let (out, _) = ask(vendor, &call, pre(decision, marked));
+                assert_blocked(&out, Fault::Ack);
+            }
+            assert_denied(&ask(vendor, &call, pre("deny", true)).0);
+            let end = event("PostToolUse", name);
+            for marked in [false, true] {
+                assert_blocked(&ask(vendor, &end, post(marked)).0, Fault::Ack);
+            }
+        }
+        // Only the supervisor knows the servers, so it may admit these with or without a mark.
+        for name in [
+            "mcp__other__fetch",
+            "mcp__open__nested__lookup",
+            "mcp____odd__look",
+        ] {
+            for marked in [false, true] {
+                let call = event("PreToolUse", name);
+                assert_allowed(&ask(vendor, &call, pre("allow", marked)).0);
+                let end = event("PostToolUse", name);
+                assert_allowed(&ask(vendor, &end, post(marked)).0);
+            }
+        }
+    }
+}
+
 /// The real supervisor's answer to one call, given again to the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_earlier_answer_does_not_fit_the_next_call() {

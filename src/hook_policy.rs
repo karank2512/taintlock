@@ -472,6 +472,22 @@ fn unrecognized(vendor: HookVendor) -> ToolClass {
 
 const CONTRADICTION: &str = "reported MCP server contradicts the tool name";
 
+/// Whether `name` has the form `mcp__<server>__<tool>`, with neither part empty. Both may hold the
+/// separator, so only a policy can say where the server ends. Any other name is no MCP tool, also
+/// if it starts like one.
+pub fn is_mcp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("mcp__") else {
+        return false;
+    };
+    // A server takes at least one character, whatever that is.
+    let mut rest = rest.chars();
+    rest.next().is_some()
+        && rest
+            .as_str()
+            .split_once("__")
+            .is_some_and(|(_, tool)| !tool.is_empty())
+}
+
 /// Whether a tool of `server` can be called `tool_name`. Only an MCP tool has a server.
 pub fn names_server(tool_name: &str, server: &str) -> bool {
     tool_name
@@ -520,6 +536,9 @@ fn classify_builtin(engine: &TaintEngine, vendor: HookVendor, class: BuiltinClas
 
 /// `None` for a name that is not one of an MCP tool.
 fn classify_mcp(engine: &TaintEngine, name: &str) -> Option<ToolClass> {
+    if !is_mcp_name(name) {
+        return None;
+    }
     let rest = name.strip_prefix("mcp__")?;
     let mut configured = engine.mcp_servers().iter().filter_map(|server| {
         let tool = rest.strip_prefix(&server.name)?.strip_prefix("__")?;
@@ -529,13 +548,7 @@ fn classify_mcp(engine: &TaintEngine, name: &str) -> Option<ToolClass> {
         (Some(only), None) => only,
         // Names that fit two configured servers identify neither.
         (Some(_), Some(_)) => return Some(unadmitted_mcp("MCP server name is ambiguous")),
-        (None, _) => {
-            let (server, tool) = rest.split_once("__")?;
-            if server.is_empty() || tool.is_empty() {
-                return None;
-            }
-            return Some(unadmitted_mcp("MCP server is not in the policy"));
-        }
+        (None, _) => return Some(unadmitted_mcp("MCP server is not in the policy")),
     };
     // A server's defaults describe tools nobody looked at, so they admit nothing here. That
     // includes the exemption of a pure sink from the mark.
@@ -2453,13 +2466,62 @@ mod tests {
         for (vendor, tool) in [
             (HookVendor::Claude, "Teleport"),
             (HookVendor::Claude, "todowrite"),
+            (HookVendor::Claude, "NewTool"),
+            // These name no server, no tool or neither.
             (HookVendor::Claude, "mcp__"),
+            (HookVendor::Claude, "mcp__other"),
+            (HookVendor::Claude, "mcp____tool"),
+            (HookVendor::Claude, "mcp__srv__"),
+            (HookVendor::Codex, "mcp__other"),
             (HookVendor::Codex, "Teleport"),
             // Codex has none of Claude's planning tools.
             (HookVendor::Codex, "TodoWrite"),
         ] {
             let log = assert_refused_and_marked(vendor, tool);
             assert!(log.contains("tool is not recognized"), "{tool}");
+            assert!(!log.contains("\"surface\":\"mcp\""), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_mcp_name_with_a_reported_server_is_refused_on_the_mcp_surface() {
+        for tool in ["mcp__", "mcp__other", "mcp____tool", "mcp__srv__"] {
+            let f = Fixture::new();
+            let call = HookToolCall {
+                mcp_server: Some("srv".into()),
+                ..named("a", tool)
+            };
+            assert!(f.hooks().pre_tool(&call).is_err(), "{tool}");
+            assert!(f.engine.is_untrusted(), "{tool}");
+            let log = f.log();
+            assert_eq!(log.matches(DENIED_EVENT).count(), 1, "{tool}");
+            assert!(log.contains("\"surface\":\"mcp\""), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_server_and_a_tool_is_one_of_an_mcp_tool() {
+        for tool in ["mcp__other__fetch", "mcp__a__b__fetch", "mcp____odd__fetch"] {
+            let log = assert_refused_and_marked(HookVendor::Claude, tool);
+            assert!(log.contains("MCP server is not in the policy"), "{tool}");
+            assert!(!log.contains("\"surface\":\"supervisor\""), "{tool}");
+        }
+        // The policy says where the name of a server ends.
+        let mut cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        for (server, tool) in [
+            ("team__notes", "mcp__team__notes__look"),
+            ("__odd", "mcp____odd__look"),
+        ] {
+            cfg.mcp_servers = serde_yaml::from_str(&format!(
+                "[{{name: {server}, command: [x], require_lock: true, default_source: untrusted, \
+                 default_sink: none, tools: {{look: {{source: trusted, sink: none}}}}}}]",
+            ))
+            .unwrap();
+            let mut f = Fixture::new();
+            f.engine = TaintEngine::new(&cfg).unwrap();
+            let ack = f.hooks().pre_tool(&named("a", tool)).unwrap();
+            assert_eq!(ack.decision, HookDecision::Allow, "{tool}");
+            assert!(!ack.read_marked && !ack.untrusted_read, "{tool}");
         }
     }
 

@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::audit::{scan_audit_reader, AuditRecord, AuditSurface};
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
-use crate::hook_policy::{native_read_surface, HookVendor, DENIED_EVENT};
+use crate::hook_policy::{is_mcp_name, native_read_surface, HookVendor, DENIED_EVENT};
 use crate::pending::HELD_EVENT_TYPE;
 use crate::provenance::SOURCE_READ_EVENT;
 use crate::taint::EVALUATOR_VERSION;
@@ -311,13 +311,16 @@ impl Importer {
             None => (false, named),
         };
         let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
-        let surface = if tool.starts_with("mcp__") {
+        let surface = if is_mcp_name(tool) {
             AuditSurface::Mcp
+        } else if let Some(native) = native_read_surface(vendor, tool) {
+            native
         } else {
-            // A name nobody classified is refused under every policy. Without that refusal the
-            // record does not say what the tool was.
-            native_read_surface(vendor, tool)
-                .or_else(|| refused().then_some(AuditSurface::Supervisor))?
+            // A name nobody classified is refused under every policy, on the MCP surface if the
+            // client reported a server with it. Without that refusal the record does not say what
+            // the tool was.
+            let unknown = matches!(r.surface, AuditSurface::Supervisor | AuditSurface::Mcp);
+            (unknown && refused()).then_some(r.surface)?
         };
         if named != tool || surface != r.surface {
             return None;
