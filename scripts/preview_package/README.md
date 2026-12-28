@@ -1,8 +1,10 @@
 # Preview packages for Linux x86_64 and macOS arm64
 
 Builds and tests an **UNSIGNED** TaintLock preview bundle for the machine it runs on. Nothing
-here signs, tags, uploads or needs root. The macOS side has been tested only with stand-ins on
-Linux: **building and installing a bundle on a Mac is UNVERIFIED.** See [docs/VERSIONING.md](../../docs/VERSIONING.md) for version
+here signs, tags, uploads or needs root. On macOS 27.2.1 (Apple silicon), the builder tests
+(22/22), bundle build, clean-install verifier (30/30) and local tarball installation via the
+root `install.sh` passed; live GitHub downloads and redirects, browser Gatekeeper behavior and
+two-clone reproducibility on macOS remain **UNVERIFIED**. See [docs/VERSIONING.md](../../docs/VERSIONING.md) for version
 labels.
 
 ## Install from a bundle
@@ -71,7 +73,7 @@ It is separate from the `install.sh` inside a bundle. It writes no receipt, repl
 existing `taintlock` in the target directory, and is undone by deleting that one file. Do not
 use both for the same directory: the bundle's `uninstall.sh` stops if the binary changed.
 
-Its tests need an existing Linux x86_64 binary and use only 127.0.0.1 and disposable homes:
+Its tests need an existing binary for this host (Linux x86_64 or macOS arm64) and use only 127.0.0.1 and disposable homes:
 
 ```bash
 TAINTLOCK_TEST_BIN=target/release/taintlock \
@@ -146,6 +148,8 @@ The manifest is not edited after the build. The verifier writes a separate repor
 
 ## Known gaps
 
-* The macOS arm64 bundle, its scripts and the root `install.sh` have not been run on a Mac.
+* On macOS 27.2.1 (Apple silicon), the arm64 bundle build, clean-install verifier (30/30) and local
+  tarball installation via the root `install.sh` passed; live GitHub downloads and redirects,
+  browser quarantine/Gatekeeper prompts and two-clone reproducibility on macOS remain UNVERIFIED.
 * The bundled `README.md` is the repository's own file, so its relative links do not
   resolve inside the bundle.
