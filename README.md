@@ -181,7 +181,7 @@ that is unknown, and the report says so. The Python
 | Platform | Status at this revision | Not verified |
 | :--- | :--- | :--- |
 | **Linux x86_64** | Checked locally on Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, and unsigned bundle packaging and clean install. Hosted CI covers formatting, lints, unit tests and four core integration targets. | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | Run on macOS 27.2.1 (Apple silicon) with Rust 1.85.0, before the latest fixes: build from source, `demo`, the offline benchmark (16 of 16 scenarios) and its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. | The full test suite: some tests failed there. The fixes, including one for sessions with `--require-hooks` under the default `TMPDIR`, are in this revision but have **not been re-run on macOS**, and the macOS CI job is new. Also other macOS versions, Intel Macs, Keychain-backed secrets and any packaging. |
+| **macOS arm64** | Checked on macOS 27.2.1 (Apple silicon) with Rust 1.85.0: build from source, the Rust test suite, lints, `demo` and the offline benchmark (16 of 16 scenarios), including its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. | Other macOS versions, Intel Macs, the Python suites, Keychain-backed secrets and any packaging. The macOS CI job is new. |
 | **Windows** | **Not supported.** Roadmap only; it needs its own confinement design. | Everything. |
 
 | Client or auth | Status |
