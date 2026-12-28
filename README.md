@@ -57,7 +57,8 @@ cd taintlock-0.1.0-preview-linux-x86_64-unsigned
 ./install.sh                        # installs to ~/.local/bin; ./uninstall.sh removes it
 ```
 
-A bundle built on Ubuntu 24.04 needs glibc 2.39 or newer. The
+A bundle built on Ubuntu 24.04 needs glibc 2.39 or newer. The build script also has a macOS arm64
+target, which is UNVERIFIED on a Mac. The
 [package notes](scripts/preview_package/README.md) list the requirements, checks and known gaps.
 
 ### Run the demo

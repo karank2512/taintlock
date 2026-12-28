@@ -215,7 +215,7 @@ No live vendor coding client is verified. Read the
   `run` prints a warning when enforcement is partial and stops if Landlock is unavailable. UDP is
   not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
   Ubuntu 24.04).
-* **macOS arm64:** checked on macOS 27.2.1. Building from source is the only route, since no
-  macOS package exists. The home-directory and sibling-directory restrictions above are Linux
-  behaviour: Seatbelt uses a deny-list for reads.
+* **macOS arm64:** checked on macOS 27.2.1. Build from source: there is a script for a macOS
+  bundle, but it is UNVERIFIED on a Mac. The home-directory and sibling-directory restrictions
+  above are Linux behaviour: Seatbelt uses a deny-list for reads.
 * **Windows:** not supported.
