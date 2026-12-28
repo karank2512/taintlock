@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -28,10 +28,11 @@ use tokio::time::timeout;
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::error::{Result, TaintLockError};
+use crate::ipc::Caller;
 use crate::proxy::{parse_authority, read_http_request_head, write_error_response};
 use crate::taint::{
-    ApprovalGate, GateClosure, SinkAction, SinkEnforcementOutcome, SinkEvaluation, SinkKind,
-    TaintEngine,
+    ApprovalGate, EnforcedSink, GateClosure, SinkAction, SinkEnforcementOutcome, SinkEvaluation,
+    SinkKind, TaintEngine,
 };
 
 const MAX_HEAD_BYTES: u64 = 64 * 1024;
@@ -217,7 +218,7 @@ impl ShellDoor {
         write_error_response(link, 403, "Forbidden", &format!("taintlock: {reason}")).await
     }
 
-    async fn handle<S: AsyncRead + AsyncWrite + Unpin>(&self, link: S) -> Result<()> {
+    async fn handle(&self, link: UnixStream) -> Result<()> {
         let mut reader = BufReader::new(link);
         let mut bounded = (&mut reader).take(MAX_HEAD_BYTES);
         let head = timeout(HEAD_LIMIT, read_http_request_head(&mut bounded)).await;
@@ -270,11 +271,7 @@ impl ShellDoor {
         }
     }
 
-    async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        mut link: S,
-        target: Target,
-    ) -> Result<()> {
+    async fn tunnel(&self, mut link: UnixStream, target: Target) -> Result<()> {
         if let Some(reason) = self.unservable(&target) {
             self.records.append(
                 "shell_egress_denied",
@@ -293,7 +290,7 @@ impl ShellDoor {
             summary: format!("shell tunnel to {}:{}", target.host, target.port),
             payload_sha256: None,
         };
-        let admitted = match self.decide(&target, &action).await? {
+        let admitted = match self.decide(&target, &action, &link).await? {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse(&mut link, &reason).await,
         };
@@ -352,17 +349,23 @@ impl ShellDoor {
         &self,
         target: &Target,
         action: &SinkAction,
+        link: &UnixStream,
     ) -> Result<std::result::Result<Admitted, String>> {
         let (engine, gate, asked) = (
             Arc::clone(&self.engine),
             Arc::clone(&self.gate),
             action.clone(),
         );
-        let outcome = tokio::task::spawn_blocking(move || {
-            engine.enforce_sink_recorded(&asked, gate.as_ref())
+        let caller = Caller::of(link).map_err(TaintLockError::io_no_path)?;
+        let waits = caller.waits();
+        let enforced = tokio::task::spawn_blocking(move || {
+            engine.enforce_sink_for(&asked, gate.as_ref(), &waits)
         })
         .await;
-        let Ok((record, outcome)) = outcome else {
+        let Ok(EnforcedSink {
+            record, outcome, ..
+        }) = enforced
+        else {
             return Ok(Err("internal approval gate failure".to_string()));
         };
         let held = matches!(outcome, SinkEnforcementOutcome::Held { .. });
@@ -408,7 +411,7 @@ impl ShellDoor {
                     details["hold"] = json!("not_persisted");
                 }
                 self.records.append(
-                    "taint_sink_denied",
+                    record.refusal_event(),
                     AuditDecision::Deny,
                     record.annotate(details),
                 )?;

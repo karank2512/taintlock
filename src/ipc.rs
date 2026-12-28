@@ -1,5 +1,8 @@
 use std::fs;
 use std::future::Future;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +23,9 @@ use crate::hook_policy::{
     HookSinkRequest, HookToolCall,
 };
 use crate::taint::{
-    constant_time_eq, mint_random_hex_token, ApprovalGate, GateClosure, SinkAction,
-    SinkDecisionRecord, SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
+    constant_time_eq, mint_random_hex_token, ApprovalDecision, ApprovalGate, GateClosure,
+    SinkAction, SinkDecisionRecord, SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
+    UNDELIVERED_APPROVAL_EVENT,
 };
 
 /// Environment variable pointing confined MCP proxies and shell shims to the supervisor UDS.
@@ -131,6 +135,40 @@ impl IpcResponse {
             pending_id: None,
         }
     }
+}
+
+/// The peer of a connection, while a person decides what it is answered.
+pub(crate) struct Caller(Arc<StdUnixStream>);
+
+impl Caller {
+    pub(crate) fn of(link: &UnixStream) -> std::io::Result<Self> {
+        let link = link.as_fd().try_clone_to_owned()?;
+        Ok(Self(Arc::new(StdUnixStream::from(link))))
+    }
+
+    /// A check whether the peer can still receive. It asks the kernel with an empty write, which
+    /// sends nothing and fails once the peer has closed its socket. A peer that only ended its own
+    /// sending side still waits. The check does not keep the connection open, and after the
+    /// connection ended here it says no.
+    pub(crate) fn waits(&self) -> impl Fn() -> bool + Send + 'static {
+        use std::io::ErrorKind::{Interrupted, WouldBlock};
+        let link = Arc::downgrade(&self.0);
+        move || {
+            link.upgrade().is_some_and(|link| {
+                let sent = link.as_ref().write(&[]);
+                sent.map_or_else(|e| matches!(e.kind(), Interrupted | WouldBlock), |_| true)
+            })
+        }
+    }
+}
+
+/// An approval that is committed and recorded, but not yet written to the peer.
+struct Approval {
+    action: SinkAction,
+    action_sha256: String,
+    record: SinkDecisionRecord,
+    /// The labels that were cleared with it.
+    cleared: Option<TaintSnapshot>,
 }
 
 /// Handle to a running authenticated Unix domain socket IPC server.
@@ -274,6 +312,61 @@ impl IpcState {
         written
     }
 
+    /// The answer that carries `approval` could not be written, so the peer cannot have acted on it.
+    /// Raise the labels that were cleared with it again, and record both.
+    fn approval_undelivered(&self, approval: Approval) {
+        let Approval {
+            action,
+            action_sha256,
+            record,
+            cleared,
+        } = approval;
+        // A session that has ended admits nothing any more, and its record is final.
+        let Ok(_guard) = self.enter_unsealed() else {
+            return;
+        };
+        let restored = cleared.as_ref().map(|before| {
+            let (untrusted, sensitive) = self.taint.restore_taint(before);
+            [
+                ("taint_marked_untrusted", "UNTRUSTED_READ", untrusted),
+                ("taint_marked_sensitive", "SENSITIVE_READ", sensitive),
+            ]
+        });
+        let answer = match cleared {
+            Some(_) => ApprovalDecision::ClearTaintAndAllow,
+            None => ApprovalDecision::AllowOnce,
+        };
+        // A record that cannot be written closes the gates, so its error needs no handling here.
+        let _ = self.record_audit(
+            action.surface,
+            UNDELIVERED_APPROVAL_EVENT,
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            record.annotate(json!({
+                "target": action.target,
+                "method": action.method,
+                "path": action.path,
+                "action_sha256": action_sha256,
+                "human_answer": answer.as_str(),
+                "reason": "the approval could not be delivered because the caller had gone"
+            })),
+        );
+        let sources = cleared.map(|before| before.sources).unwrap_or_default();
+        for (event_type, label, state_seq) in restored.into_iter().flatten() {
+            let last = sources.iter().rev().find(|s| s.label == label);
+            let (Some(state_seq), Some(last)) = (state_seq, last) else {
+                continue;
+            };
+            let _ = self.record_audit(
+                last.surface,
+                event_type,
+                OwaspTag::None,
+                AuditDecision::Info,
+                json!({"source": last.source, "taint_state_seq": state_seq, "restored": true}),
+            );
+        }
+    }
+
     fn deny_response(
         &self,
         action: &SinkAction,
@@ -284,7 +377,7 @@ impl IpcState {
         if self
             .record_audit(
                 action.surface,
-                "taint_sink_denied",
+                record.refusal_event(),
                 OwaspTag::Asi01,
                 AuditDecision::Deny,
                 record.annotate(json!({
@@ -498,6 +591,7 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
         return Ok(());
     }
 
+    let mut approval = None;
     let response = if line.len() > MAX_IPC_LINE_BYTES {
         Answer::Other(IpcResponse::err(
             400,
@@ -505,7 +599,7 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
         ))
     } else {
         match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => answer(req, &state).await,
+            Ok(req) => answer(req, &state, write_half.as_ref(), &mut approval).await,
             Err(err) => Answer::Other(IpcResponse::err(
                 400,
                 format!("malformed IPC request: {}", err),
@@ -513,11 +607,26 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
         }
     };
 
-    let mut encoded = serde_json::to_string(&response)
+    let sent = send_answer(&state, &mut write_half, &response).await;
+    // `Ok` means that the kernel took the whole answer into the peer's receive buffer. It does not
+    // mean that the peer read it: one that gives up at that very moment leaves an approval on
+    // record that it never acted on. Only a confirmation from the peer could tell the two apart.
+    if let (Err(_), Some(approval)) = (&sent, approval) {
+        state.approval_undelivered(approval);
+    }
+    sent
+}
+
+async fn send_answer(
+    state: &IpcState,
+    link: &mut (impl AsyncWriteExt + Unpin),
+    answer: &Answer,
+) -> Result<()> {
+    let mut encoded = serde_json::to_string(answer)
         .map_err(|err| TaintLockError::Ipc(format!("failed to encode IPC response: {}", err)))?;
     encoded.push('\n');
-    in_time(&state, write_half.write_all(encoded.as_bytes())).await?;
-    in_time(&state, write_half.flush()).await
+    in_time(state, link.write_all(encoded.as_bytes())).await?;
+    in_time(state, link.flush()).await
 }
 
 /// One transfer of a connection. A peer that stalls it is cut off, and that is counted.
@@ -534,8 +643,14 @@ async fn in_time<T>(
     }
 }
 
-/// Authenticate a request and hand it to the part that answers its kind.
-async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
+/// Authenticate a request and hand it to the part that answers its kind. `approval` is set if the
+/// answer carries one, which only counts once it is delivered over `link`.
+async fn answer(
+    req: IpcRequest,
+    state: &Arc<IpcState>,
+    link: &UnixStream,
+    approval: &mut Option<Approval>,
+) -> Answer {
     if req.token.is_empty()
         || !constant_time_eq(req.token.as_bytes(), state.client_token.as_bytes())
     {
@@ -589,7 +704,7 @@ async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
                 Err(_) => refused_delivery(state, &ask, 500, "internal hook worker failure"),
             }
         }
-        op => Answer::Other(process_ipc_op(op, state).await),
+        op => Answer::Other(process_ipc_op(op, state, link, approval).await),
     }
 }
 
@@ -607,7 +722,12 @@ fn refused_delivery(
     ))
 }
 
-async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
+async fn process_ipc_op(
+    op: IpcOp,
+    state: &Arc<IpcState>,
+    link: &UnixStream,
+    approval: &mut Option<Approval>,
+) -> IpcResponse {
     match op {
         IpcOp::Status => IpcResponse::ok_snapshot(state.taint.snapshot()),
         IpcOp::MarkUntrusted { surface, source } => {
@@ -663,15 +783,20 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
             let taint = Arc::clone(&state.taint);
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                taint.enforce_sink_recorded(&action_clone, gate.as_ref())
+            let Ok(caller) = Caller::of(link) else {
+                return IpcResponse::err(503, "the connection cannot be watched");
+            };
+            let waits = caller.waits();
+            let enforced = tokio::task::spawn_blocking(move || {
+                taint.enforce_sink_for(&action_clone, gate.as_ref(), &waits)
             })
             .await;
-            let Ok((record, outcome)) = outcome else {
+            let Ok(enforced) = enforced else {
                 return IpcResponse::err(500, "internal approval worker failure");
             };
+            let record = enforced.record;
 
-            match outcome {
+            match enforced.outcome {
                 SinkEnforcementOutcome::Allowed {
                     via_approval,
                     cleared_taint,
@@ -713,6 +838,14 @@ async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
                         .is_err()
                     {
                         return IpcResponse::err(503, "audit unavailable");
+                    }
+                    if via_approval {
+                        *approval = Some(Approval {
+                            action,
+                            action_sha256: action_sha256.clone(),
+                            record,
+                            cleared: enforced.cleared,
+                        });
                     }
                     IpcResponse {
                         status: 200,
@@ -935,7 +1068,8 @@ mod audit_tests {
 
     async fn ask(state: &Arc<IpcState>, token: &str, op: IpcOp) -> IpcResponse {
         let token = token.to_string();
-        match answer(IpcRequest { token, op }, state).await {
+        let (link, _peer) = UnixStream::pair().unwrap();
+        match answer(IpcRequest { token, op }, state, &link, &mut None).await {
             Answer::Other(response) => response,
             other => panic!("not a plain request: {other:?}"),
         }
@@ -1019,7 +1153,8 @@ mod audit_tests {
             token: "fixture".into(),
             op: IpcOp::ConsumeHookAdmission(delivery.clone()),
         };
-        let Answer::HookSink(refused) = answer(request, &state).await else {
+        let (link, _peer) = UnixStream::pair().unwrap();
+        let Answer::HookSink(refused) = answer(request, &state, &link, &mut None).await else {
             panic!("a delivery is answered in its own shape");
         };
         assert_eq!((refused.status, refused.hook_sink.allow), (503, false));

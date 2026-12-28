@@ -12,13 +12,13 @@ use crate::error::{Result, TaintLockError};
 use crate::hook_policy::{is_mcp_name, native_read_surface, HookVendor, DENIED_EVENT};
 use crate::pending::HELD_EVENT_TYPE;
 use crate::provenance::SOURCE_READ_EVENT;
-use crate::taint::EVALUATOR_VERSION;
+use crate::taint::{EVALUATOR_VERSION, LATE_APPROVAL_EVENT, UNDELIVERED_APPROVAL_EVENT};
 
 use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 39] = [
+const NON_DECISION_EVENTS: [&str; 40] = [
     "egress_denied",
     "hook_call_conflict",
     "hook_orphan_completion",
@@ -58,6 +58,8 @@ const NON_DECISION_EVENTS: [&str; 39] = [
     "source_file_opened",
     "source_supplied_to_client",
     "taint_clear_denied",
+    // The approval before it is the decision. Its effect is not recorded either way.
+    UNDELIVERED_APPROVAL_EVENT,
 ];
 
 /// Links between records of one session, by raw values that never leave this module.
@@ -201,7 +203,8 @@ impl Importer {
                 let source_seq = match text(d, "request_ref") {
                     Some(request) => links.reads.get(request).copied(),
                     None => text(d, "source")
-                        .filter(|_| label == Label::Untrusted)
+                        // A label raised again belongs to no new read.
+                        .filter(|_| label == Label::Untrusted && d["restored"] != true)
                         .and_then(|s| links.unmarked.get_mut(s))
                         .and_then(VecDeque::pop_front),
                 };
@@ -227,6 +230,7 @@ impl Importer {
             "taint_sink_allowed"
             | "taint_sink_approved_once"
             | "taint_sink_denied"
+            | LATE_APPROVAL_EVENT
             | HELD_EVENT_TYPE => self.proposal(r, links),
             "mcp_sink_denied" => self.proxy_denial(r, links),
             other if NON_DECISION_EVENTS.contains(&other) => Body::NonDecision,
@@ -408,6 +412,7 @@ impl Importer {
                 }
             }
             (HELD_EVENT_TYPE, _) => Human::Held,
+            // An approval that came too late approved nothing.
             (_, Some(Verdict::Prompt)) => Human::NotApproved,
             _ => Human::Unknown,
         };

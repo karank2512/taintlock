@@ -101,6 +101,29 @@ Approving on the terminal can clear the session's label, and the supervised chil
 it itself. Taint is a statement about order, not cause: it does not show that a source
 influenced the model.
 
+### Answers that come too late
+
+The caller can leave while a person decides. A shim, for example, stops waiting after 10 seconds and
+exits `126`. The supervisor socket and the shell door of compose mode therefore check, when a person
+allows an action, that the caller still holds its connection:
+
+* **The caller has gone.** Nothing is allowed and no taint is cleared, also if the person chose to
+  clear it. The record is `taint_sink_approval_late` (`deny`) with the `human_answer`. `replay` counts
+  it as a prompt that was not approved.
+* **The caller leaves before the answer is written** (supervisor socket only). The approval is on
+  record by then, because records are written before an answer. `taint_sink_approval_undelivered`
+  follows it, and labels that were cleared are raised again with new `taint_marked_*` records
+  (`restored: true`). Another sink that is decided in between sees the cleared session.
+* **The caller leaves after the answer was written.** This is not noticed. A successful write means that
+  the kernel holds the answer in the caller's receive buffer, not that the caller read it. A caller that
+  gives up at that moment leaves an approval, and a cleared session, that it never used. An approval on
+  record is permission, never evidence that the action ran.
+
+The HTTP proxy needs no such check: it sends an approved request itself, whether or not the client still
+waits. At the shell door an approved tunnel can still fail to open, which has its own record. An MCP
+proxy that still runs forwards an approved call even if its client gave up on it. The check was tested
+on Linux; on macOS it is UNVERIFIED.
+
 ### What each record says
 
 Every observed read is logged as `source_read_observed`, trusted or not, with the policy entry
@@ -492,7 +515,8 @@ in the session's temporary directory and disappear with it.
 * **Gated:** `git push`, `git send-email`, `git remote add` and `set-url`, all `ssh`, mutating
   `gh api` calls, and every `gh` command not known to be read-only.
 * **Not gated:** other `git` commands, `gh` views, lists and status, and every other program.
-* If the supervisor cannot be reached, a gated command fails closed with exit `126`.
+* If the supervisor cannot be reached or does not answer within 10 seconds, a gated command fails
+  closed with exit `126`. An approval after that [has no effect](#answers-that-come-too-late).
 * Shims are found through `PATH`. A program that calls `/usr/bin/git` directly skips the check;
   only the network and filesystem confinement still applies.
 
@@ -820,7 +844,7 @@ of a skill. A call that reports that it ran outside the sandbox ends the session
 | `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, `box_ports`, `shell_hosts`, the numbers of `read_only_binds`, `masks`, `write_protected` and `unprotected_missing` paths, `tmpdir_bytes`, `project_dir_created`, the `trial` and the `vendor_settings` |
 | `hook_session_verified`, `hook_session_incomplete`, `hook_session_invalidated` | `enforcement_mode` |
 | `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files (the number removed, and the names of those that remain or only look like one), and `project_dir_removed` |
-| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
+| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_approval_late`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
 | `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
 | `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only; after 256 of them one last record |
 | `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which ends the session |

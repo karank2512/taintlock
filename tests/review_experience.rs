@@ -741,6 +741,60 @@ async fn audit_only_explains_denied_and_clean_sessions_without_a_pending_record(
 }
 
 #[test]
+fn an_approval_without_effect_is_told_from_one_that_was_given() {
+    let fx = fixture();
+    let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());
+    log(&logger, SESSION, "session_start", json!({}));
+    for (kind, decision) in [
+        ("taint_sink_approval_late", AuditDecision::Deny),
+        ("taint_sink_approved_once", AuditDecision::Allow),
+        ("taint_sink_approval_undelivered", AuditDecision::Deny),
+    ] {
+        let event = AuditEvent {
+            session_id: SESSION.into(),
+            surface: AuditSurface::Shell,
+            event_type: kind.into(),
+            owasp_tag: OwaspTag::None,
+            decision,
+            details: json!({
+                "target": "gh", "method": "issue", "path": "issue comment 42",
+                "pre_human_verdict": "prompt", "policy_rule": "untrusted_sink_prompt",
+                "sink_kind": "shell_network_write", "taint_state_seq": 1,
+            }),
+            timestamp: None,
+        };
+        logger.lock().unwrap().append(event).unwrap();
+    }
+    let audit = ["--audit", p(&fx.audit)];
+    let found = json_of(&fx, &audit);
+    let decisions = found["audit"]["sessions"][0]["decisions"].clone();
+    let outcomes: Vec<&str> = decisions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "denied",
+            "approved_once_in_session",
+            "approval_not_delivered"
+        ]
+    );
+    let screen = text(&fx, &audit);
+    assert!(screen.contains("1 action(s) were denied"), "{screen}");
+    assert!(screen.contains("no approval took effect in the session"));
+    let handoff = text(&fx, &[&audit[..], &["--handoff", "--json"]].concat());
+    for kind in [
+        "taint_sink_approval_late",
+        "taint_sink_approval_undelivered",
+    ] {
+        assert!(handoff.contains(kind), "{handoff}");
+    }
+}
+
+#[test]
 fn trusted_reads_are_shown_and_recorded_verdicts_are_preferred() {
     let fx = fixture();
     let logger = Mutex::new(AuditLogger::open(&fx.audit).unwrap());

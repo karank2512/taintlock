@@ -952,7 +952,7 @@ fn no_item(
             (refused_by("recorded", "deny"), "refused outright by a deny rule."),
             (
                 refused_by("recorded", "prompt"),
-                "stopped by a prompt rule: the policy asked for a person, and no approval was given in the session.",
+                "stopped by a prompt rule: the policy asked for a person, and no approval took effect in the session.",
             ),
             (
                 refused_by("inferred", ""),
@@ -1043,7 +1043,7 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 28] = [
+    const KNOWN: [&str; 30] = [
         HELD_EVENT_TYPE,
         "hook_call_conflict",
         "hook_orphan_completion",
@@ -1070,6 +1070,8 @@ fn safe_event(v: &Value) -> &'static str {
         "taint_marked_sensitive",
         "taint_marked_untrusted",
         "taint_sink_allowed",
+        "taint_sink_approval_late",
+        "taint_sink_approval_undelivered",
         "taint_sink_approved_once",
         "taint_sink_denied",
     ];

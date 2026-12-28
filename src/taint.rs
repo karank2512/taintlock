@@ -25,6 +25,13 @@ pub const EVALUATOR_VERSION: &str = "taintlock.eval.v1";
 /// evaluator rule: no policy produces it and replay does not compare it.
 pub const GATES_CLOSED_RULE: &str = "gates_closed";
 
+/// A person allowed a sink after the caller that asked had gone. Nothing was allowed or cleared.
+pub const LATE_APPROVAL_EVENT: &str = "taint_sink_approval_late";
+
+/// Follows an approval whose answer could not be written to the caller. The approval had no effect,
+/// and taint that was cleared with it is raised again.
+pub const UNDELIVERED_APPROVAL_EVENT: &str = "taint_sink_approval_undelivered";
+
 /// Why every sink of a session is refused, whatever its taint state or policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,9 +259,19 @@ pub struct SinkDecisionRecord {
     pub taint_state_seq: u64,
     /// Revision after a human cleared taint as part of this decision, if they did.
     pub cleared_state_seq: Option<u64>,
+    /// The approval a human gave after the caller had gone. It had no effect.
+    pub late_approval: Option<ApprovalDecision>,
 }
 
 impl SinkDecisionRecord {
+    /// The audit event for a refusal of this sink.
+    pub fn refusal_event(&self) -> &'static str {
+        match self.late_approval {
+            Some(_) => LATE_APPROVAL_EVENT,
+            None => "taint_sink_denied",
+        }
+    }
+
     /// Add the replay fields to an audit `details` object, leaving existing keys alone.
     pub fn annotate(&self, mut details: Value) -> Value {
         if let Some(obj) = details.as_object_mut() {
@@ -272,6 +289,10 @@ impl SinkDecisionRecord {
             ] {
                 obj.entry(key).or_insert(value);
             }
+            if let Some(answer) = self.late_approval {
+                obj.entry("human_answer")
+                    .or_insert(Value::from(answer.as_str()));
+            }
         }
         details
     }
@@ -286,6 +307,21 @@ pub enum ApprovalDecision {
     /// Refuse in-session and ask the IPC layer to persist a SIMULATED pending record
     /// (`--non-interactive hold`). Never allows the action in-session.
     Hold,
+}
+
+impl ApprovalDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::Deny => "deny",
+            Self::ClearTaintAndAllow => "clear_taint_and_allow",
+            Self::Hold => "hold",
+        }
+    }
+
+    fn allows(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::ClearTaintAndAllow)
+    }
 }
 
 /// Final enforcement outcome after evaluating policy and (if required) invoking the approval gate.
@@ -306,6 +342,14 @@ pub enum SinkEnforcementOutcome {
         action_sha256: String,
         reason: String,
     },
+}
+
+/// An enforced sink, with what is needed to take a cleared state back.
+pub(crate) struct EnforcedSink {
+    pub record: SinkDecisionRecord,
+    pub outcome: SinkEnforcementOutcome,
+    /// The labels that a human cleared with this decision.
+    pub cleared: Option<TaintSnapshot>,
 }
 
 /// Out-of-band approval gate invoked when a tainted Tier 1 sink policy is `prompt`.
@@ -722,6 +766,26 @@ impl TaintEngine {
         guard.seq
     }
 
+    /// Raise the labels of `before` again, together with what was marked since. Returns the new
+    /// revisions, in the order untrusted, sensitive, or `None` for a label that `before` lacks.
+    pub(crate) fn restore_taint(&self, before: &TaintSnapshot) -> (Option<u64>, Option<u64>) {
+        let mut guard = self.lock_state();
+        if guard.sealed {
+            return (None, None);
+        }
+        let mut raise = |raised: bool| {
+            raised.then(|| {
+                guard.seq += 1;
+                guard.seq
+            })
+        };
+        let revisions = (raise(before.untrusted_read), raise(before.sensitive_read));
+        guard.untrusted_read |= before.untrusted_read;
+        guard.sensitive_read |= before.sensitive_read;
+        guard.sources.splice(0..0, before.sources.iter().cloned());
+        revisions
+    }
+
     /// Apply the pure evaluator to the current state. Labels and revision are read under one
     /// lock, so the record names exactly the state the verdict was based on.
     fn decide(&self, action: &SinkAction) -> SinkDecisionRecord {
@@ -758,6 +822,7 @@ impl TaintEngine {
             flags,
             taint_state_seq,
             cleared_state_seq: None,
+            late_approval: None,
         }
     }
 
@@ -809,13 +874,28 @@ impl TaintEngine {
         self.enforce_sink_recorded(action, gate).1
     }
 
-    /// `enforce_sink`, also returning the pre-human decision for the audit record.
+    /// `enforce_sink`, also returning the pre-human decision for the audit record. For a caller that
+    /// carries out an allowed action itself. One that answers somebody else must use
+    /// `enforce_sink_for`, because that peer can leave while a person decides.
     pub fn enforce_sink_recorded(
         &self,
         action: &SinkAction,
         gate: &dyn ApprovalGate,
     ) -> (SinkDecisionRecord, SinkEnforcementOutcome) {
+        let enforced = self.enforce_sink_for(action, gate, &|| true);
+        (enforced.record, enforced.outcome)
+    }
+
+    /// `enforce_sink_recorded` for a peer that waits for the answer. If `waits` says that it has
+    /// gone when a person allows the action, nothing is allowed and no taint is cleared.
+    pub(crate) fn enforce_sink_for(
+        &self,
+        action: &SinkAction,
+        gate: &dyn ApprovalGate,
+        waits: &dyn Fn() -> bool,
+    ) -> EnforcedSink {
         let mut record = self.decide(action);
+        let mut cleared = None;
         let outcome = match Self::to_evaluation(action, &record) {
             SinkEvaluation::Allow { action_sha256 } => SinkEnforcementOutcome::Allowed {
                 via_approval: false,
@@ -847,6 +927,12 @@ impl TaintEngine {
                             reason
                         },
                     }
+                } else if answer.allows() && !waits() {
+                    record.late_approval = Some(answer);
+                    SinkEnforcementOutcome::Denied {
+                        action_sha256,
+                        reason: "the approval came after the caller had gone".to_string(),
+                    }
                 } else {
                     match answer {
                         ApprovalDecision::AllowOnce => SinkEnforcementOutcome::Allowed {
@@ -855,10 +941,15 @@ impl TaintEngine {
                             action_sha256,
                         },
                         ApprovalDecision::ClearTaintAndAllow => {
+                            cleared = Some(TaintSnapshot {
+                                clean: !guard.untrusted_read && !guard.sensitive_read,
+                                untrusted_read: guard.untrusted_read,
+                                sensitive_read: guard.sensitive_read,
+                                sources: std::mem::take(&mut guard.sources),
+                            });
                             guard.seq += 1;
                             guard.untrusted_read = false;
                             guard.sensitive_read = false;
-                            guard.sources.clear();
                             record.cleared_state_seq = Some(guard.seq);
                             SinkEnforcementOutcome::Allowed {
                                 via_approval: true,
@@ -878,7 +969,11 @@ impl TaintEngine {
                 }
             }
         };
-        (record, outcome)
+        EnforcedSink {
+            record,
+            outcome,
+            cleared,
+        }
     }
 }
 

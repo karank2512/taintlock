@@ -73,6 +73,11 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   home directory, a system directory such as `/run`, or a path of `allow_oauth_paths`. Compose mode,
   other sessions and a directory that the caller chose are unchanged.
   Tested offline on Linux with a scripted model; macOS is UNVERIFIED.
+* An approval that a person gives after the caller has gone, such as a shim that timed out, no longer
+  clears taint or counts as an approval. It is recorded as `taint_sink_approval_late`. If the caller
+  leaves just before the answer is written, `taint_sink_approval_undelivered` follows the approval and
+  cleared labels are raised again. A caller that leaves with the answer already in its socket buffer
+  is not noticed.
 * `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
   and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could
   show later decisions as unchanged. Exports say of each hooked call whether it was a shell call, and
