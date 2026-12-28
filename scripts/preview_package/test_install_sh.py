@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import io
 import os
+import re
 import shutil
 import signal
 import socket
@@ -697,7 +698,10 @@ class Refusals(InstallTest):
                 self.assert_refused(proc, "refused a redirect")
 
     def test_no_published_release(self):
-        proc = self.install(TAINTLOCK_RELEASE_BASE_URL=None)
+        """Holds for a copy without a default tag, also after a release has set one."""
+        script = self.root / "install.sh"
+        script.write_text(re.sub(r"(?m)^PUBLISHED_TAG=.*$", "PUBLISHED_TAG=", INSTALLER.read_text()))
+        proc = self.install(script=script, TAINTLOCK_RELEASE_BASE_URL=None)
         self.assert_refused(proc, "no published release")
 
     def test_default_url_is_the_project_over_https(self):
