@@ -2,25 +2,36 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use rustls_pki_types::CertificateDer;
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::audit::{
+    absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
+};
 use crate::ca::SessionCa;
-use crate::config::Config;
+use crate::compose::{
+    self, ComposeOptions, ComposePlan, ComposeSession, Confinement, SessionParts,
+};
+use crate::config::{Config, SandboxMode, TaintSinkAction};
 use crate::error::{Result, TaintLockError};
-use crate::ipc::IpcServer;
-use crate::proxy::{ProxyOptions, ProxyServer};
+use crate::hook_guard::{HookGuard, HookGuardOptions, HookLaunch, REMOVED_ENV};
+use crate::hook_policy::{HookVendor, INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
+use crate::hook_selftest::SelfTest;
+use crate::ipc::{IpcHandle, IpcServer, IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV};
+use crate::proxy::{ProxyHandle, ProxyOptions, ProxyServer};
 use crate::sandbox::{
-    checked_workspace, prepare_sandboxed_command, take_launcher_warning, SandboxSpec,
+    checked_workspace, resolve_canonical_path, take_launcher_warning, SandboxSpec,
 };
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::shims::{install_session_shims, prepend_shim_dir_to_path, SHIM_DIR_ENV};
-use crate::taint::{mint_random_hex_token, ApprovalGate, TaintEngine, EVALUATOR_VERSION};
+use crate::taint::{
+    mint_random_hex_token, ApprovalGate, GateClosure, TaintEngine, EVALUATOR_VERSION,
+};
 use crate::vault::{HostSecretBackend, SecretBackend, SecretVault};
 
 /// Result returned after executing a confined command inside the PTY redactor.
@@ -46,7 +57,16 @@ pub struct SupervisorRunOptions {
     pub taintlock_bin_override: Option<PathBuf>,
     /// Optional additional upstream root CA certs (for local loopback integration tests).
     pub upstream_extra_roots: Vec<CertificateDer<'static>>,
+    /// Refuse to start under partial or absent kernel confinement. Implied by `hook_guard`.
+    pub strict_sandbox: bool,
+    /// Require verified vendor hooks and a session start receipt.
+    pub hook_guard: Option<HookGuardOptions>,
+    /// Compose mode instead of the platform's confinement. `None` follows the policy.
+    pub compose: Option<ComposeOptions>,
 }
+
+/// How often a guarded session checks its hook configuration and gates.
+const GUARD_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Return the supervisor socket path inside the temporary session directory.
 fn session_ipc_socket_path(root: &Path) -> PathBuf {
@@ -112,6 +132,7 @@ pub fn run_in_pty_with_scrubber(
         args,
         env_set,
         env_remove,
+        false,
         cwd,
         scrubber_rules,
         |chunk| {
@@ -125,7 +146,12 @@ pub fn run_in_pty_with_scrubber(
     )
 }
 
-type SharedChildKiller = Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>;
+struct OwnedChild {
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: Option<u32>,
+}
+
+type SharedChildKiller = Arc<Mutex<Option<OwnedChild>>>;
 
 #[allow(clippy::too_many_arguments)]
 fn run_in_pty_internal<F>(
@@ -133,6 +159,7 @@ fn run_in_pty_internal<F>(
     args: &[String],
     env_set: &[(String, String)],
     env_remove: &[String],
+    env_clear: bool,
     cwd: &Path,
     scrubber_rules: Arc<ScrubRuleSet>,
     mut on_chunk: F,
@@ -158,6 +185,9 @@ where
     for name in env_remove {
         cmd.env_remove(name);
     }
+    if env_clear {
+        cmd.env_clear();
+    }
     for (k, v) in env_set {
         cmd.env(k, v);
     }
@@ -174,7 +204,10 @@ where
         .map_err(|err| TaintLockError::Sandbox(format!("failed to clone PTY reader: {}", err)))?;
     if let Some(ref slot) = external_killer {
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(child.clone_killer());
+            *guard = Some(OwnedChild {
+                killer: child.clone_killer(),
+                pid: child.process_id(),
+            });
         }
     }
     let mut killer = child.clone_killer();
@@ -254,6 +287,120 @@ where
     })
 }
 
+/// What a session does about `shell_network_write`, as planned before it starts. Whether the
+/// vendor kept to its hooks is only judged at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShellEnforcement {
+    /// The hooks refuse every shell call that the pinned vendor reports.
+    Denied,
+    /// The shims ask about the programs they cover, if those are found through `PATH`.
+    PathShimsPartial,
+    /// The vendor's own sandbox confines the shell, and one listener decides about its network.
+    ComposeSandbox,
+    None,
+}
+
+impl ShellEnforcement {
+    /// The plan of a session in the default mode or in compose mode.
+    pub(crate) fn for_mode(
+        compose: bool,
+        policy: TaintSinkAction,
+        hooks: Option<(HookVendor, HookLaunch)>,
+        enable_shims: bool,
+    ) -> Result<Self> {
+        if !compose {
+            return Self::plan(policy, hooks, enable_shims);
+        }
+        ComposePlan::check(hooks, enable_shims)?;
+        Ok(Self::ComposeSandbox)
+    }
+
+    /// Refuse a `deny` that this launch could not keep. Only a hook sees a shell call before it
+    /// runs, and only the pinned program is known to be the one that registered it. An approval
+    /// mode answers questions that come up later, so it makes no difference here.
+    pub(crate) fn plan(
+        policy: TaintSinkAction,
+        hooks: Option<(HookVendor, HookLaunch)>,
+        enable_shims: bool,
+    ) -> Result<Self> {
+        let unkept = |why: &str| {
+            Err(TaintLockError::Hook(format!(
+                "the policy says `shell_network_write: deny`; {why}; the command was not started"
+            )))
+        };
+        match (policy, hooks) {
+            (TaintSinkAction::Prompt, _) if enable_shims => Ok(Self::PathShimsPartial),
+            (TaintSinkAction::Prompt, _) => Ok(Self::None),
+            // The managed hooks of Codex were never tried with an installed client.
+            (TaintSinkAction::Deny, Some((HookVendor::Codex, _))) => {
+                unkept("this is not supported for Codex, whose managed hooks were never tried")
+            }
+            (TaintSinkAction::Deny, Some((HookVendor::Claude, HookLaunch::PinnedVendor))) => {
+                Ok(Self::Denied)
+            }
+            (TaintSinkAction::Deny, _) => unkept(
+                "only verified hooks of a pinned Claude Code binary can enforce that \
+                 (`--require-hooks`); shims and `--hook-arbitrary-command` do not, and \
+                 `--non-interactive` does not change the policy",
+            ),
+        }
+    }
+
+    /// Refuse a hook configuration that leaves shell commands in skills to the hook alone, or that
+    /// is for the other mode.
+    pub(crate) fn check_configuration(self, guard: Option<&HookGuard>) -> Result<()> {
+        let sandboxed = guard.is_some_and(|guard| guard.manifest().compose.is_some());
+        match (self == Self::ComposeSandbox, sandboxed) {
+            (true, false) => {
+                return Err(compose::refuse(
+                    "the hook configuration does not turn the vendor sandbox on; emit it with \
+                     --compose-sandbox",
+                ))
+            }
+            // That sandbox cannot start under Landlock, so the agent would have no shell at all.
+            (false, true) => {
+                return Err(compose::refuse(
+                    "the hook configuration turns the vendor sandbox on, which only works with \
+                     --sandbox-mode compose-bwrap",
+                ))
+            }
+            _ => {}
+        }
+        if self == Self::Denied && !guard.is_some_and(|guard| guard.manifest().deny_shell) {
+            return Err(TaintLockError::Hook(
+                "the policy says `shell_network_write: deny`, but the hook configuration leaves \
+                 shell commands in skills on; generate it with `hook-config emit --deny-shell`; \
+                 the command was not started"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "shell_denied",
+            Self::PathShimsPartial => "path_shims_partial",
+            Self::ComposeSandbox => "compose_sandbox",
+            Self::None => "none",
+        }
+    }
+
+    /// What the operator is told before the command starts.
+    pub(crate) fn notice(self, policy: TaintSinkAction) -> Option<&'static str> {
+        match (self, policy) {
+            (Self::Denied, _) => Some(
+                "taintlock notice: `shell_network_write: deny` disables every shell call of the \
+                 agent, from the first one on, harmless ones included; the default `prompt` does \
+                 not",
+            ),
+            (Self::ComposeSandbox, TaintSinkAction::Prompt) => Some(compose::NOTICE),
+            (Self::ComposeSandbox, TaintSinkAction::Deny) => Some(compose::DENY_NOTICE),
+            (Self::PathShimsPartial | Self::None, _) => None,
+        }
+    }
+}
+
 /// Orchestrate the full TaintLock local supervisor (`taintlock run`):
 /// Vault + Ephemeral CA + Taint Engine + UDS IPC + Selective TLS Proxy +
 /// OS Kernel Confinement (Seatbelt/Landlock) + PTY Secret Redactor.
@@ -268,6 +415,16 @@ pub async fn run_supervised(
         ));
     }
 
+    let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
+    let hooks = options.hook_guard.as_ref();
+    let hooks = hooks.map(|guard| (guard.vendor, guard.launch));
+    let compose = match options.compose {
+        None if cfg.sandbox.mode == SandboxMode::ComposeBwrap => Some(ComposeOptions::default()),
+        chosen => chosen,
+    };
+    let shell_enforcement =
+        ShellEnforcement::for_mode(compose.is_some(), shell_policy, hooks, options.enable_shims)?;
+
     let home_dir = match options.home_dir_override {
         Some(h) => h,
         None => env::var_os("HOME")
@@ -275,13 +432,48 @@ pub async fn run_supervised(
             .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?,
     };
 
-    checked_workspace(cfg, &options.config_dir, &home_dir)?;
+    let workspace = checked_workspace(cfg, &options.config_dir, &home_dir)?;
+    let hook_guard = options
+        .hook_guard
+        .map(|guard| HookGuard::preflight(guard, &options.command, &workspace, &home_dir))
+        .transpose()?;
+    shell_enforcement.check_configuration(hook_guard.as_ref())?;
+    if let (Some(_), Some(guard)) = (&compose, &hook_guard) {
+        guard.check_compose(cfg, &options.config_dir)?;
+    }
+    let command = match &hook_guard {
+        Some(guard) => guard.bound_command(&options.command),
+        None => options.command,
+    };
     let policy_sha256 = cfg.decision_policy_sha256()?;
+    let audit_path = options.audit_path_override.unwrap_or_else(|| {
+        let p = PathBuf::from(&cfg.audit.path);
+        if p.is_absolute() {
+            p
+        } else {
+            options.config_dir.join(p)
+        }
+    });
+    // The configuration may name a relative path too. Both are seen from the launch directory.
+    let given_audit_path = absolute(&audit_path)?;
+    let audit_path = match &hook_guard {
+        Some(_) => checked_audit_path(&given_audit_path, &[&workspace])?,
+        None => given_audit_path.clone(),
+    };
 
     let session_guard = SessionDirGuard::create()?;
-    let session_root = session_guard.path();
+    // The box shows the session directory under its canonical name only.
+    let session_root = match &compose {
+        Some(_) => resolve_canonical_path(session_guard.path()),
+        None => session_guard.path().to_path_buf(),
+    };
+    let session_root = session_root.as_path();
     let session_tmpdir = session_root.join("tmp");
     fs::create_dir_all(&session_tmpdir).map_err(|err| TaintLockError::io(&session_tmpdir, err))?;
+    let tools = compose
+        .as_ref()
+        .map(|options| ComposeSession::check_host(options, &session_tmpdir))
+        .transpose()?;
 
     let session_id = format!("sess_{}", mint_random_hex_token(8)?.as_str());
 
@@ -294,17 +486,45 @@ pub async fn run_supervised(
     let ca_pem_path = session_root.join("session-ca.pem");
     ca.write_ca_pem_file(&ca_pem_path)?;
 
-    let audit_path = options.audit_path_override.unwrap_or_else(|| {
-        let p = PathBuf::from(&cfg.audit.path);
-        if p.is_absolute() {
-            p
-        } else {
-            options.config_dir.join(p)
+    // A refusal here leaves nothing in the audit log, because no session began.
+    let mut compose_env = Vec::new();
+    let mut compose = match (tools, &hook_guard) {
+        (Some(tools), Some(guard)) => {
+            let proxy_url = format!("http://127.0.0.1:{}", compose::BOX_AGENT_PORT);
+            compose_env = compose::kept_env(env::vars_os());
+            compose_env.extend(command_env(
+                &vault,
+                &proxy_url,
+                &ca_pem_path,
+                &session_tmpdir,
+                &resolve_canonical_path(&home_dir),
+            ));
+            let parts = SessionParts {
+                cfg,
+                base_dir: &options.config_dir,
+                home: &home_dir,
+                workspace: &workspace,
+                session: session_root,
+                ca_pem: &ca_pem_path,
+                guard,
+                tools,
+            };
+            Some(ComposeSession::prepare(parts, &mut compose_env).await?)
         }
-    });
+        // The plan refuses this already.
+        (Some(_), None) => return Err(compose::refuse("needs --require-hooks claude")),
+        (None, _) => None,
+    };
+
     let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path)?));
 
     let taint = Arc::new(TaintEngine::new(cfg)?);
+    if let Some(guard) = &hook_guard {
+        taint.require_hooks(guard.vendor());
+    }
+    if compose.is_some() {
+        taint.enable_compose_shell();
+    }
     let ipc_sock_path = session_ipc_socket_path(session_root);
     let ipc = IpcServer::start(
         &ipc_sock_path,
@@ -330,7 +550,7 @@ pub async fn run_supervised(
     )
     .await?;
 
-    let spec = SandboxSpec::from_config(
+    let mut spec = SandboxSpec::from_config(
         cfg,
         &options.config_dir,
         &home_dir,
@@ -339,56 +559,48 @@ pub async fn run_supervised(
         ipc.socket_path(),
         &ca_pem_path,
     )?;
+    spec.strict = options.strict_sandbox || hook_guard.is_some();
+    if let Some(guard) = &hook_guard {
+        spec.extra_read_files = guard.readable_files();
+    }
 
-    let prepared = prepare_sandboxed_command(
+    let confinement = match &compose {
+        Some(compose) => Confinement::ComposeBwrap(Box::new(compose.spec.clone())),
+        None => Confinement::Platform,
+    };
+    let prepared = confinement.prepare(
         &spec,
         session_root,
-        &options.command,
+        &command,
         options.taintlock_bin_override.as_deref(),
     )?;
 
     let mut env_remove: Vec<String> = cfg.secrets.iter().map(|s| s.name.clone()).collect();
     env_remove.push("TAINTLOCK_ADMIN_NONCE".to_string());
+    if hook_guard.is_some() {
+        env_remove.extend(REMOVED_ENV.map(str::to_string));
+    }
 
-    let mut env_set: Vec<(String, String)> = Vec::new();
-    // 1. Opaque secret handles only (zero real secret bytes).
-    env_set.extend(vault.child_env_handles());
-    // 2. Proxy routing variables.
-    let proxy_url = proxy.proxy_url();
-    for var in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-    ] {
-        env_set.push((var.to_string(), proxy_url.clone()));
-    }
-    env_set.push(("NO_PROXY".to_string(), String::new()));
-    env_set.push(("no_proxy".to_string(), String::new()));
-    // 3. Ephemeral CA trust env vars (host trust store untouched).
-    for (k, v) in SessionCa::child_env_vars(&ca_pem_path) {
-        env_set.push((k.to_string(), v));
-    }
-    // 4. Child-scoped IPC UDS env vars (admin_nonce is never exposed).
+    let mut env_set = match &compose {
+        Some(_) => compose_env,
+        None => command_env(
+            &vault,
+            &proxy.proxy_url(),
+            &ca_pem_path,
+            &spec.tmpdir,
+            &spec.home_dir,
+        ),
+    };
+    // Child-scoped IPC UDS env vars (admin_nonce is never exposed).
     for (k, v) in ipc.child_env_vars() {
         env_set.push((k.to_string(), v));
     }
-    // 5. Session paths, optional temp-only PATH shims, and HOME.
-    env_set.push((
-        "TMPDIR".to_string(),
-        spec.tmpdir.to_string_lossy().into_owned(),
-    ));
-    env_set.push((
-        "HOME".to_string(),
-        spec.home_dir.to_string_lossy().into_owned(),
-    ));
-    env_set.push(("TAINTLOCK_SESSION_ID".to_string(), session_id.clone()));
+    env_set.push((SESSION_ID_ENV.to_string(), session_id.clone()));
 
     if options.enable_shims {
         let shim_dir = spec.tmpdir.join("shims");
-        let self_bin = match options.taintlock_bin_override {
-            Some(p) => p,
+        let self_bin = match &options.taintlock_bin_override {
+            Some(p) => p.clone(),
             None => env::current_exe().map_err(|err| {
                 TaintLockError::Sandbox(format!("failed to resolve taintlock binary: {}", err))
             })?,
@@ -403,6 +615,60 @@ pub async fn run_supervised(
         ));
     }
 
+    if let Some(session) = &mut compose {
+        let port = proxy.local_addr().port();
+        let gate = &options.approval_gate;
+        if let Err(err) = session.open_doors(&taint, gate, &audit, &session_id, port) {
+            stop_listeners(proxy, &mut compose, ipc).await;
+            return Err(err);
+        }
+    }
+
+    if let Some(guard) = &hook_guard {
+        let session_only = [IPC_SOCK_ENV, IPC_TOKEN_ENV, SESSION_ID_ENV];
+        let tested = SelfTest {
+            cfg,
+            guard,
+            spec: &spec,
+            session_root,
+            launcher: options.taintlock_bin_override.as_deref(),
+            confinement: &confinement,
+            env_set: env_set
+                .iter()
+                .filter(|(name, _)| !session_only.contains(&name.as_str()))
+                .cloned()
+                .collect(),
+            env_remove: env_remove.clone(),
+        }
+        .run()
+        .await;
+        if let Err(err) = tested {
+            stop_listeners(proxy, &mut compose, ipc).await;
+            return Err(err);
+        }
+    }
+
+    if let Some(session) = &mut compose {
+        if let Err(err) = session.claim_placeholders() {
+            stop_listeners(proxy, &mut compose, ipc).await;
+            return Err(err);
+        }
+    }
+
+    let mut start_details = json!({
+        "workspace": spec.workspace.to_string_lossy(),
+        "proxy_port": spec.proxy_port,
+        "secret_count": vault.secret_count(),
+        "policy_sha256": policy_sha256,
+        "evaluator_version": EVALUATOR_VERSION,
+        "shell_network_write": shell_policy,
+        "launch": hooks.map_or("no_hooks", |(_, launch)| launch.as_str()),
+        "shell_enforcement": shell_enforcement.as_str(),
+    });
+    if let Some(session) = &compose {
+        start_details["enforcement_mode"] = json!(COMPOSE_ENFORCEMENT);
+        start_details["compose"] = session.start_details();
+    }
     if let Err(err) = crate::audit::append_shared(
         &audit,
         AuditEvent {
@@ -411,19 +677,27 @@ pub async fn run_supervised(
             event_type: "session_start".to_string(),
             owasp_tag: OwaspTag::None,
             decision: AuditDecision::Info,
-            details: json!({
-                "workspace": spec.workspace.to_string_lossy(),
-                "proxy_port": spec.proxy_port,
-                "secret_count": vault.secret_count(),
-                "policy_sha256": policy_sha256,
-                "evaluator_version": EVALUATOR_VERSION
-            }),
+            details: start_details,
             timestamp: None,
         },
     ) {
-        proxy.shutdown().await;
-        ipc.shutdown().await;
+        stop_listeners(proxy, &mut compose, ipc).await;
         return Err(err);
+    }
+
+    // The last look before the command starts: the path still resolves to the opened log, outside
+    // what the command can write, and the log gained no other name since it was checked.
+    let still_bound = match &hook_guard {
+        Some(_) => recheck_audit(&audit, &given_audit_path, &[&spec.workspace, &spec.tmpdir]),
+        None => Ok(()),
+    };
+    if let Err(err) = still_bound {
+        stop_listeners(proxy, &mut compose, ipc).await;
+        return Err(err);
+    }
+
+    if let Some(notice) = shell_enforcement.notice(shell_policy) {
+        eprintln!("{notice}");
     }
 
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -433,15 +707,24 @@ pub async fn run_supervised(
     let program = prepared.program;
     let args = prepared.args;
     let cwd = spec.workspace.clone();
+    let env_clear = confinement.clears_env();
     let scrub_rules = vault.scrub_rules();
     let timeout = options.timeout;
 
+    if let Some(guard) = &hook_guard {
+        taint.set_hook_start_deadline(Instant::now() + guard.start_timeout());
+    }
+    let mut monitor = hook_guard
+        .as_ref()
+        .map(|guard| GuardMonitor::start(guard.clone(), Arc::clone(&taint), &killer_slot))
+        .transpose()?;
     let mut pty_task = tokio::task::spawn_blocking(move || {
         run_in_pty_internal(
             &program,
             &args,
             &env_set,
             &env_remove,
+            env_clear,
             &cwd,
             scrub_rules,
             |chunk| {
@@ -459,6 +742,7 @@ pub async fn run_supervised(
     let mut warning_checked = false;
     let sig_fut = wait_for_termination_signal();
     tokio::pin!(sig_fut);
+    let mut stopped_by_guard = false;
 
     loop {
         tokio::select! {
@@ -483,6 +767,11 @@ pub async fn run_supervised(
                     None => break,
                 }
             }
+            () = GuardMonitor::fired(&mut monitor) => {
+                stopped_by_guard = true;
+                stop_owned_process_group(&killer_slot);
+                break;
+            }
             sig_code = &mut sig_fut, if interrupted_code.is_none() => {
                 interrupted_code = Some(sig_code);
                 stop_owned_child(&killer_slot);
@@ -503,6 +792,18 @@ pub async fn run_supervised(
     let pty_res = if output_failed {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
         Err(TaintLockError::OutputSinkFailure)
+    } else if stopped_by_guard {
+        // The gate can close before the command has been spawned, so stop it until it is gone.
+        for _ in 0..10 {
+            if tokio::time::timeout(GUARD_INTERVAL, &mut pty_task)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            stop_owned_process_group(&killer_slot);
+        }
+        Err(hook_failure(&taint))
     } else if let Some(code) = interrupted_code {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut pty_task).await;
         Ok(PtyRunResult {
@@ -522,9 +823,30 @@ pub async fn run_supervised(
     if !warning_checked {
         report_launcher_warning(session_root);
     }
-    proxy.shutdown().await;
-    ipc.shutdown().await;
+    drop(monitor);
+    let unfinished = stop_listeners(proxy, &mut compose, ipc).await;
     interrupt_audit?;
+    let pty_res = match &hook_guard {
+        Some(guard) => {
+            let mode = compose.as_ref().map(|_| COMPOSE_ENFORCEMENT);
+            conclude_guarded_session(
+                guard,
+                &taint,
+                &audit,
+                &session_id,
+                unfinished,
+                mode,
+                pty_res,
+            )?
+        }
+        None => pty_res,
+    };
+    // How the box was used, for the record of the end, whatever that is.
+    let mut end_details = json!({});
+    if let Some(session) = &mut compose {
+        end_details["enforcement_mode"] = json!(COMPOSE_ENFORCEMENT);
+        end_details["compose"] = session.finish();
+    }
     if let Ok(ref res) = pty_res {
         if !res.redacted_secrets.is_empty() {
             crate::audit::append_shared(
@@ -540,6 +862,7 @@ pub async fn run_supervised(
                 },
             )?;
         }
+        end_details["exit_code"] = json!(res.exit_code);
         crate::audit::append_shared(
             &audit,
             AuditEvent {
@@ -548,17 +871,82 @@ pub async fn run_supervised(
                 event_type: "session_end".to_string(),
                 owasp_tag: OwaspTag::None,
                 decision: AuditDecision::Info,
-                details: json!({"exit_code": res.exit_code}),
+                details: end_details.clone(),
                 timestamp: None,
             },
         )?;
     }
 
     if let Err(err) = &pty_res {
-        record_failed_session_end(&audit, &session_id, err)?;
+        record_failed_session_end(&audit, &session_id, err, end_details)?;
     }
+    drop(compose);
     drop(session_guard);
     pty_res
+}
+
+/// How `session_start` and `session_end` name compose mode. Without it they name no mode.
+const COMPOSE_ENFORCEMENT: &str = "compose_bwrap";
+
+/// What the command's environment holds in every mode, except for what belongs to the supervisor's
+/// socket.
+fn command_env(
+    vault: &SecretVault,
+    proxy_url: &str,
+    ca_pem_path: &Path,
+    tmpdir: &Path,
+    home: &Path,
+) -> Vec<(String, String)> {
+    // 1. Opaque secret handles only (zero real secret bytes).
+    let mut env_set: Vec<(String, String)> = vault.child_env_handles().into_iter().collect();
+    // 2. Proxy routing variables.
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        env_set.push((var.to_string(), proxy_url.to_string()));
+    }
+    env_set.push(("NO_PROXY".to_string(), String::new()));
+    env_set.push(("no_proxy".to_string(), String::new()));
+    // 3. Ephemeral CA trust env vars (host trust store untouched).
+    for (k, v) in SessionCa::child_env_vars(ca_pem_path) {
+        env_set.push((k.to_string(), v));
+    }
+    // 4. Session paths and HOME.
+    env_set.push(("TMPDIR".to_string(), tmpdir.to_string_lossy().into_owned()));
+    env_set.push(("HOME".to_string(), home.to_string_lossy().into_owned()));
+    env_set
+}
+
+/// Close everything the command can talk to. Returns the number of supervisor connections that were
+/// cut off.
+async fn stop_listeners(
+    proxy: ProxyHandle,
+    compose: &mut Option<ComposeSession>,
+    ipc: IpcHandle,
+) -> usize {
+    proxy.shutdown().await;
+    if let Some(session) = compose {
+        session.close_doors().await;
+    }
+    ipc.shutdown().await
+}
+
+/// Whether `given` still leads to the audit log that is open, and nothing `writable` does.
+fn recheck_audit(audit: &Mutex<AuditLogger>, given: &Path, writable: &[&Path]) -> Result<()> {
+    let resolved = checked_audit_path(given, writable)?;
+    let log = audit
+        .lock()
+        .map_err(|_| TaintLockError::Hook("audit lock poisoned".to_string()))?;
+    if resolved != log.path() {
+        return Err(TaintLockError::Hook(
+            "the audit log path changed while the session was prepared".to_string(),
+        ));
+    }
+    log.check_identity()
 }
 
 /// Print the launcher's warning on the supervisor's own stderr, apart from the child's output.
@@ -570,10 +958,181 @@ fn report_launcher_warning(session_root: &Path) {
 
 fn stop_owned_child(killer_slot: &SharedChildKiller) {
     if let Ok(mut guard) = killer_slot.lock() {
-        if let Some(mut killer) = guard.take() {
-            let _ = killer.kill();
+        if let Some(mut child) = guard.take() {
+            let _ = child.killer.kill();
         }
     }
+}
+
+/// Kill the command and everything still in its process group. A descendant that moved to a
+/// session of its own survives, with every gate and the proxy closed to it. In compose mode the
+/// command is the outer bubblewrap, and then nothing survives: the kernel ends the whole box.
+fn stop_owned_process_group(killer_slot: &SharedChildKiller) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+
+    let Some(mut child) = killer_slot.lock().ok().and_then(|mut slot| slot.take()) else {
+        return;
+    };
+    // The PTY child leads its own session, so its pid names its process group.
+    let group = child.pid.and_then(|pid| i32::try_from(pid).ok());
+    if group.is_none_or(|pid| killpg(Pid::from_raw(pid), Signal::SIGKILL).is_err()) {
+        let _ = child.killer.kill();
+    }
+}
+
+/// Checks a guarded session on a thread of its own, so that neither a blocked terminal nor a slow
+/// command delays a check. When the session is invalidated it stops the command itself.
+struct GuardMonitor {
+    done: Arc<AtomicBool>,
+    fired: tokio::sync::oneshot::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GuardMonitor {
+    fn start(
+        guard: HookGuard,
+        taint: Arc<TaintEngine>,
+        killer_slot: &SharedChildKiller,
+    ) -> Result<Self> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (tx, fired) = tokio::sync::oneshot::channel();
+        let (stop, killer_slot) = (Arc::clone(&done), Arc::clone(killer_slot));
+        let thread = std::thread::Builder::new()
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    if guard.check_configuration().is_err() {
+                        taint.close_gates(GateClosure::HookConfigChanged);
+                    }
+                    if taint.gate_closure().is_some_and(GateClosure::is_final) {
+                        let _ = tx.send(());
+                        // The gates can close before the command has been spawned.
+                        while !stop.load(Ordering::SeqCst) {
+                            stop_owned_process_group(&killer_slot);
+                            std::thread::park_timeout(GUARD_INTERVAL);
+                        }
+                        return;
+                    }
+                    std::thread::park_timeout(GUARD_INTERVAL);
+                }
+            })
+            .map_err(TaintLockError::io_no_path)?;
+        Ok(Self {
+            done,
+            fired,
+            thread: Some(thread),
+        })
+    }
+
+    /// Resolves once the session is invalidated, or if the monitor is gone. Without one, never.
+    async fn fired(monitor: &mut Option<Self>) {
+        match monitor {
+            Some(monitor) => {
+                let _ = (&mut monitor.fired).await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for GuardMonitor {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+fn hook_failure(taint: &TaintEngine) -> TaintLockError {
+    let why = taint
+        .gate_closure()
+        .map_or("the hook checks stopped", GateClosure::as_str);
+    TaintLockError::Hook(format!("session invalidated: {why}"))
+}
+
+/// Verify the hook files once more and record whether the session's hook evidence holds. A
+/// session without it fails, whatever its command returned. `unfinished` counts connections that
+/// were cut off, which may have carried a report.
+fn conclude_guarded_session(
+    guard: &HookGuard,
+    taint: &TaintEngine,
+    audit: &Mutex<AuditLogger>,
+    session_id: &str,
+    unfinished: usize,
+    enforcement_mode: Option<&str>,
+    result: Result<PtyRunResult>,
+) -> Result<Result<PtyRunResult>> {
+    // From here on no event can change what is about to be recorded.
+    let status = taint.seal_hooks();
+    if guard.check_everything().is_err() {
+        taint.close_gates(GateClosure::HookConfigChanged);
+    } else if taint.gate_closure() == Some(GateClosure::AwaitingSessionStart) {
+        taint.close_gates(GateClosure::SessionStartMissing);
+    }
+    let closure = taint.gate_closure();
+    let complete = status.outstanding == 0 && unfinished == 0;
+    let (event_type, decision) = match (closure, complete) {
+        (Some(_), _) => (INVALIDATED_EVENT, AuditDecision::Deny),
+        (None, false) => (INCOMPLETE_EVENT, AuditDecision::Deny),
+        (None, true) => (VERIFIED_EVENT, AuditDecision::Info),
+    };
+    let reason = match (closure, complete) {
+        (Some(closure), _) => Some(closure.as_str()),
+        (None, false) => Some("a tool call or a supervisor connection has no recorded end"),
+        (None, true) => None,
+    };
+    let mut details = json!({
+        "target": guard.vendor(),
+        "launch": guard.launch().as_str(),
+        // Complete evidence about an unidentified program shows nothing about a vendor.
+        "qualification_eligible": closure.is_none()
+            && complete
+            && status.skill_commands == 0
+            && guard.launch() == HookLaunch::PinnedVendor,
+        "session_started": status.session_started,
+        "calls_completed": status.completed,
+        "calls_failed": status.failed,
+        "calls_interrupted": status.interrupted,
+        // Calls the vendor never reported as finished. Their taint stands.
+        "calls_without_completion": status.outstanding,
+        // Shell commands in the text of skills that ran. No vendor reports their end.
+        "skill_commands_admitted": status.skill_commands,
+        "connections_cut_off": unfinished,
+        "config_sha256": guard.manifest().config_sha256,
+        "taintlock_bin_sha256": guard.manifest().taintlock_bin_sha256,
+        "vendor_bin_sha256": guard.manifest().vendor_bin.as_ref().map(|bin| &bin.sha256),
+        "reason": reason,
+    });
+    if let Some(mode) = enforcement_mode {
+        details["enforcement_mode"] = json!(mode);
+    }
+    let recorded = crate::audit::append_shared(
+        audit,
+        AuditEvent {
+            session_id: session_id.to_string(),
+            surface: AuditSurface::Supervisor,
+            event_type: event_type.to_string(),
+            owasp_tag: OwaspTag::None,
+            decision,
+            details,
+            timestamp: None,
+        },
+    );
+    if recorded.is_err() {
+        // Without its verdict in the log the session has none, so nothing more is recorded.
+        taint.close_gates(GateClosure::AuditFailed);
+        return Err(hook_failure(taint));
+    }
+    Ok(match closure {
+        Some(_) => Err(hook_failure(taint)),
+        None if !complete && result.is_ok() => Err(TaintLockError::HookIncomplete {
+            calls: status.outstanding,
+            connections: unfinished,
+        }),
+        None => result,
+    })
 }
 
 fn terminal_audit_error() -> TaintLockError {
@@ -586,12 +1145,16 @@ fn record_failed_session_end(
     audit: &Mutex<AuditLogger>,
     session_id: &str,
     err: &TaintLockError,
+    mut details: Value,
 ) -> Result<()> {
     let outcome = match err {
         TaintLockError::ChildTimeout => "timed_out",
         TaintLockError::OutputSinkFailure => "output_unavailable",
+        TaintLockError::Hook(_) => "hooks_invalidated",
+        TaintLockError::HookIncomplete { .. } => "hooks_incomplete",
         _ => "worker_error",
     };
+    details["outcome"] = json!(outcome);
     let mut guard = audit.lock().map_err(|_| terminal_audit_error())?;
     guard
         .append(AuditEvent {
@@ -600,7 +1163,7 @@ fn record_failed_session_end(
             event_type: "session_end".to_string(),
             owasp_tag: OwaspTag::None,
             decision: AuditDecision::Info,
-            details: json!({"outcome": outcome}),
+            details,
             timestamp: None,
         })
         .map_err(|_| terminal_audit_error())?;
@@ -691,6 +1254,9 @@ mod session_preflight_tests {
             enable_shims: false,
             taintlock_bin_override: None,
             upstream_extra_roots: Vec::new(),
+            strict_sandbox: false,
+            hook_guard: None,
+            compose: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -713,9 +1279,56 @@ mod session_preflight_tests {
         let path = folder.path().join("audit");
         let audit = Mutex::new(AuditLogger::open(&path).unwrap());
         fs::remove_file(path).unwrap();
-        assert!(
-            record_failed_session_end(&audit, "fixture", &TaintLockError::ChildTimeout).is_err()
-        );
+        assert!(record_failed_session_end(
+            &audit,
+            "fixture",
+            &TaintLockError::ChildTimeout,
+            json!({})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_log_that_moved_or_gained_a_name_is_found_before_the_command_starts() {
+        type Change = fn(&Path);
+        let changes: [Change; 4] = [
+            |root| fs::hard_link(root.join("logs/audit"), root.join("ws/alias")).unwrap(),
+            |root| {
+                fs::rename(root.join("logs/audit"), root.join("logs/old")).unwrap();
+                fs::write(root.join("logs/audit"), "").unwrap();
+            },
+            // The same file under the same name, in another directory.
+            |root| {
+                fs::rename(root.join("logs"), root.join("before")).unwrap();
+                fs::create_dir(root.join("logs")).unwrap();
+                fs::rename(root.join("before/audit"), root.join("logs/audit")).unwrap();
+            },
+            |root| {
+                fs::rename(root.join("logs"), root.join("ws/logs")).unwrap();
+                std::os::unix::fs::symlink(root.join("ws/logs"), root.join("logs")).unwrap();
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let folder = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(folder.path()).unwrap();
+            let ws = root.join("ws");
+            fs::create_dir(&ws).unwrap();
+            let given = root.join("logs/audit");
+            let checked = checked_audit_path(&given, &[&ws]).unwrap();
+            assert!(!root.join("logs").exists(), "the check creates nothing");
+            let audit = Mutex::new(AuditLogger::open(checked).unwrap());
+            recheck_audit(&audit, &given, &[&ws]).unwrap();
+            change(&root);
+            assert!(recheck_audit(&audit, &given, &[&ws]).is_err(), "{index}");
+            // What changes later than this check is found by the next record.
+            let end = record_failed_session_end(
+                &audit,
+                "fixture",
+                &TaintLockError::ChildTimeout,
+                json!({}),
+            );
+            assert!(end.is_err(), "{index}");
+        }
     }
 
     #[test]
@@ -731,6 +1344,7 @@ mod session_preflight_tests {
             &logger,
             "private-fictional-name",
             &TaintLockError::ChildTimeout,
+            json!({}),
         )
         .unwrap_err()
         .to_string();

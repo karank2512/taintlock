@@ -20,6 +20,23 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   including MCP `resource_rules` that classify by reported origin.
 * `taintlock run`: supervision with secret handles, a TLS egress proxy, session taint tracking,
   optional `git`, `gh` and `ssh` shims, output scrubbing, and Seatbelt or Landlock confinement.
+* `run --require-hooks`, `hook-config` and `hook-adapter` (experimental): vendor hooks for Claude
+  Code and Codex that mark a session before a built-in tool runs and fail closed. Tested with
+  synthetic events, and offline with one build of each client and a scripted model. Only the vendor
+  binary pinned with `hook-config emit --vendor-bin` starts, unless `--hook-arbitrary-command` is
+  given. A session with a tool call that never completed is recorded as `hook_session_incomplete`
+  and fails.
+* `shell_network_write: deny` refuses every shell call and every skill shell command that Claude Code
+  reports through its hooks, before it runs. `hook-config emit --deny-shell` also turns skill
+  commands off in the client. Checked offline with one build and a scripted model.
+* Hook events `PostToolUseFailure` and `PreSkillShellCommand` of Claude Code.
+* `--sandbox-mode compose-bwrap` (experimental, opt-in, Linux and Claude Code only): the agent runs in a
+  bubblewrap box and its shell in the client's own sandbox inside it, with one network route that
+  TaintLock decides about. Under `shell_network_write: deny` the agent keeps an offline shell. New policy
+  keys `sandbox.mode`, `sandbox.compose_read_paths` and `egress.shell_hosts`, and
+  `hook-config emit --compose-sandbox`. Defaults do not change. Tested offline on one Linux x86_64 host;
+  a live model session and macOS are UNVERIFIED. The threat model says what the mode gives and gives up.
+* `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
 * `taintlock mcp-proxy` and `mcp-wrap`: tool schema pinning for MCP `stdio` servers.
@@ -32,11 +49,24 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Changed
 
+* A policy with `shell_network_write: deny` starts only with verified hooks of a pinned Claude Code
+  binary. Before, `run` accepted it with shims, which cover `git`, `gh` and `ssh` found through
+  `PATH`, or with nothing at all. `prompt`, the default, works as before.
+* `session_start` records the shell rule, how the command was launched and what enforces the rule.
+* Hook configurations for Claude Code register two more events. Generate them again.
 * The README is shorter and puts platform support and limits before the reference material.
   Internals moved to [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+* A failed audit write through the supervisor socket or the HTTP proxy now closes every gate of the
+  session at once. Before, only the affected request was refused.
+* When a session ends, the supervisor socket lets accepted requests finish for up to 2 seconds and
+  writes nothing afterwards.
 
 ### Fixed
 
+* `taintlock replay` stops a comparison at the first shell call or skill command that a hook reported
+  and only the candidate denies. Before, a change from `shell_network_write: prompt` to `deny` could
+  show later decisions as unchanged. Exports say of each hooked call whether it was a shell call, and
+  what follows a call in evidence without that is unknown.
 * `taintlock review` could print ten trusted reads and leave the untrusted source of a hold in the
   JSON output. Audited item and session views list every distinct untrusted source first (subject
   to the 512-character display cap), `--list` names up to three and counts the rest, and trusted

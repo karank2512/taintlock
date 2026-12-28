@@ -1,11 +1,13 @@
 use nix::fcntl::{flock, FlockArg};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
     io::AsRawFd,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -14,6 +16,7 @@ use crate::error::{Result, TaintLockError};
 use crate::lockfile::{
     canonical_json_string, canonicalize_json_value, sha256_hex, validate_raw_sha256_hex,
 };
+use crate::sandbox::normalize_lexical;
 use crate::timeutil::now_utc_rfc3339;
 
 /// Genesis prev_hash for the first record (seq = 0) of every audit chain.
@@ -89,45 +92,162 @@ pub struct AuditVerificationReport {
     pub head_hash: Option<String>,
 }
 
+/// Device and inode of a file or directory.
+type Identity = (u64, u64);
+
+fn identity(meta: &fs::Metadata) -> Identity {
+    (meta.dev(), meta.ino())
+}
+
+/// The audit log is a regular file with this one name. A second hard link could lie where the
+/// supervised command can write.
+fn is_single_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1
+}
+
+/// The absolute path of `path`, seen from the directory this process was started in. Symlinks and
+/// `..` stay as they are, for the caller to resolve on the file system.
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| TaintLockError::io(path, e))
+}
+
+/// Where the audit log of a guarded session really is: a canonical directory outside every
+/// `writable` one, and the name of a file that is absent or a regular file without another hard
+/// link. Creates nothing. Anything that cannot be resolved for certain is refused.
+pub(crate) fn checked_audit_path(path: &Path, writable: &[&Path]) -> Result<PathBuf> {
+    let refuse = |why: &str| Err(TaintLockError::Hook(why.to_string()));
+    let path = absolute(path)?;
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return refuse("the audit log path names no file");
+    };
+
+    // Only a name that is truly absent may be missing. A dangling symlink or a directory that
+    // cannot be read would hide where the log ends up.
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    while let Err(err) = fs::symlink_metadata(existing) {
+        let (io::ErrorKind::NotFound, Some(name), Some(above)) =
+            (err.kind(), existing.file_name(), existing.parent())
+        else {
+            return refuse("the directory of the audit log cannot be resolved");
+        };
+        missing.push(name);
+        existing = above;
+    }
+    let Ok(base) = fs::canonicalize(existing) else {
+        return refuse("the directory of the audit log cannot be resolved");
+    };
+    if !base.is_dir() {
+        return refuse("the audit log has a parent that is not a directory");
+    }
+
+    let mut inside = false;
+    for grant in writable {
+        // The directory may also be reachable under a second name, such as a bind mount.
+        let same = fs::metadata(grant).ok().map(|meta| identity(&meta));
+        inside |= base.starts_with(grant)
+            || normalize_lexical(&path).starts_with(grant)
+            || base.ancestors().any(|dir| {
+                same.is_some() && fs::metadata(dir).ok().map(|meta| identity(&meta)) == same
+            });
+    }
+    let resolved = missing
+        .iter()
+        .rev()
+        .fold(base, |dir, name| dir.join(name))
+        .join(leaf);
+    if inside || writable.iter().any(|grant| resolved.starts_with(grant)) {
+        return refuse("the audit log is inside the workspace or another directory where the command can change it; choose another path with --audit");
+    }
+    match fs::symlink_metadata(&resolved) {
+        Ok(meta) if is_single_file(&meta) => Ok(resolved),
+        Ok(_) => refuse("the audit log must be a regular file without another hard link; choose another path with --audit"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(resolved),
+        Err(_) => refuse("the audit log cannot be examined"),
+    }
+}
+
+/// How long one record waits for a log that another process has locked. It has to stay well below
+/// the time a hook adapter gives the supervisor for its answer.
+pub const LOCK_LIMIT: Duration = Duration::from_secs(1);
+const LOCK_PAUSE: Duration = Duration::from_millis(1);
+
+/// A moment at which every wait for the lock of one log ends, however long it may otherwise take.
+/// A session that ends sets it, and the waits that already began obey it too.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockCutoff(Arc<Mutex<Option<Instant>>>);
+
+impl LockCutoff {
+    pub(crate) fn set(&self, moment: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = moment;
+    }
+
+    fn passed(&self) -> bool {
+        let moment = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        moment.is_some_and(|moment| Instant::now() >= moment)
+    }
+}
+
 /// Append-only hash-chained JSONL audit logger.
 /// On open, any existing file is fully verified before new records may be appended.
+///
+/// It stays bound to the file and directory it opened: each append first checks that the path still
+/// leads to both, and that the file has no other hard link.
 pub struct AuditLogger {
     path: PathBuf,
-    identity: (u64, u64),
+    identity: Identity,
+    parent: Identity,
     verified_len: u64,
     failed: bool,
     next_seq: u64,
     last_hash: String,
+    lock_limit: Duration,
+    cutoff: LockCutoff,
 }
 
 impl AuditLogger {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| TaintLockError::io(parent, err))?;
-            }
+        let mut path = absolute(path.as_ref())?;
+        if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+            fs::create_dir_all(parent).map_err(|err| TaintLockError::io(parent, err))?;
+            // Without symlinks, so that one which appears later is noticed.
+            path = fs::canonicalize(parent)
+                .map_err(|err| TaintLockError::io(parent, err))?
+                .join(leaf);
         }
 
-        let mut file = locked_file(&path, true)?;
+        let parent = parent_identity(&path)?;
+        let cutoff = LockCutoff::default();
+        let mut file = locked_file(&path, true, LOCK_LIMIT, &cutoff)?;
         let meta = file.metadata().map_err(|e| TaintLockError::io(&path, e))?;
         let mut logger = Self {
             path,
-            identity: (meta.dev(), meta.ino()),
+            identity: identity(&meta),
+            parent,
             verified_len: 0,
             failed: false,
             next_seq: 0,
             last_hash: GENESIS_PREV_HASH.into(),
+            lock_limit: LOCK_LIMIT,
+            cutoff,
         };
         logger.refresh(&mut file)?;
         Ok(logger)
     }
 
-    fn check_identity(&self) -> Result<()> {
+    /// Whether the path still leads to the opened file, in the same directory and with no other
+    /// hard link.
+    pub(crate) fn check_identity(&self) -> Result<()> {
         let meta =
             fs::symlink_metadata(&self.path).map_err(|e| TaintLockError::io(&self.path, e))?;
-        if !meta.is_file() || (meta.dev(), meta.ino()) != self.identity {
+        if !meta.is_file()
+            || identity(&meta) != self.identity
+            || parent_identity(&self.path)? != self.parent
+        {
             return Err(self.chain_error("audit path changed"));
+        }
+        if !is_single_file(&meta) {
+            return Err(self.chain_error("audit file has another hard link"));
         }
         Ok(())
     }
@@ -143,7 +263,7 @@ impl AuditLogger {
     fn refresh(&mut self, file: &mut File) -> Result<()> {
         self.check_identity()?;
         let meta = file.metadata().map_err(TaintLockError::io_no_path)?;
-        if (meta.dev(), meta.ino()) != self.identity || meta.len() < self.verified_len {
+        if identity(&meta) != self.identity || meta.len() < self.verified_len {
             return Err(self.chain_error("audit file replaced or truncated"));
         }
         if meta.len() > 0 {
@@ -176,6 +296,15 @@ impl AuditLogger {
         &self.path
     }
 
+    /// Change how long one record may wait for the lock.
+    pub fn set_lock_limit(&mut self, limit: Duration) {
+        self.lock_limit = limit;
+    }
+
+    pub(crate) fn cutoff(&self) -> LockCutoff {
+        self.cutoff.clone()
+    }
+
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -184,7 +313,8 @@ impl AuditLogger {
         &self.last_hash
     }
 
-    /// Append a single audit event as one canonical JSONL line and sync to disk.
+    /// Append a single audit event as one canonical JSONL line and sync to disk. Waiting for the
+    /// lock is bounded. After any failure, a wait that ran out included, nothing is appended again.
     pub fn append(&mut self, event: AuditEvent) -> Result<AuditRecord> {
         if self.failed {
             return Err(self.chain_error("previous audit write failed"));
@@ -195,7 +325,7 @@ impl AuditLogger {
     }
 
     fn append_locked(&mut self, event: AuditEvent) -> Result<AuditRecord> {
-        let mut file = locked_file(&self.path, false)?;
+        let mut file = locked_file(&self.path, false, self.lock_limit, &self.cutoff)?;
         self.refresh(&mut file)?;
         if event.session_id.trim().is_empty() {
             return Err(TaintLockError::AuditFormat {
@@ -253,9 +383,26 @@ impl AuditLogger {
     }
 }
 
+/// The directory of `path`, unless that is no longer reached without a symlink.
+fn parent_identity(path: &Path) -> Result<Identity> {
+    let parent = path.parent().unwrap_or(path);
+    fs::canonicalize(parent)
+        .and_then(|real| {
+            if real != parent {
+                return Err(io::Error::other("audit directory changed"));
+            }
+            fs::symlink_metadata(parent)
+        })
+        .map(|meta| identity(&meta))
+        .map_err(|e| TaintLockError::io(parent, e))
+}
+
 // Each operation owns a distinct open file description. Closing it releases
 // flock on every return path, including errors, and on process exit.
-fn locked_file(path: &Path, create: bool) -> Result<File> {
+//
+// The lock is asked for without blocking, at least once and then until `limit` or the cutoff: a
+// blocking call could not be ended while another process keeps the lock.
+fn locked_file(path: &Path, create: bool, limit: Duration, cutoff: &LockCutoff) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -264,19 +411,23 @@ fn locked_file(path: &Path, create: bool) -> Result<File> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| TaintLockError::io(path, e))?;
+    let begun = Instant::now();
     loop {
-        match flock(file.as_raw_fd(), FlockArg::LockExclusive) {
+        match flock(file.as_raw_fd(), FlockArg::LockExclusiveNonblock) {
             Ok(()) => return Ok(file),
             Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EWOULDBLOCK) => {}
             Err(e) => return Err(TaintLockError::io(path, e.into())),
         }
+        if begun.elapsed() >= limit || cutoff.passed() {
+            let late = io::Error::new(io::ErrorKind::TimedOut, "the audit log stayed locked");
+            return Err(TaintLockError::io(path, late));
+        }
+        std::thread::sleep(LOCK_PAUSE);
     }
 }
 
-pub(crate) fn append_shared(
-    audit: &std::sync::Mutex<AuditLogger>,
-    event: AuditEvent,
-) -> Result<()> {
+pub(crate) fn append_shared(audit: &Mutex<AuditLogger>, event: AuditEvent) -> Result<()> {
     audit
         .lock()
         .map_err(|_| TaintLockError::io_no_path(std::io::Error::other("audit lock poisoned")))?
@@ -468,6 +619,85 @@ pub fn compute_record_hash(record: &AuditRecord) -> Result<String> {
 
     let canonical = canonical_json_string(&Value::Object(obj))?;
     Ok(sha256_hex(canonical.as_bytes()))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::thread;
+
+    fn event() -> AuditEvent {
+        AuditEvent {
+            session_id: "fixture".into(),
+            surface: AuditSurface::Supervisor,
+            event_type: "fixture".into(),
+            owasp_tag: OwaspTag::None,
+            decision: AuditDecision::Info,
+            details: serde_json::json!({}),
+            timestamp: None,
+        }
+    }
+
+    fn hold(path: &Path) -> File {
+        let file = File::open(path).unwrap();
+        flock(file.as_raw_fd(), FlockArg::LockShared).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_record_waits_for_a_lock_that_is_released_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let mut log = AuditLogger::open(&path).unwrap();
+        let held = hold(&path);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        log.append(event()).unwrap();
+        release.join().unwrap();
+        assert_eq!(verify_audit_log(&path).unwrap().record_count, 1);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_limit_or_the_cutoff_and_the_log_stays_closed() {
+        for (limit, cutoff) in [(100, None), (60_000, Some(100)), (60_000, Some(0))] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit");
+            let mut log = AuditLogger::open(&path).unwrap();
+            log.append(event()).unwrap();
+            log.set_lock_limit(Duration::from_millis(limit));
+            let held = hold(&path);
+            let shared = log.cutoff();
+            // The cutoff arrives while the record is already waiting.
+            let set = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                if let Some(ms) = cutoff {
+                    shared.set(Some(Instant::now() + Duration::from_millis(ms)));
+                }
+            });
+            let begun = Instant::now();
+            let err = log.append(event()).unwrap_err();
+            assert!(begun.elapsed() < Duration::from_secs(2));
+            assert!(err.to_string().contains("stayed locked"), "{err}");
+            set.join().unwrap();
+            drop(held);
+            log.cutoff().set(None);
+            assert!(log.append(event()).is_err(), "a record is missing");
+            assert_eq!(verify_audit_log(&path).unwrap().record_count, 1);
+        }
+    }
+
+    #[test]
+    fn a_log_that_is_locked_at_the_start_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        drop(AuditLogger::open(&path).unwrap());
+        let _held = hold(&path);
+        let begun = Instant::now();
+        assert!(AuditLogger::open(&path).is_err());
+        assert!(begun.elapsed() < 2 * LOCK_LIMIT);
+    }
 }
 
 #[cfg(test)]

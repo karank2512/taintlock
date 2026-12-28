@@ -23,7 +23,8 @@ use crate::lockfile::sha256_hex;
 use crate::provenance::{new_ref, PROVENANCE_SCHEMA, SOURCE_READ_EVENT, SOURCE_SUPPLIED_EVENT};
 use crate::scrubber::{ScrubRuleSet, SlidingWindowScrubber};
 use crate::taint::{
-    ApprovalGate, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome, SinkKind, TaintEngine,
+    ApprovalGate, GateClosure, NonInteractiveDenyGate, SinkAction, SinkEnforcementOutcome,
+    SinkKind, TaintEngine,
 };
 use crate::vault::SecretVault;
 
@@ -112,21 +113,26 @@ impl ProxyState {
         decision: AuditDecision,
         details: serde_json::Value,
     ) -> Result<()> {
-        if let Some(audit) = &self.audit {
-            crate::audit::append_shared(
-                audit,
-                AuditEvent {
-                    session_id: self.session_id.clone(),
-                    surface: AuditSurface::Http,
-                    event_type: event_type.to_string(),
-                    owasp_tag,
-                    decision,
-                    details,
-                    timestamp: None,
-                },
-            )?;
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let written = crate::audit::append_shared(
+            audit,
+            AuditEvent {
+                session_id: self.session_id.clone(),
+                surface: AuditSurface::Http,
+                event_type: event_type.to_string(),
+                owasp_tag,
+                decision,
+                details,
+                timestamp: None,
+            },
+        );
+        // Later decisions could no longer be explained, on this surface or any other.
+        if let (Err(_), Some(taint)) = (&written, &self.taint) {
+            taint.close_gates(GateClosure::AuditFailed);
         }
-        Ok(())
+        written
     }
 }
 
@@ -214,9 +220,9 @@ fn build_upstream_tls_config(
     Ok(Arc::new(cfg))
 }
 
-struct HttpRequestHead {
-    method: String,
-    target: String,
+pub(crate) struct HttpRequestHead {
+    pub(crate) method: String,
+    pub(crate) target: String,
     headers: Vec<(String, String)>,
 }
 
@@ -231,6 +237,24 @@ async fn handle_client_connection(stream: TcpStream, state: Arc<ProxyState>) -> 
     let Some(req) = read_http_request_head(&mut reader).await? else {
         return Ok(());
     };
+
+    // Nothing leaves while required hooks have not reported, or after a session was invalidated.
+    // A tunnel that is already open is not cut here; the supervisor stops its process group.
+    if let Some(closure) = state.taint.as_ref().and_then(|t| t.gate_closure()) {
+        state.record_audit(
+            "egress_denied",
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            json!({"method": req.method, "reason": closure.as_str()}),
+        )?;
+        return write_error_response(
+            &mut reader.into_inner(),
+            403,
+            "Forbidden",
+            &format!("taintlock: {}", closure.as_str()),
+        )
+        .await;
+    }
 
     if req.method == "CONNECT" {
         handle_connect(reader, &req.target, state).await
@@ -1331,7 +1355,7 @@ async fn write_http_chunk<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) ->
     Ok(())
 }
 
-async fn read_http_request_head<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_http_request_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<HttpRequestHead>> {
     let mut request_line = String::new();
@@ -1523,7 +1547,7 @@ async fn read_http_body<R: AsyncBufRead + Unpin>(
     Ok(Vec::new())
 }
 
-async fn write_error_response<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_error_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: u16,
     reason: &str,
@@ -1545,7 +1569,7 @@ async fn write_error_response<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+pub(crate) fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
     if authority.is_empty() || authority.contains('/') || authority.contains('@') {
         return None;
     }

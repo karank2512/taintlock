@@ -167,6 +167,9 @@ echo "CHARGE=$CHARGE_RESP"
                 enable_shims: false,
                 taintlock_bin_override: Some(bin_path()),
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
+                strict_sandbox: false,
+                hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )
@@ -351,6 +354,9 @@ fi
                 enable_shims: true,
                 taintlock_bin_override: Some(bin_path()),
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
+                strict_sandbox: false,
+                hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )
@@ -458,6 +464,9 @@ python3 -c 'import app; assert app.add(10, 20) == 30; print("POST_TAINT_TEST=PAS
                 enable_shims: true,
                 taintlock_bin_override: Some(bin_path()),
                 upstream_extra_roots: vec![upstream_ca.ca_cert_der()],
+                strict_sandbox: false,
+                hook_guard: None,
+                compose: None,
             },
             &mut pty_out,
         )

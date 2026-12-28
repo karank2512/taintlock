@@ -101,13 +101,15 @@ TaintLock classifies only the reads that pass through it:
 | `mcp_resource` | `resources/read` goes through `taintlock mcp-proxy` | the server's `default_source` |
 | `http` | a response arrives from a host in `intercept_hosts` | untrusted unless listed in `trusted_read_hosts` or `llm_hosts`; only `GET` marks the session |
 | `local_file` | a file is read with the opt-in `taintlock read-file` | untrusted |
+| `vendor_hook` | with `run --require-hooks`, the vendor announces a tool call before it runs | untrusted for every built-in tool that can read, including every shell command, and for every MCP tool the policy does not list, which is also denied |
 
 [`resource_rules`](examples/policies/mcp-resource-rules.yaml) can classify by the origin a
 pinned MCP server reports, so one tool can return both trusted and untrusted documents.
 
-**Not observed:** files an agent opens directly, traffic to `tunnel_hosts`, and other MCP
+**Not observed:** files an agent opens without a hook, traffic to `tunnel_hosts`, and other MCP
 methods such as `prompts/get`. A record shows that bytes were supplied to a client. It does
-not show that a model read, believed or acted on them.
+not show that a model read, believed or acted on them. A `vendor_hook` record shows only an
+attempt. See [vendor hooks](docs/ARCHITECTURE.md#vendor-hooks-experimental).
 
 ### 2. Apply the policy
 
@@ -116,11 +118,12 @@ outbound writes: `deny` or `prompt`. `allow` after an untrusted read is not a va
 
 | Policy key | Covers |
 | :--- | :--- |
-| `shell_network_write` | `git push`, `gh` writes and `ssh`, through optional `PATH` shims (`--enable-shims`) |
+| `shell_network_write: prompt` (default) | `git push`, `gh` writes and `ssh`, through optional `PATH` shims (`--enable-shims`) |
+| `shell_network_write: deny` | every shell call Claude Code reports, harmless ones included, from the first one on. It is refused before it runs. Starts only with [pinned hooks](docs/ARCHITECTURE.md#denying-the-shell) |
 | `external_write` | HTTP `POST`, `PUT`, `PATCH` and `DELETE` through the proxy, except to `llm_hosts` |
 | `mcp_external_write`, `mcp_exec` | MCP tools you classify as external writes or execution |
 
-Local work such as edits, builds, `git diff` and `git commit` is not gated. The mark is
+With `prompt`, local work such as edits, builds, `git diff` and `git commit` is not gated. The mark is
 conservative, so expect some false stops: any untrusted read gates later writes, related or not.
 
 Start from a commented policy in [examples/policies/](examples/policies/):
@@ -129,15 +132,17 @@ Start from a commented policy in [examples/policies/](examples/policies/):
   decision needed for shell writes after an untrusted read
 * [mcp-resource-rules.yaml](examples/policies/mcp-resource-rules.yaml): one MCP tool, with
   trusted docs and untrusted external issues
-* [strict-shell-deny.yaml](examples/policies/strict-shell-deny.yaml): refuse, never hold
+* [strict-shell-deny.yaml](examples/policies/strict-shell-deny.yaml): no shell at all for
+  the agent, and nothing is held. Needs `--require-hooks claude`
 
 The vendor templates in [profiles/](profiles/) are for offline validation and dry runs.
 
 ### 3. Hold it, review it in the morning
 
 With `--non-interactive hold`, a **shell** write that would prompt is held for review
-(exit `75`) as a pending record. A `deny` decision still blocks it immediately (exit `126`)
-without creating a pending record. Gated HTTP and MCP writes are denied, not held.
+(exit `75`) as a pending record. A write that the shim refuses exits `126` and leaves no pending
+record. Gated HTTP and MCP writes are denied, not held. With `shell_network_write: deny` the hook
+refuses the agent's call earlier, so no shim runs and there is no exit code.
 
 ```bash
 taintlock run --enable-shims --non-interactive hold \
@@ -184,14 +189,25 @@ that is unknown, and the report says so. The Python
 | Claude Code, Codex CLI and other vendor clients | No live subscription or authenticated model completion is verified. `wrap --dry-run` checks the policy and launch prerequisites only. |
 | `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement. |
 | `auth_mode: api-key` | Exercised with fake keys in local fixtures only. |
-| Vendor hooks and approval callbacks | No adapter ships here. Such hooks can fail open. |
+| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. For Codex that covers the adapter with hash-trusted hooks, not the root-managed file `--require-hooks` needs. The vendor decides whether a hook runs. |
+| Vendor approval callbacks | No adapter ships here. They can fail open. |
+| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. It runs Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. Tested offline on one Linux x86_64 host, never with a live model. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only). |
 
 ## Limits to know before you rely on it
 
 * **It is not a complete sandbox.** For hostile code, use a microVM or a hardened container.
-* **Shims are optional and can be bypassed.** Without `--enable-shims`, `git push` is not
-  gated. With them, `/usr/bin/git push` still skips the check, and only the network and
-  filesystem confinement applies.
+* **Shims are optional and can be bypassed.** This is about commands that reach a shell. Without
+  `--enable-shims`, `git push` is not gated there. With them, `/usr/bin/git push` still skips the
+  check, and only the network and filesystem confinement applies. With `shell_network_write: deny`
+  the hook can refuse the agent's call first, so that no command and no shim starts.
+* **Required hooks are not proof.** They fail closed inside TaintLock, but a tool call the
+  vendor never reports is not seen, and without root the hook files belong to the same user as
+  the agent. With the default `prompt` they mark a session and do not gate `git`, `gh` or `ssh`
+  without shims.
+* **A denied shell is as good as the client's reports.** `shell_network_write: deny` refuses the
+  shell calls and skill commands that Claude Code announces through its hooks. That was checked
+  offline with one build and a scripted model, not in a live session. Web tools are not shells:
+  `WebFetch` and `WebSearch` are marked as reads and not refused.
 * **Only outbound writes are gated.** A `GET` can carry data in its URL to an allowlisted host,
   and `tunnel_hosts` traffic is opaque. Keep both lists short.
 * **Linux grants the whole workspace.** Landlock does not carve out `.env`, `.git/hooks`,
@@ -217,6 +233,7 @@ never in a public issue.
 | `demo` | Offline comparison of trusted and untrusted sources |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client (unverified live) |
+| `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
 | `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking |
 | `read-file` | Read one workspace file and record that it was supplied |
 | `pending`, `review` | Decide simulated holds; read-only review and handoff |

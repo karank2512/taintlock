@@ -89,6 +89,7 @@ Sinks are evaluated by one pure function shared with `taintlock replay`
 | MCP tool with `sink: external_write` | allow | `mcp_external_write` |
 | MCP tool with `sink: exec` | allow | `mcp_exec` |
 | `git push`, `gh` writes, `ssh` through shims | allow | `shell_network_write` |
+| Any shell call or skill command that a hook announces, with `shell_network_write: deny` | deny, because the call itself is marked first | deny |
 
 Each key is `deny` or `prompt`. For `prompt`, `--non-interactive` chooses what happens:
 
@@ -110,10 +111,12 @@ that classified it (`details.schema: taintlock.provenance.v1`):
 | `mcp_tool`, `mcp_resource` | `tools/call` or `resources/read` passes through `taintlock mcp-proxy` | server and tool or method, plus the origin of the matching rule |
 | `http` | a response arrives from a host in `intercept_hosts` | host and method only |
 | `local_file` | a file is read with `taintlock read-file` | path relative to the workspace |
+| `vendor_hook` | a vendor hook announces a tool call, before it runs | vendor and tool name |
 
-Files an agent opens directly, `tunnel_hosts` traffic and other MCP methods such as
+Files an agent opens without a hook, `tunnel_hosts` traffic and other MCP methods such as
 `prompts/get` are not observed. A record shows that bytes were supplied to a client, not that a
-model read or understood them.
+model read or understood them. A `vendor_hook` record (`stage: read_intent`) shows less: an
+attempt, with no evidence that anything was read. `review` and `replay` label it that way.
 
 `session_start` records `policy_sha256`, a hash of the settings that decide classifications and
 verdicts (not of the policy file), and `evaluator_version`. Each sink record carries
@@ -158,6 +161,272 @@ resource_rules:
 A complete policy is in
 [examples/policies/mcp-resource-rules.yaml](../examples/policies/mcp-resource-rules.yaml).
 
+## Vendor hooks (experimental)
+
+`run --require-hooks <claude|codex>` marks a session before a built-in tool runs, using the
+vendor's own hooks. **A hook marks reads and decides listed MCP calls. It does not look inside a shell
+command.** With the default `shell_network_write: prompt` it therefore does not gate `git push`, `gh`
+or `ssh`. For that, add [`--enable-shims`](#shell-shims), put the action behind an MCP tool with a
+sink, or [deny the shell](#denying-the-shell) altogether.
+
+What has been tested, always without a live model:
+
+| Setup | `claude` 2.1.353 | `codex` 0.179.0 |
+| :--- | :--- | :--- |
+| Synthetic events against `run --require-hooks` | yes | yes, with the managed file under a test root |
+| Installed client with a scripted model, in a separate box | yes, handler passed with `--settings` | yes, handler in a **user file, trusted by hash** |
+| Installed client reading a root-managed hook file | not tested | **not tested:** `/etc/codex/requirements.toml` needs root |
+
+The `codex` client test therefore shows that its hooks reach the adapter. It does not test
+`--require-hooks codex`, which accepts only the managed file. See the
+[harness guide](../scripts/benchmark_harness/README.md).
+
+```bash
+# As files the agent cannot write, outside the workspace.
+mkdir -p -m 700 ~/.local/share/taintlock-hooks
+taintlock hook-config emit --vendor claude --vendor-bin "$(command -v claude)" \
+  --output-dir ~/.local/share/taintlock-hooks
+taintlock run --require-hooks claude --audit ~/.local/share/taintlock-audit.jsonl \
+  --hook-manifest ~/.local/share/taintlock-hooks/hook-manifest.json \
+  -- claude --settings ~/.local/share/taintlock-hooks/claude-settings.json
+```
+
+`wrap claude --require-hooks <manifest>` adds `--settings` itself. Codex reads managed hooks only
+from `/etc/codex/requirements.toml`, which an administrator has to install (`--install-path`).
+
+**What may start.** By default only the vendor binary pinned with `--vendor-bin`, by its canonical
+path. `--hook-arbitrary-command` starts any other program with the same hook checks, and the session
+is recorded with `launch: arbitrary_command` and `qualification_eligible: false`.
+
+### Denying the shell
+
+`shell_network_write: deny` turns the agent's shell off. A single command can read a secret and send
+it, and it can do so through `curl`, an interpreter or an absolute path that no shim sees. So the hook
+does not judge commands. It refuses all of them, from the first call of a clean session on, `ls`
+included. File tools and listed MCP tools keep their own rules.
+
+The rule comes from the policy alone. `--deny-shell` only turns skill commands off in the client's
+settings: with a policy that says `prompt`, the same hooks let the shell run. So choose the rule first.
+Set `shell_network_write: deny` in your own `taintlock.yaml`, or start from
+[strict-shell-deny.yaml](../examples/policies/strict-shell-deny.yaml), adapt it and name it with
+`--config`, as here:
+
+```bash
+# TL_REPO is your checkout of TaintLock.
+cp "$TL_REPO/examples/policies/strict-shell-deny.yaml" strict-shell-deny.yaml
+taintlock validate --config strict-shell-deny.yaml
+# A new directory: `emit` replaces no file, so it cannot reuse that of another configuration.
+mkdir -p ~/.local/share && mkdir -m 700 ~/.local/share/taintlock-hooks-strict
+taintlock hook-config emit --vendor claude --deny-shell --vendor-bin "$(command -v claude)" \
+  --output-dir ~/.local/share/taintlock-hooks-strict
+taintlock wrap claude --config strict-shell-deny.yaml \
+  --audit ~/.local/share/taintlock-audit.jsonl \
+  --require-hooks ~/.local/share/taintlock-hooks-strict/hook-manifest.json
+```
+
+* **What may start.** Only the pinned `claude` binary, with a hook configuration made with
+  `--deny-shell`. `run`, `wrap` and the library refuse anything else before it starts, `--enable-shims`
+  alone and `--hook-arbitrary-command` included. `--non-interactive` makes no difference, because the
+  policy asks nobody. Codex is refused as well: its managed hooks were never tried.
+* **What the operator sees.** A notice on standard error before the command starts, also from
+  `wrap --dry-run`. The default `prompt` starts as before and prints nothing about it.
+* **What the agent sees.** A fixed text that the policy disables every shell call and that another try
+  or another shell will not help. It repeats nothing from the call.
+* **What is recorded.** For each call the read, its mark and one `taint_sink_denied` with the path
+  `hook://claude/<tool>`, or `hook://claude/skill/<tool>` for a skill's command. There is no command in
+  it and no payload digest, because nobody saw a payload. No end is expected for the call. If one is
+  reported, the call ran after all, and the session is invalidated.
+* **What the session claims.** `session_start` holds the rule (`shell_network_write`), how the command
+  was started (`launch`) and the plan (`shell_enforcement`):
+
+| `shell_enforcement` | Rule | Meaning |
+| :--- | :--- | :--- |
+| `shell_denied` | `deny` | the hooks refuse every shell call the pinned vendor reports |
+| `path_shims_partial` | `prompt` | the shims ask about `git`, `gh` and `ssh` found through `PATH`, and nothing else |
+| `none` | `prompt` | nothing asks about what a shell sends |
+| `compose_sandbox` | either | [compose mode](#compose-mode): the shell runs in the client's sandbox and reaches the network only through TaintLock's shell door |
+
+Whether the hooks held up is recorded apart from that, when the session ends.
+
+A refusal by the hook comes before the command exists. A refusal by a [shim](#shell-shims) comes from a
+process that already runs, and shows as exit code `126`.
+
+How far this was checked:
+
+| With `claude` 2.1.353 | Offline, scripted model | Live model |
+| :--- | :--- | :--- |
+| `PreToolUse` refusal stops `curl`, `python3`, `gh` and `git push` | yes | no |
+| `PreSkillShellCommand` refusal stops a user's skill command | yes | no |
+| `disableSkillShellExecution` alone stops it | yes | no |
+| Skills that come with the program or from an administrator | no | no |
+
+What it does not cover:
+
+* **Calls the client does not report.** The refusal is an answer to a hook. A client that skips a hook,
+  or ignores the answer, runs its shell. The sandbox and the proxy are then the only limits.
+* **Commands that are not the agent's.** What the client starts on its own account, such as a command
+  from its settings or an MCP server, is no tool call. Which hooks report it was not examined.
+* **Web tools.** `WebFetch` and `WebSearch` are no shells. They are marked as reads and allowed, and a
+  URL can carry data out. No rule covers them yet.
+* **Later effects.** The agent can still edit a script, a build file or a Git hook that someone runs
+  after the session.
+
+### What the hooks pin and check
+
+**What is pinned.** The canonical path and digest of the vendor executable and of `taintlock`, and
+the generated hook file. Nothing else is bound to the session: not the interpreter behind a script
+or the modules it loads, not the full argument list, not the environment the command ends up with,
+not the policy (`session_start` only records its hash), and not the program or lock file of an MCP
+server.
+
+**Before the start.** The clients drop hooks quietly, so these checks are strict:
+
+* Only the generated file is accepted, byte for byte. `claude` ignores a whole settings file,
+  hooks included, when it is malformed or one setting has the wrong type, and still starts. Put
+  other settings in another file. Every handler declares `"onFailure": "block"`, without which a
+  crashed hook lets the call run.
+* `--settings` must be given once and directly follow the program, `-p` or an option's value. After
+  `--`, or after an option that takes it for its value, `claude` starts without the hooks.
+* Codex skips a hook that is neither managed nor trusted by hash, and the call runs. A trusted
+  hash is a user setting that TaintLock does not check, so only the managed file is accepted.
+* The known settings files of the user, of the parent directories and of the administrator may not
+  add or disable hooks, or set `allowManagedHooksOnly` next to hooks that are not managed. The
+  workspace may contain none. A file or directory that cannot be examined stops the start, because
+  only "does not exist" counts as absent.
+* The configuration, the manifest and both binaries may not be writable by others, and neither may
+  any directory above them. The `taintlock` binary must have one hard link. A vendor binary may have
+  more if root owns it.
+* The audit log must lie where the command cannot write, see below.
+* A self-test runs the registered handler in the same sandbox, against a temporary supervisor with
+  its own state and log: an acknowledged start, a denial, a mark, a completion, for `claude` a
+  failure and a skill's shell command, and a refusal when the log is gone. The command starts only if all of them work.
+* An exit code of 0 is not a sign of success. `codex` exits 0 when a start hook fails before any
+  model request. `run` fails if no start hook reported.
+
+**The audit log's path.** `--audit` and `audit.path` go through these checks, with a relative path
+seen from the directory `taintlock` was started in (`audit.path` from that of the policy file):
+
+* The directory is resolved to its canonical path, which must be outside the workspace and the
+  session's temporary directory. Missing directories are created only after that. A dangling link or
+  a directory that cannot be examined on the way is refused.
+* The log must be absent or a regular file with exactly one hard link. A second name could lie in
+  the workspace. A link in place of the file is not followed.
+* The log is bound to the device and inode of the file and its directory. Both, the path and the
+  link count are checked again right before the command starts and with every record.
+
+Without `--require-hooks`, the log may lie in the workspace, as in the starter policy, and only the
+one-link and same-file checks apply. None of this stops another process of the same user outside the
+sandbox. TaintLock trusts the host account it runs under.
+
+**While it runs.** These are the intervals at which each thing is compared again:
+
+| Compared with the start | When |
+| :--- | :--- |
+| Hook configuration and every known settings layer, by the SHA-256 of the whole content | about every 200 ms, and after the command ends |
+| The manifest, by its parsed fields. Another layout of the same JSON is not a change | about every 200 ms, and after the command ends |
+| Digests of the `taintlock` and vendor binaries | only before the command starts and after it ends |
+
+Any of these differences invalidates the session, even in a setting that has nothing to do with
+hooks. A binary replaced during a session is found when the session ends, not before.
+
+**Each event.** The vendor runs `taintlock hook-adapter`, which checks one JSON object, sends the
+supervisor identifiers and the tool name, and waits for an acknowledgement. Paths, commands, URLs,
+prompts and results are not sent or logged.
+
+| Result | Exit code | Output |
+| :--- | :--- | :--- |
+| Recorded, call may continue | `0` | none, so the vendor's own permission rules still apply |
+| Denied by policy | `0` | a JSON denial on standard output, with one of two fixed reasons |
+| Skill command denied by policy | `2` | the fixed reason for a denied shell on standard error |
+| Anything else: bad input, no supervisor, wrong answer, 2 second deadline | `2` | a fixed reason on standard error, if it can still be written |
+
+* The deadline covers the whole process, including the output. If nobody reads the output, the
+  process still ends with `2`.
+* Each request carries a fresh random id. The answer must repeat the id, the operation, the event
+  and the session, fit what is known about the tool, and have no other field. This catches answers to
+  other requests. It does not authenticate the supervisor to the adapter, because every process in
+  the session holds the same token.
+
+**Before a call.** The supervisor raises `UNTRUSTED_READ`, writes `source_read_observed` and
+`taint_marked_untrusted`, and only then answers.
+
+* Every shell command counts as a read, because parsing commands for reads would miss some. With
+  `deny` it is also refused, see [above](#denying-the-shell). With `prompt` and
+  `--enable-shims`, a `git push` that the agent runs through its shell tool is therefore checked in
+  a session that is already marked, even as the first call. Without shims nothing checks it.
+* Claude Code runs shell lines in the text of a skill or custom command (`` !`command` ``) itself.
+  It reports them as `PreSkillShellCommand`, never as a tool call and never at their end. With
+  `shell_network_write: deny` such a command is refused: exit code `2`, with a fixed reason on
+  standard error. With `prompt` it runs, counts as a read, is counted as `skill_commands_admitted`
+  when the session ends, and makes the session `qualification_eligible: false`.
+* `hook-config emit --deny-shell` also writes `disableSkillShellExecution: true`, with which Claude
+  Code replaces those lines with a placeholder. The setting's own description covers skills of the
+  user, the project and plugins. It does not name skills that come with the program or from an
+  administrator, so those are left to the hook. The hook without the setting, and the setting without
+  any hook, each stopped a user's skill command in the installed client with a scripted model.
+  Neither was tried on another kind of skill or with a live model.
+* An MCP call needs both its server and its tool listed under `mcp_servers`. The server's
+  `default_source` and `default_sink` admit nothing here. A name that fits two servers is denied.
+  This is the same without `--require-hooks`.
+* Claude Code also reports the MCP server in a field of its own. If that field is present, it must
+  hold one usable name, and exactly the server in the tool name. Otherwise the call is blocked, and
+  a completion that names another server invalidates the session.
+* A listed tool with `source: trusted` and a write sink is checked as a sink and not marked. That
+  trusts the name. It does not show which program answers, so route the server through
+  `taintlock mcp-proxy`, which pins its tool schemas. `prompt` denies here, because nobody can
+  answer within the deadline.
+* Unknown tools and Codex calls with a remote target are denied. This includes tools a newer vendor
+  version adds.
+* A session can hold 65,536 calls. New ones are refused after that, so a call id is never forgotten
+  and cannot be used twice.
+
+**Two separate time limits.** One is about connections, the other about the audit log:
+
+* *Connections.* The supervisor serves 64 at a time and closes any other unread. A peer has 3 seconds
+  to send its request. At the end of a session, accepted connections get up to 2 seconds to finish.
+  Every connection that was turned away or cut off counts against the session.
+* *Audit lock.* A record waits at most 1 second for a log that another process has locked. Hook
+  records also stop waiting when the 2 seconds above are over. If the wait runs out, the hook is
+  refused, all gates close, nothing more is written and the run fails.
+
+Only the wait for the lock is bounded. Reading the log back, writing a record and syncing it are file
+system calls without a limit, so storage that hangs can still delay a hook or the end of a session.
+The adapter's own deadline blocks the call in that case.
+
+**How a session ends.** New calls are refused first. Accepted connections finish or are cut off, the
+list of calls is closed, and then the result is recorded:
+
+| Record | Meaning | `run` |
+| :--- | :--- | :--- |
+| `hook_session_verified` | the checks held, and the vendor reported an end for every admitted call | returns the command's exit code |
+| `hook_session_incomplete` | an admitted call has no valid completion, or a connection was cut off | fails |
+| `hook_session_invalidated` | see below | fails |
+
+* `hook_tool_completed` and `hook_tool_failed` (failed or interrupted) repeat what the vendor
+  reported. Neither says which bytes a tool returned or who received them.
+* Claude Code reports a tool that failed or was interrupted through a hook event of its own,
+  `PostToolUseFailure`. The generated Claude configuration registers it, and its error text is
+  neither sent to the supervisor nor logged. Codex has no such event.
+* A call that the vendor's own permission rules refuse after the hook may be reported by no event
+  at all. Such a session is incomplete.
+
+**When a session is invalidated.** All sinks and proxied requests are refused until the vendor's
+session start hook reports. The command is stopped, and the run fails, if that hook does not
+report in time (`--hook-start-timeout-ms`; a later report is refused), a completion arrives that
+fits no admitted call, an audit record cannot be written, or the pinned files or known settings
+layers change.
+
+**What this does not show.**
+
+* The vendor decides whether to run a hook. A call it does not report is not seen.
+* Without root, the hook files belong to the user the agent runs as. The sandbox blocks writes to
+  them but not `chmod`, and a process outside the sandbox can replace them. A change undone
+  between two checks is missed. Only files **and parent directories** owned by root, or a read-only
+  mount, close that gap.
+* Any process in the session can send an event, because all of them inherit the session's token.
+  Events can add taint but never remove it.
+* Plugins, remotely managed settings and other hook sources are not inspected.
+
 ## Shell shims
 
 `--enable-shims` puts wrappers for `git`, `gh` and `ssh` first on the session's `PATH`. They live
@@ -171,6 +440,8 @@ in the session's temporary directory and disappear with it.
   only the network and filesystem confinement still applies.
 
 ## Pending workflow (simulated)
+
+This needs `shell_network_write: prompt`. With `deny` there is no shell call to hold.
 
 With `--non-interactive deny` a gated shell command exits `126` and nothing is kept. With
 `hold` it is refused in the same way, but the shim exits `75` and an inspectable record is
@@ -308,8 +579,18 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
 * Every record is accounted for. Logs written before the pre-human verdict was recorded are
   listed as `insufficient_evidence`, never as agreement.
 * The comparison is a `HYPOTHETICAL_FIXED_TRACE` estimate and stops at each session's first
-  changed decision. The rest of the session depended on that decision, so it is unknown. It is
-  not evidence of avoided incidents, saved time or better completion.
+  changed decision, or at the first call that the recorded policy let through without a decision
+  and the candidate would gate. With `shell_network_write` changed from `prompt` to `deny`, that is
+  the first shell call or skill command a hook reported, also in a clean session. The rest of the
+  session depended on that decision, so it is unknown. The comparison is not evidence of avoided
+  incidents, saved time or better completion.
+* For a hooked call, a trace says only whether it was a shell call (`shell`, `skill_shell`,
+  `refused_shell` if it was refused whatever the shell rule, or `not_shell`), never its command or
+  whether it ran. If older or incomplete evidence lacks this and the candidate newly denies the shell,
+  the call is listed under `undetermined_calls` and the rest of the session is unknown
+  (`hook_call_not_recorded`).
+* In the other direction, a recorded refusal of a shell call is evaluated as `prompt`. That is the
+  rule's verdict on the recorded action. With `prompt` a hook asks nobody and lets the call run.
 * Four counts add up to all decisions: `changed` and `unchanged` (up to and including the first
   change), `hypothetical` (estimates past it; this version makes none, so always `0`) and
   `unknown`.
@@ -337,8 +618,8 @@ taintlock audit explain .taintlock/audit.jsonl --seq 5
 
 `verify` detects changed, inserted, reordered and interior or first records that were deleted.
 It cannot by itself detect a truncated tail or replacement by another valid chain, and it does
-not prove who wrote the log. Cooperating writers serialize appends with `flock`. A failed audit
-write can stop an operation or cause a denial, but does not undo completed effects. Kernel
+not prove who wrote the log. Cooperating writers serialize appends with `flock`, and none waits
+longer than a second for it. A failed audit write can stop an operation or cause a denial, but does not undo completed effects. Kernel
 denials leave no audit record. See
 [audit integrity](../THREAT_MODEL.md#3-audit-integrity-model).
 
@@ -353,7 +634,8 @@ denials leave no audit record. See
 | Network | Only the proxy port on localhost and the supervisor socket | TCP connect limited to the proxy port, on Linux 6.7+; UDP is not blocked |
 
 * Filesystem rules target Linux 5.15+. `run` warns when enforcement is partial, naming the
-  Landlock ABI the kernel reported, and stops if the ruleset is not enforced.
+  Landlock ABI the kernel reported, and stops if the ruleset is not enforced. With
+  `--strict-sandbox`, and always with `--require-hooks`, partial enforcement stops it too.
 * On macOS, credential files outside the deny-list (for example `~/.config/gh/hosts.yml`) are
   readable by the supervised command.
 * On Linux, tools and settings in your home directory are not readable. See
@@ -365,7 +647,127 @@ denials leave no audit record. See
 * `doctor` and `wrap --dry-run` report prerequisites, not active confinement. Their policy errors
   are deliberately generic; run `validate` for the details.
 * Vendor hook and approval interfaces can fail open on timeouts, errors or malformed output. A
-  local hook does not prove enforcement by the vendor's client, and no adapter ships here.
+  local hook does not prove enforcement by the vendor's client. See
+  [vendor hooks](#vendor-hooks-experimental).
+
+## Compose mode
+
+`--sandbox-mode compose-bwrap`, or `sandbox.mode: compose_bwrap` in the policy, is experimental, opt-in,
+and for Claude Code on Linux only. Without it nothing changes. The
+[threat model](../THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) says what the mode gives and gives
+up, and what was checked: offline tests on one Linux x86_64 host. A session driven by a live model is
+UNVERIFIED. macOS is UNVERIFIED and refused.
+
+```text
+taintlock run --sandbox-mode compose-bwrap      supervisor, on the host network
+  |- agent door     127.0.0.1:<ephemeral>       today's proxy, unchanged
+  |- agent bridge   <session>/box/a.sock  ->  agent door
+  |- shell door     <session>/box/s.sock
+  |- SOCKS stub     <session>/box/k.sock        refuses everything
+  `- bwrap          user, mount, net, pid, ipc and uts namespaces of its own
+       `- taintlock __box-init                  binds 127.0.0.1:28771, :28772, :28773 in the box
+            |   28771 -> a.sock     28772 -> s.sock     28773 -> k.sock
+            `- claude --settings <pinned>       HTTPS_PROXY=http://127.0.0.1:28771
+                 |- file tools, hooks, MCP servers     confined by the outer box
+                 `- shell commands -> the client's own bwrap
+                      HTTP proxy  -> client's socat -> 28772 -> shell door
+                      SOCKS proxy -> client's socat -> 28773 -> SOCKS stub
+```
+
+The ports are fixed, because the box has a network namespace of its own and the settings file is pinned
+by its digest.
+
+**Starting a session.** The settings are made for one policy, home and workspace. After a change to one
+of them they have to be made again, in a new directory.
+
+```bash
+mkdir -p ~/.local/share && mkdir -m 700 ~/.local/share/taintlock-hooks-compose
+taintlock hook-config emit --vendor claude --compose-sandbox --config taintlock.yaml \
+  --vendor-bin "$(command -v claude)" --output-dir ~/.local/share/taintlock-hooks-compose
+taintlock wrap claude --sandbox-mode compose-bwrap --config taintlock.yaml \
+  --audit ~/.local/share/taintlock-audit.jsonl \
+  --require-hooks ~/.local/share/taintlock-hooks-compose/hook-manifest.json
+```
+
+| Policy key | Meaning, in compose mode only |
+| :--- | :--- |
+| `egress.shell_hosts` | hosts the shell door may tunnel to; none by default. A model host is an error. |
+| `sandbox.compose_read_paths` | more paths the box shows read-only, such as a toolchain outside `/usr`, `/etc` and `/opt` |
+
+**What the box shows.** `/usr`, `/etc`, `/opt`, the login paths of `oauth-compat`, the
+`compose_read_paths` and the pinned files, all read-only; the workspace and the session's `TMPDIR`,
+writable, and the only places where a write reaches the host. The home directory, `/tmp`, `/run` and
+`/var` are empty. The home directory, `/tmp` and `/dev` can be written too, but they are filesystems in
+memory that go away with the box. The environment holds a few terminal and language variables, what
+TaintLock sets, and nothing else. A policy or lock file that an MCP server behind `taintlock mcp-proxy`
+needs has to lie in one of the paths that the box shows.
+
+**What is checked before the command starts.** Any failure refuses the session, and the audit log then
+holds no session.
+
+* `bwrap` (0.8 or later, not setuid) and `socat` lie in `/usr/bin`, `/bin` or `/usr/local/bin` and only
+  root can change them. A directory above them that others can write to is a refusal, with or without the
+  sticky bit. `PATH` in the box leads to the same two files.
+* The session's temporary directory has at most 72 bytes in its name. The client's bridge sockets do not
+  fit otherwise. Set `TMPDIR` to a shorter private directory.
+* No other settings layer has a `sandbox` key, and none turns skill shell commands back on. This is
+  checked again every 200 ms.
+* A trial starts the very same box with a probe in place of the command. In 15 checks it shows that a
+  second bubblewrap works inside with namespaces of its own, that no route leads out, that the workspace
+  and `TMPDIR` can be written and that `/`, `/usr` and the workspace's `.claude` cannot, that the home and
+  the denied paths are hidden, that each door answers, and that the client reports a strict sandbox.
+* The hook self-test runs each handler through the box.
+
+**The client's placeholders.** During a shell call Claude Code's sandbox keeps empty read-only files such
+as `.bashrc` and `.git/config` in the workspace. If it is killed, they stay. Their look does not say who
+made them, so TaintLock goes by what was there before, and after a kill by which files it had seen:
+
+* Before the command starts it looks at each of the 13 names. Only a name that is certainly free, not one
+  that cannot be looked at, counts as free. These names are kept in memory.
+* While the session runs it looks at the free names about every 15 ms. A file that looks like a
+  placeholder is recorded with its device, inode, change time and modification time. The record is written
+  only when there is something new, always as a whole, to a file of mode `0600` in
+  `~/.local/state/taintlock/compose-stubs`, named after the SHA-256 of the workspace path. The command
+  cannot write there. A session does not start if it cannot write a first record or if the workspace
+  holds that directory.
+* At the end, also at an early one, it removes the files under its free names that still look like
+  placeholders, and then the record.
+* A killed session leaves the record. The next session in the same directory removes, at its own end, a
+  file that was there when it started only if the file still looks like a placeholder and all the recorded
+  values match. That a name was free before the kill is no reason to remove what has it now. Any other
+  lookalike stays, and `stubs_left` names it. A record of names alone, as an earlier version wrote it,
+  removes nothing.
+* Sessions that run in one workspace at the same time share a lock beside the record, and take turns at
+  writing the record with a second one. A session that ends while another one runs removes nothing. It
+  records what it saw and names it in `stubs_left`. The last one to end removes that too. If that one is
+  killed, the cleanup waits for the next session that ends with no other one running.
+* A kill that comes before a new placeholder is recorded leaves a file that no record covers. It stays and
+  is named.
+
+**The shell rule.** What the same rule means in both modes:
+
+| `shell_network_write` | Default mode with hooks | Compose mode |
+| :--- | :--- | :--- |
+| `prompt` | The shell runs and is marked. Nothing asks about what it sends, or the shims ask about three programs. | The shell runs and is marked. Its only network route is the shell door. Every tunnel asks the operator, or is refused with `--non-interactive deny`. |
+| `deny` | Every shell call is refused before it runs. | The shell runs and is marked. Every tunnel is refused: an offline shell. |
+
+A hold is refused at the shell door and not kept, because the door sees a tunnel and not a command. In
+either case the hooks refuse a call with `dangerouslyDisableSandbox` and every shell command in the text
+of a skill. A call that reports that it ran outside the sandbox ends the session.
+
+**The log.** Default sessions keep their records. A compose session adds:
+
+| Record | Added |
+| :--- | :--- |
+| `session_start` | `enforcement_mode: compose_bwrap`, `shell_enforcement: compose_sandbox`, and `compose` with the path, digest and version of `bwrap` and `socat`, `box_ports`, `shell_hosts`, the numbers of `read_only_binds`, `masks`, `write_protected` and `unprotected_missing` paths, `tmpdir_bytes`, `project_dir_created`, the `trial` and the `vendor_settings` |
+| `hook_session_verified`, `hook_session_incomplete`, `hook_session_invalidated` | `enforcement_mode` |
+| `session_end` | `enforcement_mode`, and `compose` with `tunnels_allowed`, `tunnels_refused`, `socks_refused`, `stubs_removed` and `stubs_left` for the client's placeholder files (the number removed, and the names of those that remain or only look like one), and `project_dir_removed` |
+| `taint_sink_allowed`, `taint_sink_approved_once`, `taint_sink_denied` | the decision about one tunnel, on surface `shell` with `door: shell` |
+| `shell_egress_denied`, `shell_tunnel_open`, `shell_tunnel_failed` | one tunnel request of the shell, by host, port and method only |
+| `shell_socks_refused`, `shell_socks_refused_more` | a SOCKS connection, by version only; after 256 of them one last record |
+| `hook_unsandboxed_shell` | a shell call that reported it ran outside the sandbox, which ends the session |
+
+`replay` compares the tunnels of such a session. Its shell calls themselves are not up for a decision.
 
 ## Local harnesses
 

@@ -21,6 +21,17 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
 * **Decision replay.** The export format may change. It compares decision policy only.
 * **Pending workflow.** Simulated: approving never performs the action. Shell commands only.
 * **`resource_rules`.** They need an MCP server that reports origins.
+* **Vendor hooks.** Tested with synthetic events, and offline with one build of each client and a
+  scripted model, not with a live model. Claude Code was given its hooks with `--settings`. For Codex
+  only the adapter was tested, with hooks in a user file trusted by hash. `--require-hooks codex`
+  needs a root-managed `/etc/codex/requirements.toml` and has not been tried with the real client.
+  Hooks mark reads. Gating `git`, `gh` and `ssh` needs `--enable-shims` or an MCP sink.
+* **Denying the shell.** `shell_network_write: deny` refuses every shell call and skill command that
+  Claude Code reports. Still open: a live session, skills that ship with the client, and Codex.
+* **A shell under a strict rule.** An opt-in [compose mode](ARCHITECTURE.md#compose-mode) for Linux
+  lets the agent keep an offline shell under `shell_network_write: deny`. It is experimental and was
+  tested offline on one Linux x86_64 host. Still open: a session driven by a live model, and macOS, which
+  is UNVERIFIED and refused.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 
@@ -41,6 +52,7 @@ disposable account, covering login, token renewal, reads, a hold and recovery fr
 
 * Write protection for the pending store, mock sink, policy and audit log.
 * Protecting workspace files such as `.env` and `.git/hooks` on Linux.
+* A rule for a vendor's web tools (`WebFetch`, `WebSearch`), which hooks mark but do not gate.
 * Better defaults for home-directory toolchains and Git configuration under Landlock.
 * Windows, which needs a separate confinement design.
 

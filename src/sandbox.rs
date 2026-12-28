@@ -19,6 +19,12 @@ pub struct SandboxSpec {
     pub deny_read: Vec<PathBuf>,
     pub deny_write: Vec<PathBuf>,
     pub allow_oauth_paths: Vec<PathBuf>,
+    /// Refuse to start the command unless the kernel enforces every requested right.
+    #[serde(default)]
+    pub strict: bool,
+    /// Single files outside the usual roots that the command may read and execute.
+    #[serde(default)]
+    pub extra_read_files: Vec<PathBuf>,
 }
 
 /// Concrete OS-level command wrapper ready to spawn under kernel confinement.
@@ -80,6 +86,8 @@ impl SandboxSpec {
             deny_read,
             deny_write,
             allow_oauth_paths,
+            strict: false,
+            extra_read_files: Vec::new(),
         })
     }
 }
@@ -127,7 +135,6 @@ pub(crate) fn take_launcher_warning(session_dir: &Path) -> Option<String> {
 /// Describe what a partially enforced ruleset is missing, from the Landlock ABI the kernel
 /// reported. TCP rules arrived with ABI v4 in Linux 6.7, so only an older ABI may be blamed on
 /// the kernel version.
-#[cfg(any(target_os = "linux", test))]
 fn partial_enforcement_warning(abi: i32) -> String {
     if abi < 4 {
         format!(
@@ -137,6 +144,33 @@ fn partial_enforcement_warning(abi: i32) -> String {
         format!(
             "taintlock warning: Landlock ABI v{abi} supports filesystem and TCP rules, but not every requested right was enforced; treat confinement as partial"
         )
+    }
+}
+
+/// What the kernel reported after a Landlock ruleset was applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockEnforcement {
+    Full,
+    /// Some requested rights are missing. The value is the Landlock ABI of the kernel.
+    Partial(i32),
+    Absent,
+}
+
+impl LandlockEnforcement {
+    /// Whether the command may start, with a warning to show if confinement is partial. Strict
+    /// mode accepts full enforcement only.
+    pub fn admit(self, strict: bool) -> Result<Option<String>> {
+        match self {
+            Self::Full => Ok(None),
+            Self::Partial(abi) if strict => Err(TaintLockError::Sandbox(format!(
+                "strict sandbox: Landlock enforcement is partial (ABI v{abi}); the command was not started"
+            ))),
+            Self::Partial(abi) => Ok(Some(partial_enforcement_warning(abi))),
+            Self::Absent => Err(TaintLockError::Sandbox(
+                "Landlock LSM is not supported or not enabled on this Linux kernel; failing closed"
+                    .to_string(),
+            )),
+        }
     }
 }
 
@@ -379,6 +413,17 @@ pub fn apply_landlock_and_exec(
         }
     }
 
+    for path in &spec.extra_read_files {
+        let fd = PathFd::new(path).map_err(|err| {
+            TaintLockError::Sandbox(format!("landlock read file open failed: {}", err))
+        })?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, read_access & file_access))
+            .map_err(|err| {
+                TaintLockError::Sandbox(format!("landlock read file rule failed: {}", err))
+            })?;
+    }
+
     // Request read access to configured paths in oauth-compat mode.
     for oauth_path in &spec.allow_oauth_paths {
         if oauth_path.exists() {
@@ -433,25 +478,19 @@ pub fn apply_landlock_and_exec(
         TaintLockError::Sandbox(format!("landlock restrict_self failed: {}", err))
     })?;
 
-    match status.ruleset {
-        RulesetStatus::FullyEnforced => {}
-        RulesetStatus::PartiallyEnforced => {
-            let abi = match status.landlock {
-                LandlockStatus::Available {
-                    effective_abi,
-                    kernel_abi,
-                } => kernel_abi.unwrap_or(effective_abi as i32),
-                _ => 0,
-            };
-            writeln!(warning_out, "{}", partial_enforcement_warning(abi))
-                .map_err(TaintLockError::io_no_path)?;
-        }
-        RulesetStatus::NotEnforced => {
-            return Err(TaintLockError::Sandbox(
-                "Landlock LSM is not supported or not enabled on this Linux kernel; failing closed"
-                    .to_string(),
-            ));
-        }
+    let enforcement = match status.ruleset {
+        RulesetStatus::FullyEnforced => LandlockEnforcement::Full,
+        RulesetStatus::PartiallyEnforced => LandlockEnforcement::Partial(match status.landlock {
+            LandlockStatus::Available {
+                effective_abi,
+                kernel_abi,
+            } => kernel_abi.unwrap_or(effective_abi as i32),
+            _ => 0,
+        }),
+        RulesetStatus::NotEnforced => LandlockEnforcement::Absent,
+    };
+    if let Some(warning) = enforcement.admit(spec.strict)? {
+        writeln!(warning_out, "{warning}").map_err(TaintLockError::io_no_path)?;
     }
 
     let err = std::process::Command::new(&cmd[0]).args(&cmd[1..]).exec();
@@ -483,7 +522,7 @@ pub(crate) fn checked_workspace(cfg: &Config, base_dir: &Path, home_dir: &Path) 
     Ok(workspace)
 }
 
-fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
+pub(crate) fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
     if raw == "~" {
         home_dir.to_path_buf()
     } else if let Some(rest) = raw.strip_prefix("~/") {
@@ -500,13 +539,14 @@ fn expand_path(raw: &str, relative_base: &Path, home_dir: &Path) -> PathBuf {
 
 /// Resolve symlinks (such as macOS `/var` -> `/private/var`) for both existing paths and
 /// not-yet-created descendants by canonicalizing the deepest existing ancestor.
+/// A relative path is seen from the current directory, also when it does not exist yet.
 pub fn resolve_canonical_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
 
     let mut pending_suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path.to_path_buf();
+    let mut cur = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
             pending_suffix.push(name.to_os_string());
@@ -526,7 +566,7 @@ pub fn resolve_canonical_path(path: &Path) -> PathBuf {
     normalize_lexical(&base)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

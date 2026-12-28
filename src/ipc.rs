@@ -1,28 +1,44 @@
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use zeroize::Zeroizing;
 
-use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, LockCutoff, OwaspTag};
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::{
+    refuse, HookAck, HookObserver, HookRefusal, HookReply, HookSessionStart, HookSinkReply,
+    HookSinkRequest, HookToolCall,
+};
 use crate::taint::{
-    constant_time_eq, mint_random_hex_token, ApprovalGate, SinkAction, SinkDecisionRecord,
-    SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
+    constant_time_eq, mint_random_hex_token, ApprovalGate, GateClosure, SinkAction,
+    SinkDecisionRecord, SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
 };
 
 /// Environment variable pointing confined MCP proxies and shell shims to the supervisor UDS.
 pub const IPC_SOCK_ENV: &str = "TAINTLOCK_IPC_SOCK";
 /// Environment variable holding the child-scoped IPC session token (cannot clear taint).
 pub const IPC_TOKEN_ENV: &str = "TAINTLOCK_IPC_TOKEN";
+/// Environment variable naming the supervisor session.
+pub const SESSION_ID_ENV: &str = "TAINTLOCK_SESSION_ID";
 
-const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+/// How long accepted connections may take to finish once the server stops accepting new ones.
+const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+/// Connections served at one time. Any other is closed unread, which every client takes as a
+/// refusal.
+pub const MAX_CONNECTIONS: usize = 64;
+/// How long a connection may take to send its request, and again to take its answer.
+pub const TRANSFER_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +69,18 @@ pub enum IpcOp {
         #[serde(default)]
         admin_nonce: Option<String>,
     },
+    /// A vendor session started with the hooks in place.
+    ObserveHookSessionStart(HookSessionStart),
+    /// A tool is about to run. Taint is raised and recorded before the answer.
+    ObserveHookRead(HookToolCall),
+    /// A shell command in the text of a skill is about to run. Handled like a read, except that
+    /// no event will say that it ended.
+    ObserveHookSkillShell(HookToolCall),
+    /// A tool finished. Never lowers taint.
+    ObserveHookPostTool(HookToolCall),
+    /// Something arrived at a receiver. Decides it and uses up the admitted call it belongs to,
+    /// in one step.
+    ConsumeHookAdmission(HookSinkRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +98,15 @@ pub struct IpcResponse {
     /// Present only with status `202` (held as a SIMULATED pending action).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_id: Option<String>,
+}
+
+/// What a connection is answered with. An accepted hook event has a shape of its own.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Answer {
+    Hook(HookReply),
+    HookSink(HookSinkReply),
+    Other(IpcResponse),
 }
 
 impl IpcResponse {
@@ -101,7 +138,8 @@ pub struct IpcHandle {
     socket_path: PathBuf,
     client_token: Zeroizing<String>,
     shutdown_tx: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: JoinHandle<usize>,
+    state: Arc<IpcState>,
 }
 
 impl IpcHandle {
@@ -127,11 +165,22 @@ impl IpcHandle {
         ]
     }
 
-    /// Request shutdown, await the listener task and attempt to unlink the socket.
-    pub async fn shutdown(self) {
+    /// Stop accepting connections, let the accepted ones finish for a bounded time, end the rest
+    /// and attempt to unlink the socket. While they finish, marks and tool completions still count,
+    /// and nothing new is admitted. Returns how many connections were ended now or cut off earlier:
+    /// what they were about to report is unknown. No record is written through this server
+    /// afterwards, and none that still waits for a locked audit log delays the end.
+    pub async fn shutdown(self) -> usize {
+        self.state.closing.store(true, Ordering::SeqCst);
+        self.state.cutoff.set(Some(Instant::now() + DRAIN_LIMIT));
         let _ = self.shutdown_tx.send(true);
-        let _ = self.task.await;
+        // If the listener itself failed, nothing is known about its connections either.
+        let ended = self.task.await.unwrap_or(1);
+        self.state.seal();
+        // The session's own last records get their usual time.
+        self.state.cutoff.set(None);
         let _ = fs::remove_file(&self.socket_path);
+        ended + self.state.cut_off.load(Ordering::SeqCst)
     }
 }
 
@@ -141,9 +190,56 @@ struct IpcState {
     approval_gate: Arc<dyn ApprovalGate>,
     audit: Option<Arc<Mutex<AuditLogger>>>,
     session_id: String,
+    /// Shutdown was requested: finish what was admitted, admit nothing new.
+    closing: AtomicBool,
+    /// Serializes non-hook state transitions against final sealing.
+    lifecycle: Mutex<bool>,
+    /// The session's record is final. Changed and read only under the lifecycle and audit locks.
+    sealed: AtomicBool,
+    /// Ends every wait for the lock of the audit log.
+    cutoff: LockCutoff,
+    /// Connections that were closed before they had sent a request or taken their answer.
+    cut_off: AtomicUsize,
 }
 
 impl IpcState {
+    fn hooks(&self) -> HookObserver<'_> {
+        HookObserver {
+            engine: &self.taint,
+            audit: self.audit.as_deref(),
+            session_id: &self.session_id,
+        }
+    }
+
+    /// Make both records final: the ledger of hook calls and the audit log. An event holds the
+    /// ledger or lifecycle lock from its first check to its last change, also while it waits for
+    /// the log. It is thus over before sealing completes, or finds the session sealed and changes
+    /// nothing.
+    fn seal(&self) {
+        self.taint.seal_hooks();
+        let mut sealed = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _held = self.audit.as_ref().map(|audit| audit.lock());
+        self.taint.seal_state();
+        *sealed = true;
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    fn enter_unsealed(&self) -> std::result::Result<std::sync::MutexGuard<'_, bool>, IpcResponse> {
+        let guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard || self.sealed.load(Ordering::SeqCst) {
+            return Err(IpcResponse::err(503, "the session has ended"));
+        }
+        Ok(guard)
+    }
+
+    /// Append a record. A failure closes every gate of the session at once, because its later
+    /// decisions could no longer be explained.
     fn record_audit(
         &self,
         surface: AuditSurface,
@@ -152,21 +248,30 @@ impl IpcState {
         decision: AuditDecision,
         details: serde_json::Value,
     ) -> Result<()> {
-        if let Some(audit) = &self.audit {
-            crate::audit::append_shared(
-                audit,
-                AuditEvent {
-                    session_id: self.session_id.clone(),
-                    surface,
-                    event_type: event_type.to_string(),
-                    owasp_tag,
-                    decision,
-                    details,
-                    timestamp: None,
-                },
-            )?;
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let event = AuditEvent {
+            session_id: self.session_id.clone(),
+            surface,
+            event_type: event_type.to_string(),
+            owasp_tag,
+            decision,
+            details,
+            timestamp: None,
+        };
+        let written = match audit.lock() {
+            // Work that outlived the drain. The session's outcome is already recorded.
+            Ok(_) if self.sealed.load(Ordering::SeqCst) => {
+                return Err(TaintLockError::Ipc("the session has ended".to_string()))
+            }
+            Ok(mut log) => log.append(event).map(|_| ()),
+            Err(_) => Err(TaintLockError::Ipc("audit lock poisoned".to_string())),
+        };
+        if written.is_err() {
+            self.taint.close_gates(GateClosure::AuditFailed);
         }
-        Ok(())
+        written
     }
 
     fn deny_response(
@@ -315,16 +420,31 @@ impl IpcServer {
         }
 
         let client_token = mint_random_hex_token(32)?;
+        let cutoff = match &audit {
+            Some(audit) => audit
+                .lock()
+                .map_err(|_| TaintLockError::Ipc("audit lock poisoned".to_string()))?
+                .cutoff(),
+            None => LockCutoff::default(),
+        };
         let state = Arc::new(IpcState {
             client_token: client_token.clone(),
             taint,
             approval_gate,
             audit,
             session_id: session_id.into(),
+            closing: AtomicBool::new(false),
+            lifecycle: Mutex::new(false),
+            sealed: AtomicBool::new(false),
+            cutoff,
+            cut_off: AtomicUsize::new(0),
         });
+        let shared = Arc::clone(&state);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -335,16 +455,28 @@ impl IpcServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _addr)) => {
+                                let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                                    state.cut_off.fetch_add(1, Ordering::SeqCst);
+                                    continue;
+                                };
                                 let conn_state = Arc::clone(&state);
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     let _ = handle_ipc_connection(stream, conn_state).await;
+                                    drop(place);
                                 });
                             }
                             Err(_) => break,
                         }
                     }
+                    Some(_) = connections.join_next() => {}
                 }
             }
+            drop(listener);
+            let finish = async { while connections.join_next().await.is_some() {} };
+            let _ = tokio::time::timeout(DRAIN_LIMIT, finish).await;
+            let unfinished = connections.len();
+            connections.shutdown().await;
+            unfinished
         });
 
         Ok(IpcHandle {
@@ -352,6 +484,7 @@ impl IpcServer {
             client_token,
             shutdown_tx,
             task,
+            state: shared,
         })
     }
 }
@@ -360,62 +493,131 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
     let (read_half, mut write_half) = stream.into_split();
     let mut limited = BufReader::new(read_half.take((MAX_IPC_LINE_BYTES + 1) as u64));
     let mut line = String::new();
-    let n = limited
-        .read_line(&mut line)
-        .await
-        .map_err(TaintLockError::io_no_path)?;
+    let n = in_time(&state, limited.read_line(&mut line)).await?;
     if n == 0 {
         return Ok(());
     }
 
     let response = if line.len() > MAX_IPC_LINE_BYTES {
-        IpcResponse::err(400, "IPC request line exceeded maximum size")
+        Answer::Other(IpcResponse::err(
+            400,
+            "IPC request line exceeded maximum size",
+        ))
     } else {
         match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => process_ipc_request(req, &state).await,
-            Err(err) => IpcResponse::err(400, format!("malformed IPC request: {}", err)),
+            Ok(req) => answer(req, &state).await,
+            Err(err) => Answer::Other(IpcResponse::err(
+                400,
+                format!("malformed IPC request: {}", err),
+            )),
         }
     };
 
     let mut encoded = serde_json::to_string(&response)
         .map_err(|err| TaintLockError::Ipc(format!("failed to encode IPC response: {}", err)))?;
     encoded.push('\n');
-    write_half
-        .write_all(encoded.as_bytes())
-        .await
-        .map_err(TaintLockError::io_no_path)?;
-    write_half
-        .flush()
-        .await
-        .map_err(TaintLockError::io_no_path)?;
-    Ok(())
+    in_time(&state, write_half.write_all(encoded.as_bytes())).await?;
+    in_time(&state, write_half.flush()).await
 }
 
-async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcResponse {
+/// One transfer of a connection. A peer that stalls it is cut off, and that is counted.
+async fn in_time<T>(
+    state: &IpcState,
+    transfer: impl Future<Output = std::io::Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(TRANSFER_LIMIT, transfer).await {
+        Ok(done) => done.map_err(TaintLockError::io_no_path),
+        Err(_) => {
+            state.cut_off.fetch_add(1, Ordering::SeqCst);
+            Err(TaintLockError::Ipc("an IPC peer stalled".to_string()))
+        }
+    }
+}
+
+/// Authenticate a request and hand it to the part that answers its kind.
+async fn answer(req: IpcRequest, state: &Arc<IpcState>) -> Answer {
     if req.token.is_empty()
         || !constant_time_eq(req.token.as_bytes(), state.client_token.as_bytes())
     {
-        if state
-            .record_audit(
-                AuditSurface::Supervisor,
-                "ipc_auth_denied",
-                OwaspTag::Asi01,
-                AuditDecision::Deny,
-                json!({"reason": "invalid or missing IPC session token"}),
-            )
-            .is_err()
-        {
-            return IpcResponse::err(503, "audit unavailable");
-        }
-        return IpcResponse::err(403, "invalid or missing IPC session token");
+        let audited = state.record_audit(
+            AuditSurface::Supervisor,
+            "ipc_auth_denied",
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            json!({"reason": "invalid or missing IPC session token"}),
+        );
+        return Answer::Other(match audited {
+            Ok(()) => IpcResponse::err(403, "invalid or missing IPC session token"),
+            Err(_) => IpcResponse::err(503, "audit unavailable"),
+        });
     }
-
+    let admits = !matches!(
+        req.op,
+        IpcOp::Status
+            | IpcOp::MarkUntrusted { .. }
+            | IpcOp::MarkSensitive { .. }
+            | IpcOp::ObserveHookPostTool(_)
+    );
+    if admits && state.closing.load(Ordering::SeqCst) {
+        const CLOSING: &str = "supervisor is shutting down";
+        return match &req.op {
+            IpcOp::ConsumeHookAdmission(ask) => refused_delivery(state, ask, 503, CLOSING),
+            _ => Answer::Other(IpcResponse::err(503, CLOSING)),
+        };
+    }
     match req.op {
+        IpcOp::ObserveHookSessionStart(start) => {
+            observe_hook(state, move |hooks| hooks.session_start(&start)).await
+        }
+        IpcOp::ObserveHookRead(call) => {
+            observe_hook(state, move |hooks| hooks.pre_tool(&call)).await
+        }
+        IpcOp::ObserveHookSkillShell(call) => {
+            observe_hook(state, move |hooks| hooks.pre_skill_shell(&call)).await
+        }
+        IpcOp::ObserveHookPostTool(call) => {
+            observe_hook(state, move |hooks| hooks.post_tool(&call)).await
+        }
+        IpcOp::ConsumeHookAdmission(ask) => {
+            let worker = (Arc::clone(state), ask.clone());
+            let decided = tokio::task::spawn_blocking(move || {
+                let (state, ask) = worker;
+                state.hooks().consume_admission(&ask)
+            });
+            match decided.await {
+                Ok(reply) => Answer::HookSink(reply),
+                Err(_) => refused_delivery(state, &ask, 500, "internal hook worker failure"),
+            }
+        }
+        op => Answer::Other(process_ipc_op(op, state).await),
+    }
+}
+
+fn refused_delivery(
+    state: &IpcState,
+    ask: &HookSinkRequest,
+    status: u16,
+    reason: &'static str,
+) -> Answer {
+    let revision = state.taint.revision();
+    Answer::HookSink(HookSinkReply::new(
+        ask,
+        revision,
+        Some(refuse(status, reason)),
+    ))
+}
+
+async fn process_ipc_op(op: IpcOp, state: &Arc<IpcState>) -> IpcResponse {
+    match op {
         IpcOp::Status => IpcResponse::ok_snapshot(state.taint.snapshot()),
         IpcOp::MarkUntrusted { surface, source } => {
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let state_seq = state.taint.mark_untrusted_read(surface, source.clone());
             if state
                 .record_audit(
@@ -435,6 +637,10 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let state_seq = state.taint.mark_sensitive_read(surface, source.clone());
             if state
                 .record_audit(
@@ -451,6 +657,9 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
         IpcOp::CheckSink { action, argv } => {
+            if state.sealed.load(Ordering::SeqCst) {
+                return IpcResponse::err(503, "the session has ended");
+            }
             let taint = Arc::clone(&state.taint);
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
@@ -539,7 +748,16 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                 }
             }
         }
+        IpcOp::ObserveHookSessionStart(_)
+        | IpcOp::ObserveHookRead(_)
+        | IpcOp::ObserveHookSkillShell(_)
+        | IpcOp::ObserveHookPostTool(_)
+        | IpcOp::ConsumeHookAdmission(_) => IpcResponse::err(500, "hook event was not dispatched"),
         IpcOp::ClearTaint { admin_nonce } => {
+            let _guard = match state.enter_unsealed() {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
                 Ok(state_seq) => {
@@ -574,6 +792,20 @@ async fn process_ipc_request(req: IpcRequest, state: &Arc<IpcState>) -> IpcRespo
                 }
             }
         }
+    }
+}
+
+/// Handle a hook event off the async workers, because its records are synced to disk.
+async fn observe_hook(
+    state: &Arc<IpcState>,
+    handle: impl FnOnce(HookObserver<'_>) -> std::result::Result<HookAck, HookRefusal> + Send + 'static,
+) -> Answer {
+    let state = Arc::clone(state);
+    let handled = tokio::task::spawn_blocking(move || handle(state.hooks()));
+    match handled.await {
+        Ok(Ok(hook)) => Answer::Hook(HookReply { status: 200, hook }),
+        Ok(Err(refusal)) => Answer::Other(IpcResponse::err(refusal.status, refusal.reason)),
+        Err(_) => Answer::Other(IpcResponse::err(500, "internal hook worker failure")),
     }
 }
 
@@ -683,40 +915,228 @@ mod audit_tests {
     use crate::config::{AuthMode, Config};
     use crate::taint::{NonInteractiveDenyGate, SinkKind};
 
-    #[tokio::test]
-    async fn missing_log_denies_clean_sink() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit");
+    fn state(dir: &Path) -> Arc<IpcState> {
         let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
-        let state = Arc::new(IpcState {
+        let log = AuditLogger::open(dir.join("audit")).unwrap();
+        let cutoff = log.cutoff();
+        Arc::new(IpcState {
             client_token: Zeroizing::new("fixture".into()),
             taint: Arc::new(TaintEngine::new(&cfg).unwrap()),
             approval_gate: Arc::new(NonInteractiveDenyGate),
-            audit: Some(Arc::new(Mutex::new(AuditLogger::open(&path).unwrap()))),
+            audit: Some(Arc::new(Mutex::new(log))),
             session_id: "fixture".into(),
-        });
-        let req = IpcRequest {
-            token: "fixture".into(),
-            op: IpcOp::CheckSink {
-                action: SinkAction {
-                    surface: AuditSurface::Shell,
-                    kind: SinkKind::ShellNetworkWrite,
-                    target: "fixture.invalid".into(),
-                    method: "fixture".into(),
-                    path: "/".into(),
-                    summary: "fixture".into(),
-                    payload_sha256: None,
-                },
-                argv: None,
+            closing: AtomicBool::new(false),
+            lifecycle: Mutex::new(false),
+            sealed: AtomicBool::new(false),
+            cutoff,
+            cut_off: AtomicUsize::new(0),
+        })
+    }
+
+    async fn ask(state: &Arc<IpcState>, token: &str, op: IpcOp) -> IpcResponse {
+        let token = token.to_string();
+        match answer(IpcRequest { token, op }, state).await {
+            Answer::Other(response) => response,
+            other => panic!("not a plain request: {other:?}"),
+        }
+    }
+
+    fn push() -> IpcOp {
+        IpcOp::CheckSink {
+            action: SinkAction {
+                surface: AuditSurface::Shell,
+                kind: SinkKind::ShellNetworkWrite,
+                target: "fixture.invalid".into(),
+                method: "fixture".into(),
+                path: "/".into(),
+                summary: "fixture".into(),
+                payload_sha256: None,
             },
-        };
-        assert_eq!(
-            process_ipc_request(req.clone(), &state).await.allowed,
-            Some(true)
-        );
-        fs::remove_file(path).unwrap();
-        let denied = process_ipc_request(req, &state).await;
+            argv: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_log_denies_clean_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        assert_eq!(ask(&state, "fixture", push()).await.allowed, Some(true));
+        fs::remove_file(dir.path().join("audit")).unwrap();
+        let denied = ask(&state, "fixture", push()).await;
         assert_eq!(denied.status, 503);
         assert_eq!(denied.allowed, Some(false));
+    }
+
+    #[tokio::test]
+    async fn any_failed_record_closes_the_gates_at_once() {
+        let mark = |surface| IpcOp::MarkUntrusted {
+            surface,
+            source: "fixture".into(),
+        };
+        for (token, op) in [
+            ("wrong", IpcOp::Status),
+            ("fixture", mark(AuditSurface::Mcp)),
+            (
+                "fixture",
+                IpcOp::MarkSensitive {
+                    surface: AuditSurface::Mcp,
+                    source: "fixture".into(),
+                },
+            ),
+            ("fixture", push()),
+            ("fixture", IpcOp::ClearTaint { admin_nonce: None }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = state(dir.path());
+            fs::remove_file(dir.path().join("audit")).unwrap();
+            assert_eq!(ask(&state, token, op.clone()).await.status, 503, "{op:?}");
+            assert_eq!(
+                state.taint.gate_closure(),
+                Some(GateClosure::AuditFailed),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closing_server_records_marks_and_admits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        state.closing.store(true, Ordering::SeqCst);
+        assert_eq!(ask(&state, "fixture", push()).await.status, 503);
+        let IpcOp::CheckSink { action, .. } = push() else {
+            unreachable!()
+        };
+        let delivery = HookSinkRequest {
+            request_id: "0123456789abcdef0123456789abcdef".into(),
+            session_id: "fixture".into(),
+            event_ref: "hook_0123456789abcdef".into(),
+            expected_revision: 0,
+            action,
+            body_digest: "00".repeat(32),
+        };
+        let request = IpcRequest {
+            token: "fixture".into(),
+            op: IpcOp::ConsumeHookAdmission(delivery.clone()),
+        };
+        let Answer::HookSink(refused) = answer(request, &state).await else {
+            panic!("a delivery is answered in its own shape");
+        };
+        assert_eq!((refused.status, refused.hook_sink.allow), (503, false));
+        assert_eq!(refused.hook_sink.request_id, delivery.request_id);
+        let mark = IpcOp::MarkUntrusted {
+            surface: AuditSurface::Mcp,
+            source: "fixture".into(),
+        };
+        assert_eq!(ask(&state, "fixture", mark.clone()).await.status, 200);
+
+        state.seal();
+        let log = fs::read(dir.path().join("audit")).unwrap();
+        let before_rev = state.taint.revision();
+        let before = state.taint.snapshot();
+        let sensitive = IpcOp::MarkSensitive {
+            surface: AuditSurface::Mcp,
+            source: "secret-fixture".into(),
+        };
+        assert_eq!(ask(&state, "fixture", mark).await.status, 503);
+        assert_eq!(ask(&state, "fixture", sensitive).await.status, 503);
+        assert_eq!(fs::read(dir.path().join("audit")).unwrap(), log);
+        assert_eq!(state.taint.revision(), before_rev);
+        assert_eq!(state.taint.snapshot().sources, before.sources);
+        assert_eq!(state.taint.gate_closure(), None, "nothing failed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_approval_that_finishes_after_shutdown_cannot_mutate_sealed_state() {
+        use crate::taint::{ApprovalDecision, ApprovalGate, TaintSnapshot};
+        use std::sync::mpsc;
+
+        struct BlockingClearGate {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+            finished: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl ApprovalGate for BlockingClearGate {
+            fn request_approval(
+                &self,
+                _action: &SinkAction,
+                _action_sha256: &str,
+                _snapshot: &TaintSnapshot,
+            ) -> ApprovalDecision {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8));
+                if let Some(tx) = self.finished.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                ApprovalDecision::ClearTaintAndAllow
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let sock_path = dir.path().join("ipc.sock");
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
+        let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path).unwrap()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let gate: Arc<dyn ApprovalGate> = Arc::new(BlockingClearGate {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+            finished: Mutex::new(Some(finished_tx)),
+        });
+
+        let handle = IpcServer::start(
+            &sock_path,
+            Arc::clone(&taint),
+            gate,
+            Some(Arc::clone(&audit)),
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let client = IpcClient::new(sock_path.clone(), handle.client_token());
+        let marked = client
+            .send(IpcOp::MarkUntrusted {
+                surface: AuditSurface::Mcp,
+                source: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(marked.status, 200);
+
+        let pending_client = IpcClient::new(sock_path, handle.client_token());
+        let client_task = tokio::spawn(async move { pending_client.send(push()).await });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("approval callback should start");
+
+        let cut_off = handle.shutdown().await;
+        assert_eq!(cut_off, 1);
+        let rev_after_seal = taint.revision();
+        let snap_after_seal = taint.snapshot();
+        let closure_after_seal = taint.gate_closure();
+        let log_after_seal = fs::read(&audit_path).unwrap();
+
+        let _ = release_tx.send(());
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocking callback should finish");
+        // Let the detached blocking closure complete enforce_sink_recorded after returning.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = client_task.await;
+
+        assert_eq!(taint.revision(), rev_after_seal);
+        assert_eq!(taint.snapshot(), snap_after_seal);
+        assert_eq!(taint.gate_closure(), closure_after_seal);
+        assert_eq!(fs::read(&audit_path).unwrap(), log_after_seal);
     }
 }

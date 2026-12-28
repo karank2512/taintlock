@@ -7,12 +7,17 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::audit::{explain_audit_entry, verify_audit_log, AuditLogger};
-use crate::config::{AuthMode, Config};
+use crate::audit::{absolute, explain_audit_entry, verify_audit_log, AuditLogger};
+use crate::boxinit;
+use crate::compose::{self, ComposeRender};
+use crate::config::{AuthMode, Config, SandboxMode};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
 };
 use crate::error::{Result, TaintLockError};
+use crate::hook_adapter::{self, HookAdapterArgs};
+use crate::hook_guard::{self, HookGuard, HookGuardOptions, HookLaunch, HookManifest};
+use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
 use crate::lockfile::Lockfile;
@@ -25,7 +30,7 @@ use crate::pending::{
     SIMULATED_LABEL,
 };
 use crate::preflight::{auth_warning, report_host, require_host_prerequisite};
-use crate::ptywrap::{run_supervised, SupervisorRunOptions};
+use crate::ptywrap::{run_supervised, ShellEnforcement, SupervisorRunOptions};
 use crate::replay::{handle_replay, ReplayArgs};
 use crate::reposcan::scan_repository;
 use crate::sandbox::{apply_landlock_and_exec, checked_workspace};
@@ -59,6 +64,11 @@ pub enum Commands {
     Wrap(WrapArgs),
     /// Wrap or roll back an MCP config JSON file so servers run through taintlock mcp-proxy.
     McpWrap(McpWrapArgs),
+    /// Report one vendor hook event to the supervisor. Run by the vendor CLI, not by hand.
+    /// Exits 0 with no output if the event was recorded, and 2 with a reason if it was not.
+    HookAdapter(HookAdapterArgs),
+    /// Generate or check the pinned hook configuration used by `run --require-hooks`.
+    HookConfig(HookConfigArgs),
     /// Wrap an MCP stdio server with SHA-256 tools/list pinning and shared taint tracking.
     McpProxy(McpProxyArgs),
     /// Generate a strict starter taintlock.yaml policy file.
@@ -89,6 +99,12 @@ pub enum Commands {
     /// Internal Linux Landlock self-confinement helper invoked by `taintlock run`.
     #[command(name = "__landlock-exec", hide = true)]
     LandlockExec(LandlockExecArgs),
+    /// Internal forwarder inside the namespace box of compose mode.
+    #[command(name = "__box-init", hide = true)]
+    BoxInit(BoxInitArgs),
+    /// Internal probe that takes the command's place in the trial of compose mode.
+    #[command(name = "__box-probe", hide = true)]
+    BoxProbe(BoxProbeArgs),
     /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
     #[command(name = "__shim", hide = true)]
     Shim(ShimArgs),
@@ -165,9 +181,55 @@ pub struct RunArgs {
     #[arg(long)]
     pub job_key: Option<String>,
 
+    /// Refuse to start unless the kernel enforces every requested confinement right (Linux).
+    /// Always on with --require-hooks.
+    #[arg(long, default_value_t = false)]
+    pub strict_sandbox: bool,
+
+    /// How the command is confined. Without this option the policy's `sandbox.mode` decides.
+    #[arg(long, value_enum)]
+    pub sandbox_mode: Option<SandboxModeArg>,
+
+    /// Require this vendor's hooks. Checks the files named in --hook-manifest before the command
+    /// starts and refuses every sink until the vendor's session start hook reports.
+    #[arg(long, value_enum, requires = "hook_manifest")]
+    pub require_hooks: Option<HookVendor>,
+
+    /// Manifest written by `taintlock hook-config emit`. Must be outside the workspace.
+    #[arg(long, requires = "require_hooks")]
+    pub hook_manifest: Option<PathBuf>,
+
+    /// Milliseconds to wait for the session start hook before the session is stopped.
+    #[arg(long, requires = "require_hooks", default_value_t = 30_000,
+          value_parser = clap::value_parser!(u64).range(100..=600_000))]
+    pub hook_start_timeout_ms: u64,
+
+    /// With --require-hooks, start a command that is not the vendor binary pinned in the manifest.
+    /// The hook checks stay the same, but the session is recorded as ineligible for qualification.
+    #[arg(long, requires = "require_hooks", default_value_t = false)]
+    pub hook_arbitrary_command: bool,
+
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxModeArg {
+    /// Seatbelt on macOS, Landlock on Linux.
+    Default,
+    /// Experimental, Linux only: a bubblewrap namespace box, with Claude Code's own sandbox inside
+    /// it for shell commands.
+    ComposeBwrap,
+}
+
+impl From<SandboxModeArg> for SandboxMode {
+    fn from(mode: SandboxModeArg) -> Self {
+        match mode {
+            SandboxModeArg::Default => Self::Default,
+            SandboxModeArg::ComposeBwrap => Self::ComposeBwrap,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -192,6 +254,18 @@ pub struct WrapArgs {
     #[arg(long, default_value_t = false)]
     pub enable_shims: bool,
 
+    /// Refuse to start unless the kernel enforces every requested confinement right (Linux).
+    #[arg(long, default_value_t = false)]
+    pub strict_sandbox: bool,
+
+    /// How the agent is confined. Without this option the policy's `sandbox.mode` decides.
+    #[arg(long, value_enum)]
+    pub sandbox_mode: Option<SandboxModeArg>,
+
+    /// Require the agent's hooks, pinned by this manifest from `taintlock hook-config emit`.
+    #[arg(long)]
+    pub require_hooks: Option<PathBuf>,
+
     /// Validate policy and print the supervised launch plan without executing the agent binary.
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
@@ -199,6 +273,55 @@ pub struct WrapArgs {
     /// Extra arguments forwarded to the coding agent.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HookConfigArgs {
+    #[command(subcommand)]
+    pub action: HookConfigSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookConfigSubcommand {
+    /// Write a hook configuration and its manifest as new read-only files. Changes no vendor
+    /// settings: pass the Claude file with --settings, and have an administrator install the
+    /// Codex file.
+    Emit {
+        #[arg(long, value_enum)]
+        vendor: HookVendor,
+        /// Existing directory outside the workspace.
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Installed taintlock binary the hooks will run (defaults to this executable).
+        #[arg(long)]
+        taintlock_bin: Option<PathBuf>,
+        /// Absolute path the configuration will be installed at, if not --output-dir.
+        #[arg(long)]
+        install_path: Option<PathBuf>,
+        /// Vendor CLI to pin by path and digest. `run --require-hooks` starts no other program
+        /// unless --hook-arbitrary-command is given.
+        #[arg(long)]
+        vendor_bin: Option<PathBuf>,
+        /// Also turn off shell commands in the text of skills. Claude Code only, and meant for a
+        /// policy with `shell_network_write: deny`.
+        #[arg(long)]
+        deny_shell: bool,
+        /// Also turn Claude Code's own shell sandbox on and strict, for a session with
+        /// `--sandbox-mode compose-bwrap` under the policy named by --config.
+        #[arg(long, requires_all = ["config", "vendor_bin"])]
+        compose_sandbox: bool,
+        /// Policy whose denied paths go into the settings. Emit again after changing it.
+        #[arg(short, long, requires = "compose_sandbox")]
+        config: Option<PathBuf>,
+    },
+    /// Check the files named in a manifest and the settings around a workspace.
+    Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Project directory the vendor will run in.
+        #[arg(long)]
+        workspace: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -237,6 +360,28 @@ pub struct ReadFileArgs {
     /// Optional override path for the hash-chained JSONL audit log.
     #[arg(long)]
     pub audit: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct BoxInitArgs {
+    /// Path to the specification written by the supervisor.
+    #[arg(long)]
+    pub spec: PathBuf,
+
+    /// Command to start once the ports of the box are bound.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BoxProbeArgs {
+    /// Path to the specification written by the supervisor.
+    #[arg(long, required_unless_present = "inner")]
+    pub spec: Option<PathBuf>,
+
+    /// Report from the nested box instead.
+    #[arg(long, conflicts_with = "spec")]
+    pub inner: bool,
 }
 
 #[derive(Debug, Args)]
@@ -532,6 +677,9 @@ pub struct ValidateArgs {
 }
 
 pub fn run_from_env() -> Result<u8> {
+    if let Some(code) = hook_adapter::intercept(env::args_os()) {
+        return Ok(code);
+    }
     if let Some(result) = run_demo_receiver() {
         return result;
     }
@@ -543,11 +691,13 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Run(args) => handle_run(args),
         Commands::Doctor(args) => {
-            let auth_mode = validate_preflight_policy(&args.config)?;
-            print_preflight(auth_mode)?;
+            let cfg = validate_preflight_policy(&args.config)?;
+            print_preflight(cfg.profile.auth_mode)?;
             Ok(0)
         }
         Commands::Wrap(args) => handle_wrap(args),
+        Commands::HookAdapter(args) => Ok(hook_adapter::run(&args)),
+        Commands::HookConfig(args) => handle_hook_config(args).map(|()| 0),
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
         Commands::McpProxy(args) => handle_mcp_proxy(args).map(|()| 0),
         Commands::Init(args) => handle_init(args).map(|()| 0),
@@ -562,6 +712,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             apply_landlock_and_exec(&args.spec, &args.command, args.warning_file.as_deref())
                 .map(|()| 0)
         }
+        Commands::BoxInit(args) => boxinit::run_init(&args.spec, &args.command),
+        Commands::BoxProbe(args) => match args.spec {
+            Some(spec) => boxinit::run_probe(&spec),
+            None => boxinit::run_inner_probe(),
+        },
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
         Commands::Demo(args) => handle_demo(args),
         Commands::DemoMcpServer => run_demo_mcp_server(),
@@ -575,7 +730,7 @@ fn config_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn validate_preflight_policy(path: &Path) -> Result<AuthMode> {
+fn validate_preflight_policy(path: &Path) -> Result<Config> {
     let cfg = Config::from_file(path).map_err(|_| {
         TaintLockError::CliUsage(
             "could not read or validate the policy; inspect it locally for details".to_string(),
@@ -585,7 +740,7 @@ fn validate_preflight_policy(path: &Path) -> Result<AuthMode> {
         .map(PathBuf::from)
         .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
     checked_workspace(&cfg, config_parent(path), &home)?;
-    Ok(cfg.profile.auth_mode)
+    Ok(cfg)
 }
 
 fn print_preflight(auth_mode: AuthMode) -> Result<()> {
@@ -598,8 +753,16 @@ fn print_preflight(auth_mode: AuthMode) -> Result<()> {
     outcome
 }
 
-fn handle_run(args: RunArgs) -> Result<u8> {
+fn handle_run(mut args: RunArgs) -> Result<u8> {
+    // Fixed once, so that every later check and the log itself mean the same file.
+    args.audit = args.audit.as_deref().map(absolute).transpose()?;
     let cfg = Config::from_file(&args.config)?;
+    let compose = compose::requested(args.sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
+    if compose.is_none() {
+        if let Some(notice) = compose::unused_keys_notice(&cfg) {
+            eprintln!("{notice}");
+        }
+    }
     require_host_prerequisite()?;
     let config_dir = config_parent(&args.config).to_path_buf();
 
@@ -641,6 +804,7 @@ fn handle_run(args: RunArgs) -> Result<u8> {
                     config_dir.join(p)
                 }
             });
+            let audit_path = absolute(&audit_path)?;
             // The session-start workspace manifest is taken here, before the child spawns.
             // The session temporary root is created under the process temp dir.
             Arc::new(PendingHoldGate::new(
@@ -658,6 +822,19 @@ fn handle_run(args: RunArgs) -> Result<u8> {
         }
     };
 
+    let hook_guard = args
+        .require_hooks
+        .zip(args.hook_manifest)
+        .map(|(vendor, manifest)| HookGuardOptions {
+            start_timeout: Duration::from_millis(args.hook_start_timeout_ms),
+            launch: if args.hook_arbitrary_command {
+                HookLaunch::ArbitraryCommand
+            } else {
+                HookLaunch::PinnedVendor
+            },
+            ..HookGuardOptions::new(vendor, manifest)
+        });
+
     let options = SupervisorRunOptions {
         config_dir,
         command: args.command,
@@ -669,6 +846,9 @@ fn handle_run(args: RunArgs) -> Result<u8> {
         enable_shims: args.enable_shims,
         taintlock_bin_override: None,
         upstream_extra_roots: Vec::new(),
+        strict_sandbox: args.strict_sandbox,
+        hook_guard,
+        compose,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -696,18 +876,50 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         ));
     }
 
+    let mut command = build_agent_command(target, &args.extra_args);
+    let vendor = match args.agent {
+        WrapAgentArg::Claude => HookVendor::Claude,
+        WrapAgentArg::Codex => HookVendor::Codex,
+    };
+    let guard = match args.require_hooks.clone() {
+        Some(path) => Some(plan_hook_guard(&args.config, vendor, path, &mut command)?),
+        None => None,
+    };
+
     if args.dry_run {
-        let auth_mode = validate_preflight_policy(&args.config)?;
+        let cfg = validate_preflight_policy(&args.config)?;
+        let shell_policy = cfg.taint.on_untrusted_read.shell_network_write;
+        let compose = compose::requested(args.sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
+        let enforcement = ShellEnforcement::for_mode(
+            compose.is_some(),
+            shell_policy,
+            guard.as_ref().map(|guard| (vendor, guard.launch())),
+            args.enable_shims,
+        )?;
+        enforcement.check_configuration(guard.as_ref())?;
+        if compose.is_some() {
+            if let Some(guard) = &guard {
+                guard.check_compose(&cfg, config_parent(&args.config))?;
+            }
+        }
+        if let Some(notice) = enforcement.notice(shell_policy) {
+            eprintln!("{notice}");
+        }
         println!(
             "wrap dry-run: agent={} shims={}",
             target.binary_name(),
             args.enable_shims
         );
-        print_preflight(auth_mode)?;
+        if compose.is_some() {
+            println!("sandbox_mode=compose_bwrap: bubblewrap trial not run");
+        }
+        if guard.is_some() {
+            println!("hooks: pinned files and settings layers match; hook delivery not checked");
+        }
+        print_preflight(cfg.profile.auth_mode)?;
         return Ok(0);
     }
 
-    let command = build_agent_command(target, &args.extra_args);
     handle_run(RunArgs {
         config: args.config,
         non_interactive: args.non_interactive,
@@ -718,8 +930,121 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         mock_sink_dir: None,
         pending_ttl_ms: None,
         job_key: None,
+        strict_sandbox: args.strict_sandbox,
+        sandbox_mode: args.sandbox_mode,
+        require_hooks: guard.is_some().then_some(vendor),
+        hook_manifest: args.require_hooks,
+        hook_start_timeout_ms: 30_000,
+        hook_arbitrary_command: false,
         command,
     })
+}
+
+/// Add the pinned settings to a Claude command if they are not administrator configuration, then
+/// make the checks `run` will repeat.
+fn plan_hook_guard(
+    config: &Path,
+    vendor: HookVendor,
+    manifest_path: PathBuf,
+    command: &mut Vec<String>,
+) -> Result<HookGuard> {
+    let cfg = Config::from_file(config)?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    let workspace = checked_workspace(&cfg, config_parent(config), &home)?;
+    let options = HookGuardOptions::new(vendor, manifest_path);
+    let pinned = HookManifest::load(&options.manifest_path, &workspace)?.config_path;
+    if vendor == HookVendor::Claude
+        && pinned != hook_guard::managed_config_path(vendor, &options.managed_root)
+    {
+        command.splice(
+            1..1,
+            [
+                "--settings".to_string(),
+                pinned.to_string_lossy().into_owned(),
+            ],
+        );
+    }
+    HookGuard::preflight(options, command, &workspace, &home)
+}
+
+fn handle_hook_config(args: HookConfigArgs) -> Result<()> {
+    match args.action {
+        HookConfigSubcommand::Emit {
+            vendor,
+            output_dir,
+            taintlock_bin,
+            install_path,
+            vendor_bin,
+            deny_shell,
+            compose_sandbox: _,
+            config,
+        } => {
+            let bin = match taintlock_bin {
+                Some(path) => path,
+                None => env::current_exe().map_err(TaintLockError::io_no_path)?,
+            };
+            let render = config
+                .map(|config| compose_render(&config, &output_dir))
+                .transpose()?;
+            let (manifest_path, manifest) = hook_guard::emit(
+                vendor,
+                &bin,
+                &output_dir,
+                install_path.as_deref(),
+                vendor_bin.as_deref(),
+                deny_shell,
+                render.as_ref(),
+            )?;
+            println!(
+                "wrote {} hook configuration for {}\nconfig_sha256: {}\nmanifest: {}",
+                vendor.as_str(),
+                manifest.config_path.display(),
+                manifest.config_sha256,
+                manifest_path.display()
+            );
+            match manifest.vendor_bin {
+                Some(pinned) => println!("vendor binary: {}", pinned.path.display()),
+                None => println!("vendor binary: not pinned; `run --require-hooks` will refuse it"),
+            }
+        }
+        HookConfigSubcommand::Verify {
+            manifest,
+            workspace,
+        } => {
+            let workspace =
+                fs::canonicalize(&workspace).map_err(|err| TaintLockError::io(&workspace, err))?;
+            let home = env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+                TaintLockError::Sandbox("HOME environment variable is unset".into())
+            })?;
+            let loaded = HookManifest::load(&manifest, &workspace)?;
+            HookGuard::verify_files(
+                HookGuardOptions::new(loaded.vendor, manifest),
+                &workspace,
+                &home,
+            )?;
+            println!(
+                "{} hook files and settings layers match; this does not show that the vendor runs them",
+                loaded.vendor.as_str()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What the vendor settings deny for a policy, with the manifest that `emit` will write.
+fn compose_render(config: &Path, output_dir: &Path) -> Result<ComposeRender> {
+    let cfg = Config::from_file(config)?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))?;
+    let base_dir = config_parent(config);
+    let workspace = checked_workspace(&cfg, base_dir, &home)?;
+    let output_dir =
+        fs::canonicalize(output_dir).map_err(|err| TaintLockError::io(output_dir, err))?;
+    let manifest = output_dir.join(hook_guard::MANIFEST_FILE);
+    ComposeRender::from_policy(&cfg, &workspace, base_dir, &home, &manifest)
 }
 
 fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {

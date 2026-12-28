@@ -1,7 +1,7 @@
 //! Turn a verified audit log into a redacted trace, one event per record. Nothing is dropped: a
 //! record this version cannot interpret becomes a `gap` or an explicit `evidence_gap`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::audit::{scan_audit_reader, AuditRecord, AuditSurface};
 use crate::config::Config;
 use crate::error::{Result, TaintLockError};
+use crate::hook_policy::{native_read_surface, HookVendor, DENIED_EVENT};
 use crate::pending::HELD_EVENT_TYPE;
 use crate::provenance::SOURCE_READ_EVENT;
 use crate::taint::EVALUATOR_VERSION;
@@ -17,8 +18,19 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 22] = [
+const NON_DECISION_EVENTS: [&str; 38] = [
     "egress_denied",
+    "hook_call_conflict",
+    "hook_orphan_completion",
+    "hook_session_incomplete",
+    "hook_session_invalidated",
+    "hook_session_start",
+    "hook_session_verified",
+    "hook_sink_refused",
+    "hook_tool_completed",
+    "hook_tool_denied",
+    "hook_tool_failed",
+    "hook_unsandboxed_shell",
     "http_body_too_large",
     "http_request_authorized",
     "http_response_head",
@@ -37,6 +49,11 @@ const NON_DECISION_EVENTS: [&str; 22] = [
     "plaintext_secret_denied",
     "pty_secret_scrubbed",
     "secret_injection_denied",
+    "shell_egress_denied",
+    "shell_socks_refused",
+    "shell_socks_refused_more",
+    "shell_tunnel_failed",
+    "shell_tunnel_open",
     "source_file_opened",
     "source_supplied_to_client",
     "taint_clear_denied",
@@ -50,6 +67,8 @@ struct Links {
     policy_sha256: Option<String>,
     /// Names may use policy positions unless the session recorded another policy.
     in_policy: bool,
+    /// Compose mode, where the shell runs in a sandbox and each of its tunnels is a decision.
+    boxed_shell: bool,
     reads: BTreeMap<String, u64>,
     /// Untrusted reads still waiting for their taint mark, by the source string they share.
     unmarked: BTreeMap<String, VecDeque<u64>>,
@@ -89,6 +108,12 @@ pub fn import_audit(bytes: &[u8], baseline: &Config) -> Result<Trace> {
         sessions: BTreeMap::new(),
         actions: BTreeMap::new(),
         session_count: 0,
+        refused_calls: records
+            .iter()
+            .filter(|r| r.event_type == DENIED_EVENT)
+            .filter_map(|r| text(&r.details, "event_ref"))
+            .map(str::to_string)
+            .collect(),
     };
     let events: Vec<Event> = records.iter().map(|r| importer.event(r)).collect();
     importer.aliases.set_fresh('c');
@@ -113,6 +138,8 @@ struct Importer {
     sessions: BTreeMap<String, Links>,
     actions: BTreeMap<String, String>,
     session_count: usize,
+    /// Hook calls refused without a policy decision, by their random reference.
+    refused_calls: BTreeSet<String>,
 }
 
 impl Importer {
@@ -153,6 +180,7 @@ impl Importer {
                     .policy_sha256
                     .as_ref()
                     .is_none_or(|h| *h == self.baseline_sha);
+                links.boxed_shell = text(d, "enforcement_mode") == Some("compose_bwrap");
                 Body::SessionStart {
                     policy_sha256: links.policy_sha256.clone(),
                     evaluator_version: text(d, "evaluator_version")
@@ -240,7 +268,12 @@ impl Importer {
         }
         let p = links.in_policy;
         let server = text(d, "server");
-        let tool = text(d, "tool_or_method").filter(|_| channel == Channel::McpTool);
+        let tool = match channel {
+            Channel::McpTool => text(d, "tool_or_method"),
+            // A hook names built-in tools too. Only an MCP tool belongs to a policy.
+            Channel::VendorHook => text(d, "tool"),
+            _ => None,
+        };
         let rule = server.and_then(|s| {
             let id = text(d, "policy_rule")?
                 .strip_prefix(&format!("mcp_servers.{s}.resource_rules."))?;
@@ -259,7 +292,41 @@ impl Importer {
             raised_state,
             session_policy: text(d, "policy_sha256")
                 .map(|h| links.policy_sha256.as_deref() == Some(h)),
+            hook_call: (channel == Channel::VendorHook)
+                .then(|| self.hook_call(r, links.boxed_shell))
+                .flatten(),
         })
+    }
+
+    /// The kind of call a hook announced, if the surface, the vendor and the tool of its record
+    /// all fit together.
+    fn hook_call(&self, r: &AuditRecord, boxed_shell: bool) -> Option<HookCall> {
+        let d = &r.details;
+        let tool = text(d, "tool_or_method")?;
+        let (vendor, named) = text(d, "source_identity")?.split_once('/')?;
+        let vendor: HookVendor = closed(&Value::from(vendor))?;
+        let (skill, named) = match named.strip_prefix("skill/") {
+            Some(named) => (true, named),
+            None => (false, named),
+        };
+        let surface = if tool.starts_with("mcp__") {
+            AuditSurface::Mcp
+        } else {
+            native_read_surface(vendor, tool)?
+        };
+        if named != tool || surface != r.surface {
+            return None;
+        }
+        let refused = || text(d, "event_ref").is_some_and(|e| self.refused_calls.contains(e));
+        match (surface, skill) {
+            (AuditSurface::Shell, _) if refused() => Some(HookCall::RefusedShell),
+            // No shell rule refuses such a call, so the other one would not have either.
+            (AuditSurface::Shell, false) if boxed_shell => Some(HookCall::NotShell),
+            (AuditSurface::Shell, true) => Some(HookCall::SkillShell),
+            (AuditSurface::Shell, false) => Some(HookCall::Shell),
+            (_, true) => None,
+            (_, false) => Some(HookCall::NotShell),
+        }
     }
 
     /// Current logs repeat a recorded read under this name. In older logs it is the read.
@@ -299,6 +366,7 @@ impl Importer {
             origin_status: None,
             raised_state: None,
             session_policy: None,
+            hook_call: None,
         })
     }
 

@@ -34,7 +34,7 @@ taint:
     external_write: deny
     mcp_external_write: deny
     mcp_exec: deny
-    shell_network_write: deny
+    shell_network_write: prompt
 {}  trusted_read_hosts: []
 sandbox:
   workspace: "{}"
