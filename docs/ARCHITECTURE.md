@@ -747,8 +747,8 @@ denials leave no audit record. See
 `--sandbox-mode compose-bwrap`, or `sandbox.mode: compose_bwrap` in the policy, is experimental, opt-in,
 and for Claude Code on Linux only. Without it nothing changes. The
 [threat model](../THREAT_MODEL.md#5-compose-mode-opt-in-linux-only) says what the mode gives and gives
-up, and what was checked: offline tests on one Linux x86_64 host. A session driven by a live model is
-UNVERIFIED. macOS is UNVERIFIED and refused.
+up, and what was checked: offline tests on one Linux x86_64 host, plus one live Claude Code test on
+29 December 2026 that did not exercise the shell. Wider live use is UNVERIFIED. macOS is UNVERIFIED and refused.
 
 ```text
 taintlock run --sandbox-mode compose-bwrap      supervisor, on the host network

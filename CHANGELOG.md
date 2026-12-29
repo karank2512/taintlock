@@ -3,9 +3,9 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version labels are
 explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-29
 
-Nothing has been released or tagged. This section describes the `0.1.0` development version.
+First release, an [unsigned, experimental prerelease](https://github.com/karank2512/taintlock/releases/tag/v0.1.0).
 
 ### Added
 
@@ -35,7 +35,7 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
   TaintLock decides about. Under `shell_network_write: deny` the agent keeps an offline shell. New policy
   keys `sandbox.mode`, `sandbox.compose_read_paths` and `egress.shell_hosts`, and
   `hook-config emit --compose-sandbox`. Defaults do not change. Tested offline on one Linux x86_64 host;
-  a live model session and macOS are UNVERIFIED. The threat model says what the mode gives and gives up.
+  macOS is UNVERIFIED. One live model session was run on Linux (see the release notes). The threat model says what the mode gives and gives up.
 * `run --strict-sandbox`: refuse to start when Landlock enforcement is partial.
 * `--non-interactive hold` and `taintlock pending`: a **simulated** workflow for holding shell
   commands. Approval never runs the command.
@@ -103,7 +103,7 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Known limitations
 
-* No live vendor coding client or authenticated model completion is verified.
+* Live model testing covers one Claude Code session pair on Linux in compose mode. Other clients and modes are unverified.
 * `oauth-compat` does not support fresh login or token renewal.
 * macOS arm64 has been checked on one machine, from source only. Windows is not supported.
 * `taint.sensitive_paths` is accepted but not enforced.

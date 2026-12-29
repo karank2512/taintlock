@@ -14,13 +14,13 @@ observed, and applies your policy when the same session tries to act outside you
 
 > **Experimental scope**
 >
-> * A local-only runtime supervisor written in Rust, in `0.1.x` development. There is no
->   published release and no hosted service.
+> * A local-only runtime supervisor written in Rust, in `0.1.x` development.
+>   [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) is an unsigned, experimental prerelease. There is no hosted service.
 > * The demo and the approval workflow use fictional data or local mock receipts. Approving a
 >   held action never sends it.
-> * **No live vendor coding client is verified**, and neither is any authenticated model
->   completion. Read [support and limits](#supported-platforms-and-clients) before you try it
->   on a real project.
+> * **Live model testing is narrow:** one test of Claude Code on Linux in the experimental
+>   compose mode. No other client or mode has been tried with a live model. Read
+>   [support and limits](#supported-platforms-and-clients) before you try it on a real project.
 
 ## Quickstart
 
@@ -45,8 +45,8 @@ taintlock demo
 
 ### Or build a Linux x86_64 preview bundle
 
-The bundle is **unsigned** and is not published for download. You build it from a clean
-checkout, then install it for your user without root:
+The bundle is **unsigned**. You can download it from the [v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0), or build it
+from a clean checkout, then install it for your user without root:
 
 ```bash
 scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
@@ -58,7 +58,7 @@ cd taintlock-0.1.0-preview-linux-x86_64-unsigned
 ```
 
 A bundle built on Ubuntu 24.04 needs glibc 2.39 or newer. The build script also has a macOS arm64
-target, which is UNVERIFIED on a Mac. The
+target, checked on one Mac (macOS 27.2.1). The
 [package notes](scripts/preview_package/README.md) list the requirements, checks and known gaps.
 
 ### Run the demo
@@ -192,7 +192,7 @@ that is unknown, and the report says so. The Python
 | `auth_mode: api-key` | Exercised with fake keys in local fixtures only. |
 | Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model, never with a live model. For Codex that covers the adapter with hash-trusted hooks, not the root-managed file `--require-hooks` needs. The vendor decides whether a hook runs. |
 | Vendor approval callbacks | No adapter ships here. They can fail open. |
-| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. It runs Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. Tested offline on one Linux x86_64 host, never with a live model. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only). |
+| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. It runs Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. Tested offline on one Linux x86_64 host, plus one live test on 29 December 2026: Claude Code 2.1.353 with `claude-sonnet-4-6`. A publish went through with nothing read and was denied after a file read. Only `Read` and one test MCP tool were enabled. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only). |
 
 ## Limits to know before you rely on it
 

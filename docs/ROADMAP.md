@@ -30,7 +30,7 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
   Claude Code reports. Still open: a live session, skills that ship with the client, and Codex.
 * **A shell under a strict rule.** An opt-in [compose mode](ARCHITECTURE.md#compose-mode) for Linux
   lets the agent keep an offline shell under `shell_network_write: deny`. It is experimental and was
-  tested offline on one Linux x86_64 host. Still open: a session driven by a live model, and macOS, which
+  tested offline on one Linux x86_64 host, and once with a live model. Still open: wider live testing, and macOS, which
   is UNVERIFIED and refused.
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).

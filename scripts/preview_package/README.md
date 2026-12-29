@@ -58,10 +58,9 @@ if it cannot start:
 
 The [`install.sh`](../../install.sh) at the repository root downloads a tarball and its
 `.sha256` file, compares them, installs the binary to `~/.local/bin` and runs
-`taintlock demo`. **No release has been published yet**, so for now it stops and says so unless
-you name a release with `--version` or point `TAINTLOCK_RELEASE_BASE_URL` at your own copy.
-`./install.sh --help` lists the options. The default is the line `PUBLISHED_TAG=` in that script.
-It stays empty until the files of a release can be downloaded.
+`taintlock demo`. Without `--version` it installs the release named by the line `PUBLISHED_TAG=` in that script,
+currently `v0.1.0`. `TAINTLOCK_RELEASE_BASE_URL` points it at your own copy.
+`./install.sh --help` lists the options.
 
 It checks each redirect before following it, at most five per file. The project's releases may
 redirect only to `github.com`, `objects.githubusercontent.com` and

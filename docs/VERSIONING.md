@@ -12,7 +12,7 @@ TaintLock has one software version: `package.version` in `Cargo.toml`. It is cur
 | Package version | `0.1.0-preview` | Cargo version, plus `-preview` if it has no pre-release part | Derived |
 | Tarball | `taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz` | Package version, platform (`linux-x86_64` or `macos-arm64`), signing status | Derived |
 | Candidate ID | `taintlock-0.1.0-preview+g<commit12>.linux-x86_64.unsigned` | Package version, source commit, platform, signing status | Derived; names one source commit |
-| Git tag | none yet | `v` + exact Cargo version | Must match when created |
+| Git tag | `v0.1.0` | `v` + exact Cargo version | Must match when created |
 | Planning and validation labels | `v5`, `v5.1.0-unsigned-rc` | Historical validation labels and one frozen workflow | **No** |
 
 The historical validation labels are not semver, do not
@@ -37,21 +37,8 @@ record. Relabelling them would break the pins and rewrite the evidence.
    therefore not a valid tag while `Cargo.toml` says `0.1.0`.
 5. A published version is never reused for different contents.
 
-## Proposed first public preview: `0.2.0-preview.1`
+## First public release
 
-This is a proposal. This change does not edit `Cargo.toml` or create a tag.
-
-`0.1.0` has already named builds of many commits, including the frozen validation above,
-so it cannot identify one release. Before the first public preview, set `Cargo.toml` and
-the `taintlock` entry in `Cargo.lock` to `0.2.0-preview.1` in one reviewed commit. Every
-label then agrees:
-
-| Label | Value |
-| :--- | :--- |
-| Cargo version | `0.2.0-preview.1` |
-| CLI output | `taintlock 0.2.0-preview.1` |
-| Tarball | `taintlock-0.2.0-preview.1-linux-x86_64-unsigned.tar.gz` |
-| Candidate ID | `taintlock-0.2.0-preview.1+g<commit12>.linux-x86_64.unsigned` |
-| Git tag, after approval | `v0.2.0-preview.1` |
-
-Later previews use `0.2.0-preview.2` and so on. `0.2.0` follows them in semver order.
+[`v0.1.0`](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) was published on 29 December 2026 from commit `7cf7d2f` as an unsigned prerelease.
+Earlier builds of other commits also reported `0.1.0`, so identify a build by its candidate ID and
+tarball SHA-256. The next release needs a new version.
