@@ -10,7 +10,7 @@ TaintLock has one software version: `package.version` in `Cargo.toml`. It is cur
 | Cargo version | `0.1.0` | `Cargo.toml` | **Yes, the only one** |
 | CLI output | `taintlock 0.1.0` | Compiled in from `Cargo.toml` | Same value |
 | Package version | `0.1.0-preview` | Cargo version, plus `-preview` if it has no pre-release part | Derived |
-| Tarball | `taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz` | Package version, platform, signing status | Derived |
+| Tarball | `taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz` | Package version, platform (`linux-x86_64` or `macos-arm64`), signing status | Derived |
 | Candidate ID | `taintlock-0.1.0-preview+g<commit12>.linux-x86_64.unsigned` | Package version, source commit, platform, signing status | Derived; names one source commit |
 | Git tag | none yet | `v` + exact Cargo version | Must match when created |
 | Planning and validation labels | `v5`, `v5.1.0-unsigned-rc` | Historical validation labels and one frozen workflow | **No** |

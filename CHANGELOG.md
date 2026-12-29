@@ -43,7 +43,8 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 * `init`, `validate`, `doctor`, `check-repo`, `audit verify`, `audit explain` and
   `wrap --dry-run`.
 * Unsigned Linux x86_64 preview packaging with user-local install and uninstall scripts and a
-  clean-install check.
+  clean-install check. The same scripts build and check a macOS arm64 bundle, tested so far only
+  with stand-ins on Linux. Building and installing it on a Mac is UNVERIFIED.
 * A root `install.sh` that checks a release's SHA-256, installs it for one user and runs the demo.
   No release is published yet, so it is tested only against a local server on Linux x86_64.
 * Example policies, a workflow guide, architecture, research and roadmap pages, a contributing

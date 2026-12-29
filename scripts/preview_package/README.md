@@ -1,18 +1,35 @@
-# Linux x86_64 preview package
+# Preview packages for Linux x86_64 and macOS arm64
 
-Builds and tests an **UNSIGNED** TaintLock preview bundle. Nothing here signs, tags,
-uploads or needs root. See [docs/VERSIONING.md](../../docs/VERSIONING.md) for version
+Builds and tests an **UNSIGNED** TaintLock preview bundle for the machine it runs on. Nothing
+here signs, tags, uploads or needs root. On macOS 27.2.1 (Apple silicon), the builder tests
+(22/22), bundle build, clean-install verifier (30/30) and local tarball installation via the
+root `install.sh` passed; live GitHub downloads and redirects, browser Gatekeeper behavior and
+two-clone reproducibility on macOS remain **UNVERIFIED**. See [docs/VERSIONING.md](../../docs/VERSIONING.md) for version
 labels.
 
 ## Install from a bundle
 
+For example, with version `0.1.0-preview` on Linux x86_64:
+
 ```bash
-sha256sum --check taintlock-<version>-linux-x86_64-unsigned.tar.gz.sha256
-tar -xzf taintlock-<version>-linux-x86_64-unsigned.tar.gz
-cd taintlock-<version>-linux-x86_64-unsigned
-./install.sh        # installs to ~/.local/bin/taintlock
-./uninstall.sh      # keep the extracted directory if you want this later
+sha256sum --check taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz &&
+  cd taintlock-0.1.0-preview-linux-x86_64-unsigned &&
+  ./install.sh &&
+  "${PREFIX:-$HOME/.local}/bin/taintlock" demo
 ```
+
+Or on macOS arm64:
+
+```bash
+shasum -a 256 --check taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz &&
+  cd taintlock-0.1.0-preview-macos-arm64-unsigned &&
+  ./install.sh &&
+  "${PREFIX:-$HOME/.local}/bin/taintlock" demo
+```
+
+Keep the extracted directory if you want to run `./uninstall.sh` later.
 
 Use `--prefix DIR` (or `PREFIX=DIR`) for another location, with the same value for both
 scripts. `--help` lists all options.
@@ -26,9 +43,16 @@ scripts. `--help` lists all options.
 * `uninstall.sh` removes the binary, the receipt and any empty directories the installer
   created. Policies, audit logs and pending stores are yours and stay in place.
 
-**Requirements:** x86_64 Linux with at least the glibc version in `BUNDLE-INFO`. A build
-made on Ubuntu 24.04 needs glibc 2.39, so it does not start on Ubuntu 22.04 or Debian 12.
-The installer runs the binary first and stops cleanly if it cannot start.
+**Requirements**, checked by the installer, which also runs the binary first and stops cleanly
+if it cannot start:
+
+* **Linux:** x86_64 with at least the `glibc_floor` in `BUNDLE-INFO`. A build made on Ubuntu
+  24.04 needs glibc 2.39, so it does not start on Ubuntu 22.04 or Debian 12.
+* **macOS:** Apple silicon with at least the `macos_minos` in `BUNDLE-INFO`. That is the minimum
+  the binary declares, not a version it was tested on. The binary has no Developer ID signature
+  and is not notarized; at most it has the ad-hoc signature that the linker adds, which names no
+  publisher. macOS can block such a file if a browser marked the download as quarantined. The
+  installer does not remove that mark.
 
 ## Install a published release
 
@@ -36,7 +60,8 @@ The [`install.sh`](../../install.sh) at the repository root downloads a tarball 
 `.sha256` file, compares them, installs the binary to `~/.local/bin` and runs
 `taintlock demo`. **No release has been published yet**, so for now it stops and says so unless
 you name a release with `--version` or point `TAINTLOCK_RELEASE_BASE_URL` at your own copy.
-`./install.sh --help` lists the options.
+`./install.sh --help` lists the options. The default is the line `PUBLISHED_TAG=` in that script.
+It stays empty until the files of a release can be downloaded.
 
 It checks each redirect before following it, at most five per file. The project's releases may
 redirect only to `github.com`, `objects.githubusercontent.com` and
@@ -48,11 +73,17 @@ It is separate from the `install.sh` inside a bundle. It writes no receipt, repl
 existing `taintlock` in the target directory, and is undone by deleting that one file. Do not
 use both for the same directory: the bundle's `uninstall.sh` stops if the binary changed.
 
-Its tests need an existing Linux x86_64 binary and use only 127.0.0.1 and disposable homes:
+Its tests need an existing binary for this host (Linux x86_64 or macOS arm64) and use only 127.0.0.1 and disposable homes:
 
 ```bash
 TAINTLOCK_TEST_BIN=target/release/taintlock \
   python3 -B -I scripts/preview_package/test_install_sh.py
+```
+
+The names, formats and refusals of both platforms are tested without a binary, Rust or a network:
+
+```bash
+python3 -B -I scripts/preview_package/test_preview_bundle_builder.py
 ```
 
 ## Build from source instead
@@ -66,16 +97,26 @@ cargo uninstall taintlock
 
 ## Build and verify a bundle
 
-Needs a clean git checkout, Python 3.12+, `cargo`, a C compiler and `objdump`.
+Needs a clean git checkout, Python 3.12+, `cargo` and a C compiler. Linux also needs `objdump`,
+and macOS the Xcode command line tools for `otool`. The `python3` that macOS ships is too old.
+There is no cross-compilation, so build each bundle on its own platform.
 
 ```bash
-scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
-scripts/preview_package/verify_clean_install.py --bundle-dir ../preview-bundle \
+python3 -B -I scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
+python3 -B -I scripts/preview_package/verify_clean_install.py --bundle-dir ../preview-bundle \
   --report ../clean-install-report.json
 ```
 
 The output directory must be new or empty and outside the repository. It receives the
-tarball, its `.sha256` file and `candidate-manifest.json`.
+tarball, its `.sha256` file and `candidate-manifest.json`. For version `0.1.0` the tarballs are:
+
+| Host | Tarball | Recorded requirement |
+| :--- | :--- | :--- |
+| Linux x86_64 | `taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz` | `glibc_floor`, from `objdump` |
+| macOS arm64 | `taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz` | `macos_minos` and `macos_sdk`, from `otool` |
+
+On macOS the build stops if the binary needs a library outside `/usr/lib` and `/System/Library`,
+such as one from Homebrew.
 
 The bundle includes `THIRD_PARTY_NOTICES.txt`, generated from `cargo metadata` for the
 locked dependencies: each crate's name, version, license expression and repository, and the
@@ -83,7 +124,7 @@ license files shipped in its package. It does not cover the Rust standard librar
 
 To check reproducibility, build the same commit from a second clone with a separate
 `CARGO_TARGET_DIR`, then compare the tarball digests. Expect a match only with the same
-Rust toolchain, C compiler, linker and Python zlib.
+Rust toolchain, C compiler, linker and Python zlib. This has not been tried on macOS.
 
 ## What a pass means
 
@@ -100,14 +141,15 @@ The manifest keeps four claims separate, and the build establishes none of them:
 | :--- | :--- |
 | `hosted_ci` | A hosted CI run for the exact source commit |
 | `clean_install` | A passing report whose `tarball_sha256` matches the manifest |
-| `platform_confinement` | Dedicated confinement tests on the target host. The smoke test is **not** one, although it does start a Landlock session |
+| `platform_confinement` | Dedicated confinement tests on the target host. The smoke test is **not** one, although it does start a Landlock or Seatbelt session |
 | `live_vendor_compat` | A test with a real vendor client. None has been run |
 
 The manifest is not edited after the build. The verifier writes a separate report.
 
 ## Known gaps
 
-* Only Linux x86_64 is packaged. macOS arm64 is queued and unverified. The root `install.sh`
-  knows the macOS asset name, but it has not been run on macOS.
+* On macOS 27.2.1 (Apple silicon), the arm64 bundle build, clean-install verifier (30/30) and local
+  tarball installation via the root `install.sh` passed; live GitHub downloads and redirects,
+  browser quarantine/Gatekeeper prompts and two-clone reproducibility on macOS remain UNVERIFIED.
 * The bundled `README.md` is the repository's own file, so its relative links do not
   resolve inside the bundle.

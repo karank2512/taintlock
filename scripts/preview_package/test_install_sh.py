@@ -3,18 +3,20 @@
 
     TAINTLOCK_TEST_BIN=/path/to/taintlock python3 -B -I scripts/preview_package/test_install_sh.py
 
-Packs a disposable release from an existing Linux x86_64 binary (default:
-target/release/taintlock), serves it on 127.0.0.1 and installs it into disposable homes.
+Packs a disposable release from an existing binary for this host (Linux x86_64 or macOS arm64;
+default: target/release/taintlock), serves it on 127.0.0.1 and installs it into disposable homes.
 Nothing here compiles, needs an account or leaves the machine: every child gets a proxy
 setting that points at a local recorder, so a request to any other host is caught.
 
-A pass says nothing about real download speed, macOS or a signed release.
+A pass says nothing about real download speed or a signed release.
 """
 
 import gzip
 import hashlib
 import io
 import os
+import platform
+import re
 import shutil
 import signal
 import socket
@@ -37,15 +39,28 @@ BINARY = Path(os.environ.get("TAINTLOCK_TEST_BIN", REPO / "target/release/taintl
 VERSION = tomllib.loads((REPO / "Cargo.toml").read_text())["package"]["version"]
 TAG = f"v{VERSION}"
 SEMVER = VERSION if "-" in VERSION else f"{VERSION}-preview"
-ROOT = f"taintlock-{SEMVER}-linux-x86_64-unsigned"
+PLATFORMS = {
+    ("Linux", "x86_64"): "linux-x86_64",
+    ("Darwin", "arm64"): "macos-arm64",
+}
+HOST = (platform.system(), platform.machine())
+PLATFORM = PLATFORMS.get(HOST)
+if PLATFORM is None:
+    raise RuntimeError(f"unsupported host {'/'.join(HOST)} (supported: Linux/x86_64, Darwin/arm64)")
+ROOT = f"taintlock-{SEMVER}-{PLATFORM}-unsigned"
 ASSET = f"{ROOT}.tar.gz"
 CLEAN_PATH = "/usr/bin:/bin"
 # The hosts install.sh accepts in a redirect from the project's GitHub releases.
 RELEASE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com")
-# Everything install.sh may call, apart from a downloader and the demo itself.
-TOOLS = ["sh", "cat", "uname", "mktemp", "rm", "mkdir", "chmod", "mv", "tar", "gzip", "sha256sum",
-         "sed", "grep"]
+# Everything install.sh may call, apart from a downloader, hash tool and the demo itself.
+BASE_TOOLS = ["sh", "cat", "uname", "mktemp", "rm", "mkdir", "chmod", "mv", "tar", "gzip",
+              "sed", "grep"]
+HASHER = next((tool for tool in ("sha256sum", "shasum") if shutil.which(tool, path=CLEAN_PATH)),
+              None)
+if HASHER is None:
+    raise RuntimeError(f"sha256sum or shasum is required on {CLEAN_PATH}")
+TOOLS = [*BASE_TOOLS, HASHER]
 
 
 def fake_binary(demo_exit=0, version=VERSION):
@@ -148,8 +163,8 @@ class InstallTest(unittest.TestCase):
         # The demo refuses to work below /tmp or TMPDIR, so the disposable home lives
         # elsewhere and TMPDIR is a sibling of it.
         parent = Path(tempfile.gettempdir()).resolve()
-        if parent == Path("/tmp") or Path("/tmp") in parent.parents:
-            parent = Path("/var/tmp")
+        if parent == Path("/tmp") or Path("/tmp") in parent.parents or len(str(parent)) > 40:
+            parent = Path("/var/tmp").resolve()
         self.root = Path(tempfile.mkdtemp(prefix="tl-inst-", dir=parent))
         self.addCleanup(shutil.rmtree, self.root)
         self.home = self.root / "home"
@@ -197,7 +212,16 @@ class InstallTest(unittest.TestCase):
         """A PATH holding only the named system tools and the given stub scripts."""
         stubs = Path(tempfile.mkdtemp(prefix="stubs-", dir=self.root))
         for tool in tools:
-            (stubs / tool).symlink_to(shutil.which(tool, path=CLEAN_PATH))
+            resolved = shutil.which(tool, path=CLEAN_PATH)
+            if not resolved:
+                raise AssertionError(f"required tool {tool!r} not found on {CLEAN_PATH}")
+            if tool == "shasum":
+                # macOS /usr/bin/shasum is a versioned wrapper that expects its real path.
+                wrapper = stubs / tool
+                wrapper.write_text(f'#!/bin/sh\nexec "{resolved}" "$@"\n')
+                wrapper.chmod(0o755)
+            else:
+                (stubs / tool).symlink_to(resolved)
         for name, text in scripts.items():
             (stubs / name).unlink(missing_ok=True)
             (stubs / name).write_text(f"#!/bin/sh\n{text}\n")
@@ -296,8 +320,7 @@ class HappyPath(InstallTest):
         if not (shasum and shutil.which("wget", path=CLEAN_PATH)):
             self.skipTest("wget and shasum are needed")
         self.publish(release(fake_binary()))
-        path = self.stub_path(*[t for t in TOOLS if t != "sha256sum"], "wget",
-                              shasum=f'exec "{shasum}" "$@"')
+        path = self.stub_path(*BASE_TOOLS, "wget", shasum=f'exec "{shasum}" "$@"')
         self.assert_installed(self.install("--no-demo", PATH=path), fake_binary())
 
     def test_reinstall_and_upgrade(self):
@@ -331,12 +354,17 @@ class HappyPath(InstallTest):
         self.assert_no_leftovers()
 
     def test_macos_arm64_asset_name(self):
-        """Name selection only, with a stub uname. Nothing here runs on macOS."""
-        root = ROOT.replace("linux-x86_64", "macos-arm64")
-        self.publish(release(fake_binary(), root), asset=f"{root}.tar.gz")
-        path = self.stub_path(uname='case $1 in -s) echo Darwin ;; -m) echo arm64 ;; esac')
-        proc = self.install("--no-demo", PATH=f"{path}:{CLEAN_PATH}")
-        self.assert_installed(proc, fake_binary())
+        """Name selection for both supported platforms with a stub uname."""
+        for system, machine, label in (("Darwin", "arm64", "macos-arm64"),
+                                       ("Linux", "x86_64", "linux-x86_64")):
+            with self.subTest(platform=label):
+                self.dest.unlink(missing_ok=True)
+                root = f"taintlock-{SEMVER}-{label}-unsigned"
+                self.publish(release(fake_binary(), root), asset=f"{root}.tar.gz")
+                path = self.stub_path(
+                    uname=f"case $1 in -s) echo {system} ;; -m) echo {machine} ;; esac")
+                proc = self.install("--no-demo", PATH=f"{path}:{CLEAN_PATH}")
+                self.assert_installed(proc, fake_binary())
 
 
 class Refusals(InstallTest):
@@ -437,19 +465,27 @@ class Refusals(InstallTest):
         self.assertEqual(other.seen, [])
 
     def downloaders(self):
-        return [(name, self.stub_path(*TOOLS, name)) for name in ("curl", "wget")
-                if shutil.which(name, path=CLEAN_PATH)]
+        found = [(name, self.stub_path(*TOOLS, name)) for name in ("curl", "wget")
+                 if shutil.which(name, path=CLEAN_PATH)]
+        if not found:
+            self.skipTest("curl or wget is needed")
+        return found
 
     def certificate(self):
         """A TLS context for the fixtures, and the environment that makes a client trust it."""
         if not shutil.which("openssl", path=CLEAN_PATH):
             self.skipTest("openssl is needed for a throwaway certificate")
-        cert, key = self.root / "cert", self.root / "key"
+        cert, key, conf = self.root / "cert", self.root / "key", self.root / "openssl.cnf"
         names = ",".join(["IP:127.0.0.1", *(f"DNS:{host}" for host in (
             *RELEASE_HOSTS, "localhost", "mirror.example"))])
+        conf.write_text(
+            "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n"
+            "[dn]\nCN = fixture\n"
+            f"[ext]\nsubjectAltName = {names}\n"
+        )
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                        "-subj", "/CN=fixture", "-addext", f"subjectAltName={names}",
-                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+                        "-config", str(conf), "-keyout", key, "-out", cert],
+                       check=True, capture_output=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         wgetrc = self.root / "wgetrc"
@@ -697,7 +733,10 @@ class Refusals(InstallTest):
                 self.assert_refused(proc, "refused a redirect")
 
     def test_no_published_release(self):
-        proc = self.install(TAINTLOCK_RELEASE_BASE_URL=None)
+        """Holds for a copy without a default tag, also after a release has set one."""
+        script = self.root / "install.sh"
+        script.write_text(re.sub(r"(?m)^PUBLISHED_TAG=.*$", "PUBLISHED_TAG=", INSTALLER.read_text()))
+        proc = self.install(script=script, TAINTLOCK_RELEASE_BASE_URL=None)
         self.assert_refused(proc, "no published release")
 
     def test_default_url_is_the_project_over_https(self):
