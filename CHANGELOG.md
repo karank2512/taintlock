@@ -3,6 +3,11 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version labels are
 explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased]
+
+Documentation only: recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with
+`gpt-6.2-sol`, Linux, mock tracker, no injected instructions). See the README for its limits.
+
 ## [0.1.0] - 2026-12-29
 
 First release, an [unsigned, experimental prerelease](https://github.com/karank2512/taintlock/releases/tag/v0.1.0).

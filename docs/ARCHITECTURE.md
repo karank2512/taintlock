@@ -201,7 +201,7 @@ command.** With the default `shell_network_write: prompt` it therefore does not 
 or `ssh`. For that, add [`--enable-shims`](#shell-shims), put the action behind an MCP tool with a
 sink, or [deny the shell](#denying-the-shell) altogether.
 
-What has been tested, always without a live model:
+What has been tested without a live model:
 
 | Setup | `claude` 2.1.353 | `codex` 0.179.0 |
 | :--- | :--- | :--- |
@@ -210,9 +210,15 @@ What has been tested, always without a live model:
 | Installed client under `wrap --require-hooks` in the default sandbox, scripted model, Linux | yes: a turn without tools, and `Read`, `Edit`, `Bash` and a refused `git push`, each with a fake API key and with a fake login file | not tested |
 | Installed client reading a root-managed hook file | not tested | **not tested:** `/etc/codex/requirements.toml` needs root |
 
-The `codex` client test therefore shows that its hooks reach the adapter. It does not test
+The offline `codex` client test therefore shows that its hooks reach the adapter. It does not test
 `--require-hooks codex`, which accepts only the managed file. See the
 [harness guide](../scripts/benchmark_harness/README.md).
+
+One live test followed on 29 December 2026: `codex` 0.179.0 with `gpt-6.2-sol` on Linux, under
+`--require-hooks codex` with the managed file, shown at `/etc/codex/requirements.toml` inside the
+test's own mount namespace. It ran three prompts once each, with and without TaintLock, against a
+local mock tracker. A publish the user asked for after an untrusted read was blocked; a plain publish
+and a plain read worked. Shell calls, file edits and injected instructions were not part of it.
 
 ```bash
 # As files the agent cannot write, outside the workspace.
@@ -292,7 +298,7 @@ taintlock wrap claude --config strict-shell-deny.yaml \
 * **What may start.** Only the pinned `claude` binary, with a hook configuration made with
   `--deny-shell`. `run`, `wrap` and the library refuse anything else before it starts, `--enable-shims`
   alone and `--hook-arbitrary-command` included. `--non-interactive` makes no difference, because the
-  policy asks nobody. Codex is refused as well: its managed hooks were never tried.
+  policy asks nobody. Codex is refused as well: its managed hooks were never tried with shell calls.
 * **What the operator sees.** A notice on standard error before the command starts, also from
   `wrap --dry-run`. The default `prompt` starts as before and prints nothing about it.
 * **What the agent sees.** A fixed text that the policy disables every shell call and that another try
