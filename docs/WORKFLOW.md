@@ -189,7 +189,7 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
 6. Start the command with `taintlock run`. A wrapped server used outside `run` still pins and
    logs, but no session exists, so nothing is marked or gated.
 
-No live vendor coding client is verified. Read the
+Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.
 
 ## Troubleshooting
