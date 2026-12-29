@@ -69,9 +69,35 @@ pub struct SupervisorRunOptions {
 /// How often a guarded session checks its hook configuration and gates.
 const GUARD_INTERVAL: Duration = Duration::from_millis(200);
 
+// The names below `TMPDIR` are short because the address of a Unix socket holds 103 bytes on macOS,
+// and the temporary directory that macOS gives every user already takes 56 of them.
+const SESSION_DIR_PREFIX: &str = "tl-";
+/// Random bytes in the name of a session directory, written as twice as many hex digits.
+const SESSION_DIR_TOKEN_BYTES: usize = 8;
+const SESSION_SOCKET: &str = "ipc.sock";
+/// The socket of the hook self-test, which lies next to the session's own.
+const SELF_TEST_SOCKET: &str = "try.sock";
+// The path of the session socket is checked before anything is created, so it stands for both.
+const _: () = assert!(SELF_TEST_SOCKET.len() == SESSION_SOCKET.len());
+
+/// The longest socket path that every supported platform accepts.
+pub(crate) const MAX_SOCKET_PATH: usize = 103;
+/// Bytes that a session appends to `TMPDIR` for its socket: `/tl-<16 hex digits>/tmp/ipc.sock`.
+pub(crate) const SOCKET_SUFFIX_LEN: usize = 1
+    + SESSION_DIR_PREFIX.len()
+    + 2 * SESSION_DIR_TOKEN_BYTES
+    + "/tmp/".len()
+    + SESSION_SOCKET.len();
+
 /// Return the supervisor socket path inside the temporary session directory.
 fn session_ipc_socket_path(root: &Path) -> PathBuf {
-    root.join("tmp").join("taintlock.sock")
+    root.join("tmp").join(SESSION_SOCKET)
+}
+
+/// Return the path of the self-test's socket. It is reached through the same directory names as the
+/// session's own, because the name of `TMPDIR` can be shorter than what its links lead to.
+pub(crate) fn self_test_socket_path(root: &Path) -> PathBuf {
+    root.join("tmp").join(SELF_TEST_SOCKET)
 }
 
 fn check_session_ipc_path(root: &Path) -> Result<()> {
@@ -90,9 +116,10 @@ struct SessionDirGuard {
 }
 
 impl SessionDirGuard {
-    fn create() -> Result<Self> {
-        let token = mint_random_hex_token(8)?;
-        let root = env::temp_dir().join(format!("taintlock-sess-{}", token.as_str()));
+    /// Make a private session directory in `base`, unless a socket in it would have no address.
+    fn create_in(base: &Path) -> Result<Self> {
+        let token = mint_random_hex_token(SESSION_DIR_TOKEN_BYTES)?;
+        let root = base.join(format!("{SESSION_DIR_PREFIX}{}", token.as_str()));
         check_session_ipc_path(&root)?;
         fs::create_dir_all(&root).map_err(|err| TaintLockError::io(&root, err))?;
         #[cfg(unix)]
@@ -462,7 +489,7 @@ pub async fn run_supervised(
         None => given_audit_path.clone(),
     };
 
-    let session_guard = SessionDirGuard::create()?;
+    let session_guard = SessionDirGuard::create_in(&env::temp_dir())?;
     // The box shows the session directory under its canonical name only.
     let session_root = match &compose {
         Some(_) => resolve_canonical_path(session_guard.path()),
@@ -1363,6 +1390,39 @@ mod session_preflight_tests {
         .to_string();
         assert!(err.contains("terminal audit record could not be written"));
         assert!(!err.contains("private-fictional"));
+    }
+
+    /// Measured on names alone, so that Linux finds what only macOS would refuse to bind.
+    #[test]
+    fn every_socket_of_a_session_fits_below_the_temporary_directory_of_macos() {
+        use std::os::unix::fs::PermissionsExt;
+        // The form of the default, with its links resolved, and a longer one of a nested directory.
+        let default = format!("/private/var/folders/zz/{}/T", "0".repeat(30));
+        assert_eq!(default.len(), 56);
+        let nested = format!("{default}/{}", "n".repeat(13));
+        assert_eq!(nested.len(), 70);
+
+        let folder = tempfile::tempdir().unwrap();
+        let session = SessionDirGuard::create_in(folder.path()).unwrap();
+        let mode = fs::metadata(session.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let name = session.path().file_name().unwrap();
+        for base in [&default, &nested] {
+            let root = Path::new(base).join(name);
+            check_session_ipc_path(&root).unwrap();
+            let own = session_ipc_socket_path(&root);
+            assert_eq!(own.as_os_str().len(), base.len() + SOCKET_SUFFIX_LEN);
+            let doors = [
+                compose::AGENT_SOCKET,
+                compose::SHELL_SOCKET,
+                compose::SOCKS_SOCKET,
+            ];
+            let doors = doors.map(|door| root.join("box").join(door));
+            for socket in [own, self_test_socket_path(&root)].iter().chain(&doors) {
+                let length = socket.as_os_str().len();
+                assert!(length <= MAX_SOCKET_PATH, "{length}: {}", socket.display());
+            }
+        }
     }
 
     #[test]

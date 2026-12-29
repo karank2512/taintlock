@@ -65,6 +65,11 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 ### Fixed
 
+* On macOS, sessions with `--require-hooks` did not start under the default `TMPDIR`. Its path, with links
+  resolved, has 56 bytes, and the self-test's socket below it had 107, where macOS accepts 103. The session
+  directory is now named `tl-<16 hex digits>` and its sockets `ipc.sock` and `try.sock`, so a `TMPDIR` of
+  70 bytes still fits. The self-test also reaches its socket through `TMPDIR` as given, like the session
+  does. Checked on Linux with paths of that length, and on macOS 27.2.1 under its default `TMPDIR`.
 * `--require-hooks claude` works with the installed client in the default mode. Claude Code 2.1.353
   could not make its `session-env` directory, ran no hook, and every session ended before the first
   model request. If `CLAUDE_CONFIG_DIR` is unset or empty, such a session now gets its own
@@ -99,7 +104,7 @@ Nothing has been released or tagged. This section describes the `0.1.0` developm
 
 * No live vendor coding client or authenticated model completion is verified.
 * `oauth-compat` does not support fresh login or token renewal.
-* macOS arm64 is unverified at this revision. Windows is not supported.
+* macOS arm64 has been checked on one machine, from source only. Windows is not supported.
 * `taint.sensitive_paths` is accepted but not enforced.
 * Write confinement of the pending store and mock sink is unverified.
 * On Linux, files inside the workspace, including `.env`, are not protected by `deny_read` or

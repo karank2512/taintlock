@@ -76,7 +76,8 @@ If any output differs, that is a useful bug report. Include your platform and th
 
 CI runs formatting, the lint command above, the unit tests and these integration targets:
 `launch_preflight`, `sensitive_paths_reserved`, `pending_workflow` and
-`policy_schema_and_audit_chain`. Also run the target nearest to your change:
+`policy_schema_and_audit_chain`. A second job on macOS arm64 runs the same without the format check,
+and adds `hook_adapter_fail_closed` and `shell_deny_a2`. Also run the target nearest to your change:
 
 | Area | Target |
 | :--- | :--- |

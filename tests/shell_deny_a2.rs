@@ -1135,8 +1135,16 @@ async fn a_strict_policy_needs_hooks_that_pass_their_checks() {
     launch.library("prompt", pinned, false).await.unwrap();
 }
 
+/// Whether the sandbox itself lets a command send over `route`. Landlock leaves the receiver's
+/// Unix socket alone. Seatbelt lets a command connect to the proxy and to the supervisor's socket and
+/// to nothing else, so there only the push to a directory of the workspace arrives.
+fn sandbox_lets_out(route: &str) -> bool {
+    route == "git" || !cfg!(target_os = "macos")
+}
+
 /// A real supervised session of the pinned program. It is refused each command that a program
-/// next to it, in the same sandbox and unasked, can use to send the secret.
+/// next to it, in the same sandbox and unasked, starts and can use to send the secret, as far as
+/// that sandbox lets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pinned_session_refuses_its_shell_and_admits_other_tools() {
     let vendor = CLAUDE;
@@ -1178,10 +1186,28 @@ async fn a_pinned_session_refuses_its_shell_and_admits_other_tools() {
     for (route, tag) in &tags {
         let control = tag.starts_with("control");
         assert_eq!(site.started(tag), control, "{tag}");
-        assert_eq!(site.delivered(route, tag), control, "{tag}");
+        let sent = control && sandbox_lets_out(route);
+        assert_eq!(site.delivered(route, tag), sent, "{tag}");
     }
-    assert_eq!(site.arrivals(), tags.len() - shells);
-    assert_eq!(launch.results().len(), steps.len() + 1);
+    let controls = &tags[shells..];
+    let sent = controls.iter().filter(|(route, _)| sandbox_lets_out(route));
+    assert_eq!(site.arrivals(), sent.count());
+    let results = launch.results();
+    assert_eq!(results.len(), steps.len() + 1);
+    // The controls are the last steps. What did not arrive also failed, and only for the sandbox:
+    // the same commands arrive without it.
+    let ends = &results[results.len() - controls.len()..];
+    for ((route, tag), end) in controls.iter().zip(ends) {
+        let succeeded = end["run"]["exit"] == 0;
+        assert_eq!(succeeded, sandbox_lets_out(route), "{tag}: {end}");
+    }
+    for by_path in [false, true] {
+        for route in ROUTES {
+            let tag = format!("outside-{by_path}-{route}");
+            site.run(&site.command(route, by_path, &tag));
+            assert!(site.delivered(route, &tag), "{tag}");
+        }
+    }
     for (step, result) in steps.iter().zip(&launch.results()[1..]) {
         let shell = step["tool"] == "Bash" || step.get("skill").is_some();
         assert_eq!(result["allowed"], !shell, "{step} {result}");

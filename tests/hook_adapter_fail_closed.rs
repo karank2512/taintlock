@@ -33,6 +33,12 @@ use taintlock::taint::{GateClosure, NonInteractiveDenyGate, SinkAction, SinkKind
 const SESSION: &str = "sess_0123456789abcdef";
 const MARKER: &str = "TL_FAKE_ONLY_8f2c";
 const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"TaintLock policy denied this call"}}"#;
+/// Where Claude Code looks for administrator settings below a root. It is written out here and not
+/// taken from the product, so that a wrong path there is noticed.
+#[cfg(target_os = "macos")]
+const CLAUDE_MANAGED: &str = "Library/Application Support/ClaudeCode";
+#[cfg(not(target_os = "macos"))]
+const CLAUDE_MANAGED: &str = "etc/claude-code";
 const CLAUDE: HookVendor = HookVendor::Claude;
 const CODEX: HookVendor = HookVendor::Codex;
 
@@ -1248,23 +1254,27 @@ async fn queued_completions_share_one_wait_for_a_locked_log() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connections_are_bounded_in_number_and_time_and_the_rest_is_reported() {
     let supervisor = Supervisor::announced(CLAUDE).await;
+    // The limit is kept here and not by the socket: macOS refuses to set one (`EINVAL`) once the
+    // supervisor has closed the connection, which is what this test waits for.
+    async fn read_end(link: &mut tokio::net::UnixStream) -> usize {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0; 16];
+        let read = tokio::time::timeout(Duration::from_secs(10), link.read(&mut buf));
+        read.await.expect("it was not closed").unwrap()
+    }
     let begun = Instant::now();
-    let mut stalled: Vec<_> = (0..MAX_CONNECTIONS)
-        .map(|_| UnixStream::connect(supervisor.ipc.socket_path()).unwrap())
-        .collect();
-    let mut excess = UnixStream::connect(supervisor.ipc.socket_path()).unwrap();
-    excess
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    assert_eq!(excess.read(&mut [0; 16]).unwrap(), 0, "closed unread");
+    let socket = supervisor.ipc.socket_path();
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        stalled.push(tokio::net::UnixStream::connect(socket).await.unwrap());
+    }
+    let mut excess = tokio::net::UnixStream::connect(socket).await.unwrap();
+    assert_eq!(read_end(&mut excess).await, 0, "closed unread");
     assert!(begun.elapsed() < TRANSFER_LIMIT, "without waiting");
     // Its hooks are refused meanwhile, and work again once the others were cut off.
     assert_blocked(&supervisor.hook(CLAUDE, &read_event("call_1")), Fault::Ipc);
     for connection in &mut stalled {
-        connection
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        assert_eq!(connection.read(&mut [0; 16]).unwrap(), 0);
+        assert_eq!(read_end(connection).await, 0);
     }
     assert!(begun.elapsed() < TRANSFER_LIMIT + Duration::from_secs(3));
     assert_allowed(&supervisor.hook(CLAUDE, &read_event("call_2")));
@@ -2830,11 +2840,84 @@ async fn failed_and_interrupted_tools_are_complete_evidence_of_their_own_kind() 
     }
 }
 
+/// macOS gives every user a temporary directory with a path of about sixty bytes, reached through a
+/// link, and the address of a Unix socket holds 103 bytes there. Both sockets of a guarded session
+/// have to fit, as the handler sees them. Linux would take 107, so their length is compared here.
+#[test]
+fn both_sockets_of_a_session_fit_below_a_temporary_directory_as_long_as_on_macos() {
+    let base = tempfile::Builder::new().prefix("tl").tempdir_in("/tmp");
+    let base = base.unwrap();
+    let root = fs::canonicalize(base.path()).unwrap();
+    let directory = |length: usize| {
+        let fixed = root.as_os_str().len() + "/folders/zz//T".len();
+        let id = "0".repeat(length - fixed);
+        let path = root.join("folders/zz").join(id).join("T");
+        assert_eq!(path.as_os_str().len(), length);
+        fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let link = root.join("T");
+    std::os::unix::fs::symlink(directory(90), &link).unwrap();
+    for tmpdir in [directory(60), directory(70), link] {
+        let mut project = Project::new(CLAUDE);
+        let dir = project.root.join("private");
+        fs::create_dir(&dir).unwrap();
+        let bin = dir.join("taintlock");
+        let seen = project.ws.join("sockets.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$TAINTLOCK_IPC_SOCK\" >> {}\nexec {} \"$@\"\n",
+            seen.display(),
+            installed_bin().display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+        let (manifest, content) =
+            hook_guard::emit(CLAUDE, &bin, &dir, None, None, false, None).unwrap();
+        project.manifest = manifest;
+        project.config = content.config_path;
+
+        let steps = json!([{"start": true}, {"shell": "ls -ld \"$TMPDIR/..\" > mode.txt"}]);
+        let out = Command::new(installed_bin())
+            .env("HOME", project.root.join("home"))
+            .env("TMPDIR", &tmpdir)
+            .args(["run", "--timeout-secs", "40", "--config"])
+            .arg(project.root.join("deny.yaml"))
+            .args(["--require-hooks", "claude", "--hook-arbitrary-command"])
+            .arg("--hook-manifest")
+            .arg(&project.manifest)
+            .arg("--")
+            .args(project.command(&steps))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {stderr}", tmpdir.display());
+        assert_eq!(
+            verdict(&events(&project.audit())).0,
+            "hook_session_verified"
+        );
+
+        // The self-test comes first, and the session announces its start once.
+        let seen = fs::read_to_string(&seen).unwrap();
+        let mut sockets: Vec<&Path> = seen.lines().map(Path::new).collect();
+        sockets.dedup();
+        assert_eq!(sockets.len(), 2, "{sockets:?}");
+        assert_eq!(sockets[0].parent(), sockets[1].parent());
+        for socket in sockets {
+            assert!(socket.starts_with(&tmpdir), "{}", socket.display());
+            let length = socket.as_os_str().len();
+            assert!(length < 104, "{length}: {}", socket.display());
+        }
+        let mode = fs::read_to_string(project.ws.join("mode.txt")).unwrap();
+        assert!(mode.starts_with("drwx------"), "{mode}");
+        assert_eq!(fs::read_dir(&tmpdir).unwrap().count(), 0, "it was removed");
+    }
+}
+
 /// The self-test marks a session, denies a call and breaks a log, but never the real ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_self_test_leaves_no_trace_in_the_session() {
     let project = Project::new(CLAUDE);
-    let steps = json!([{"start": true}, {"shell": project.push()}, {"shell": "ls $TMPDIR/taintlock.sock && ! ls $TMPDIR/self-test.sock"}]);
+    let steps = json!([{"start": true}, {"shell": project.push()}, {"shell": "ls $TMPDIR/ipc.sock && ! ls $TMPDIR/try.sock"}]);
     project.supervise(steps, project.guard()).await.unwrap();
     assert_eq!(project.results()[1]["run"]["exit"], 0, "still clean");
     assert_eq!(project.results()[2]["run"]["exit"], 0, "its socket is gone");
@@ -3273,8 +3356,8 @@ async fn a_refused_preflight_starts_nothing() {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
         }),
         ("allowManagedHooksOnly", |p| {
-            let name = "managed/etc/claude-code/managed-settings.json";
-            layer(p, name, r#"{"allowManagedHooksOnly": true}"#);
+            let name = format!("managed/{CLAUDE_MANAGED}/managed-settings.json");
+            layer(p, &name, r#"{"allowManagedHooksOnly": true}"#);
         }),
         ("disables them", |p| {
             layer(
@@ -3766,6 +3849,8 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
             assert_refused(&project, name);
         }
     }
+    let managed = format!("managed/{CLAUDE_MANAGED}/managed-settings.json");
+    let drop_in = format!("managed/{CLAUDE_MANAGED}/managed-settings.d/x.json");
     for (vendor, name, content, accepted) in [
         (CLAUDE, "home/.claude/settings.json", harmless, true),
         (CLAUDE, "home/.claude/settings.json", off, false),
@@ -3777,12 +3862,10 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
         ),
         (CLAUDE, "home/.claude/settings.json", "{not json", false),
         (CLAUDE, ".claude/settings.json", off, false),
-        (
-            CLAUDE,
-            "managed/etc/claude-code/managed-settings.d/x.json",
-            off,
-            false,
-        ),
+        (CLAUDE, &managed, harmless, true),
+        (CLAUDE, &managed, off, false),
+        (CLAUDE, &drop_in, harmless, true),
+        (CLAUDE, &drop_in, off, false),
         (
             CLAUDE,
             "home/.claude/settings.json",
@@ -3791,13 +3874,13 @@ fn preflight_refuses_settings_layers_that_touch_hooks() {
         ),
         (
             CLAUDE,
-            "managed/etc/claude-code/managed-settings.json",
+            &managed,
             r#"{"allowManagedHooksOnly": true}"#,
             false,
         ),
         (
             CLAUDE,
-            "managed/etc/claude-code/managed-settings.d/x.json",
+            &drop_in,
             r#"{"allowManagedHooksOnly": "true"}"#,
             false,
         ),
@@ -3835,12 +3918,14 @@ fn preflight_refuses_settings_layers_it_cannot_examine() {
     let mode = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
+    let managed = format!("managed/{CLAUDE_MANAGED}");
+    let drop_ins = format!("{managed}/managed-settings.d");
     for (vendor, dir) in [
         (CLAUDE, "home/.claude"),
         (CLAUDE, ".claude"),
         (CLAUDE, "ws/.claude"),
-        (CLAUDE, "managed/etc/claude-code"),
-        (CLAUDE, "managed/etc/claude-code/managed-settings.d"),
+        (CLAUDE, &managed),
+        (CLAUDE, &drop_ins),
         (CODEX, "home/.codex"),
         (CODEX, "ws/.codex"),
     ] {
