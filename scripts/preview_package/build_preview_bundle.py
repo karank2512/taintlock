@@ -51,6 +51,11 @@ ENV_ALLOW = [
     "SSL_CERT_FILE",
 ]
 
+REPOSITORY_URL = "https://github.com/karank2512/taintlock"
+# Link targets in README.md that are files of the bundle itself.
+BUNDLED_LINKS = {"LICENSE", "README.md"}
+MARKDOWN_LINK = re.compile(r"(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(([^()\s]+)\)")
+
 LICENSE_NAME = re.compile(r"(un)?licen[cs]e|notice|copying|copyright", re.IGNORECASE)
 
 
@@ -282,6 +287,26 @@ def read_optional(path):
         return "unavailable"
 
 
+def bundled_readme(text, commit):
+    """README.md with links to files outside the bundle pointed at GitHub, at this commit."""
+    def absolute(match):
+        image, label, link = match.groups()
+        path, mark, anchor = link.partition("#")
+        if not path or path in BUNDLED_LINKS or re.match(r"[a-z][a-z0-9+.-]*:", path):
+            return match[0]
+        target = (REPO / path).resolve()
+        if REPO not in target.parents or not target.exists():
+            fail(f"README.md links to a missing file: {link}")
+        view = "raw" if image else "tree" if target.is_dir() else "blob"
+        # A link can hold an image or another link in its label.
+        label = MARKDOWN_LINK.sub(absolute, label)
+        return f"{image}[{label}]({REPOSITORY_URL}/{view}/{commit}/{path}{mark}{anchor})"
+
+    # Fenced code is shown as it is. Splitting on the fences leaves it at the odd places.
+    parts = re.split(r"(^```.*?^```$)", text, flags=re.MULTILINE | re.DOTALL)
+    return "".join(p if i % 2 else MARKDOWN_LINK.sub(absolute, p) for i, p in enumerate(parts))
+
+
 def make_tarball(root_name, members, epoch):
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
@@ -322,7 +347,8 @@ def assemble(label, target, cargo_version, commit, epoch, abi, binary, notices):
         "taintlock": (0o755, binary),
         "LICENSE": (0o644, (REPO / "LICENSE").read_bytes()),
         "THIRD_PARTY_NOTICES.txt": (0o644, notices),
-        "README.md": (0o644, (REPO / "README.md").read_bytes()),
+        "README.md": (0o644, bundled_readme(
+            (REPO / "README.md").read_text(encoding="utf-8"), commit).encode()),
         "install.sh": (0o755, (HERE / "install.sh").read_bytes()),
         "uninstall.sh": (0o755, (HERE / "uninstall.sh").read_bytes()),
         "BUNDLE-INFO": (0o644, "".join(f"{k}={v}\n" for k, v in info.items()).encode()),

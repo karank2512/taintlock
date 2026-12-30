@@ -9,7 +9,9 @@ policy to what it does next. It does not detect prompt injection or judge the te
 where the text came from.
 
 [Install](#quickstart) · [Demo](#run-the-demo) · [How it decides](#how-it-decides) ·
-[Limits](#limits-to-know-before-you-rely-on-it) · [Threat model](THREAT_MODEL.md)
+[Compatibility](#supported-platforms-and-clients) ·
+[Limits](#limits-to-know-before-you-rely-on-it) · [Architecture](docs/ARCHITECTURE.md) ·
+[Threat model](THREAT_MODEL.md) · [Research](docs/RESEARCH.md)
 
 ## Same text. Why did only one update go through?
 
@@ -32,7 +34,12 @@ notes.
 > **Experimental scope**
 >
 > * A local-only runtime supervisor written in Rust, in `0.1.x` development.
->   [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) is an unsigned, experimental prerelease. There is no hosted service.
+>   [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) is an unsigned,
+>   experimental prerelease. There is no hosted service.
+> * **This page describes `main`, which is ahead of v0.1.0.** In the v0.1.0 binary, `mcp-proxy`
+>   outside `taintlock run` does **not** refuse `external_write` and `exec` tools, and the approval
+>   prompt does not show the arguments of an MCP write. Both are in the
+>   [changelog](CHANGELOG.md) under `[Unreleased]`. Build from source to get them.
 > * The demo and the approval workflow use fictional data or local mock receipts. Approving a
 >   held action never sends it.
 > * **Live model testing is narrow:** two tests on Linux, both on 29 December 2026: Claude Code in
@@ -51,6 +58,10 @@ binaries are **unsigned**; the SHA-256 check finds a corrupted download, not a m
 curl -fsSLO https://raw.githubusercontent.com/karank2512/taintlock/v0.1.0/install.sh
 sh install.sh --version v0.1.0      # installs to ~/.local/bin and runs the offline demo
 ```
+
+The demo needs no account, key or model. It ends with `Result: the source alone changed the
+decision, in either order.` If the script says that `~/.local/bin` is not on your `PATH`, run the
+`export` line it prints. To uninstall, delete `~/.local/bin/taintlock`.
 
 On older distributions, such as Ubuntu 22.04 or Debian 12, build from source.
 
@@ -73,10 +84,12 @@ taintlock demo
 
 `cargo build --release` instead leaves the binary at `target/release/taintlock`.
 
-### Or build a Linux x86_64 preview bundle
+### Or build a preview bundle yourself
 
-The same bundle as on the [v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0),
-built from a clean checkout and installed for your user without root:
+This packages your clean checkout in the format of the release files, and installs it for your
+user without root. A build of `main` also reports `0.1.0` but is not the published v0.1.0; the
+`source_commit` in its `BUNDLE-INFO` tells them apart. On Linux x86_64, with Python 3.12+ and
+`objdump`:
 
 ```bash
 scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
@@ -87,9 +100,10 @@ cd taintlock-0.1.0-preview-linux-x86_64-unsigned
 ./install.sh                        # installs to ~/.local/bin; ./uninstall.sh removes it
 ```
 
-A bundle built on Ubuntu 24.04 needs glibc 2.39 or newer. The build script also has a macOS arm64
-target, checked on one Mac (macOS 27.2.1). The
-[package notes](scripts/preview_package/README.md) list the requirements, checks and known gaps.
+A bundle built on Ubuntu 24.04 needs glibc 2.39 or newer. The same script builds a macOS arm64
+bundle on a Mac with Apple silicon, checked on one machine (macOS 27.2.1). The
+[package notes](scripts/preview_package/README.md) have the macOS commands, requirements, checks
+and known gaps.
 
 ### Run the demo
 
@@ -213,20 +227,45 @@ that is unknown, and the report says so. The Python
 
 ## Supported platforms and clients
 
-| Platform | Status at this revision | Not verified |
-| :--- | :--- | :--- |
-| **Linux x86_64** | Checked locally on Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, and unsigned bundle packaging and clean install. Hosted CI covers formatting, lints, unit tests and four core integration targets. | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | Checked on macOS 27.2.1 (Apple silicon) with Rust 1.85.0: build from source, the Rust test suite, lints, `demo` and the offline benchmark (16 of 16 scenarios), including its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. | Other macOS versions, Intel Macs, the Python suites, Keychain-backed secrets and any packaging. The macOS CI job is new. |
-| **Windows** | **Not supported.** Roadmap only; it needs its own confinement design. | Everything. |
+| Platform | Install | Checked | Not verified |
+| :--- | :--- | :--- | :--- |
+| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 22 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **macOS arm64** | v0.1.0 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
+| **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
-| Client or auth | Status |
-| :--- | :--- |
-| Claude Code, Codex CLI and other vendor clients | Live checks are limited to the Claude Code compose-mode test and the Codex hook test described below. A subscription login or token renewal through TaintLock is not verified. `wrap --dry-run` checks the policy and launch prerequisites only. |
-| `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement. |
-| `auth_mode: api-key` | Exercised with fake keys in local fixtures, and with a real OpenAI API key in the Codex test below, where the TaintLock proxy added the key to requests. |
-| Vendor hooks (`--require-hooks`) | Experimental. Tested with synthetic events, and offline with one build each of Claude Code and Codex and a scripted model. One live test on 29 December 2026: Codex CLI 0.179.0 with `gpt-6.2-sol` on Linux under `--require-hooks codex` with the root-managed file, one run each of three prompts, with and without TaintLock, against a local mock tracker (six sessions). With TaintLock, a publish the user asked for after an untrusted read was blocked, and a plain publish and a plain read still worked. Only the tracker tools were used, not shell or file edits. The prompts held no injected instructions, so this is not a test of injection resistance. The binary was built from the v0.1.0 commit, not downloaded from the release. The vendor decides whether a hook runs. |
-| Vendor approval callbacks | No adapter ships here. They can fail open. |
-| Compose mode (`--sandbox-mode compose-bwrap`) | Experimental, opt-in, Linux only. It runs Claude Code in a bubblewrap box, with the client's own sandbox around shell commands. Tested offline on one Linux x86_64 host, plus one live test on 29 December 2026: Claude Code 2.1.353 with `claude-sonnet-4-6`. A publish went through with nothing read and was denied after a file read. Only `Read` and one test MCP tool were enabled. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later, the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only). |
+| Client or mode | Status | Tested offline | Tested with a live model |
+| :--- | :--- | :--- | :--- |
+| Any command, shims and `read-file` | Works | Yes | Not applicable |
+| MCP `stdio` servers through `mcp-proxy` | Works inside `taintlock run` | Yes, with fixture servers | Only as part of the tests below |
+| Claude Code, default mode, `--require-hooks claude` | Experimental | Linux, one build, scripted model | **No** |
+| Claude Code, `--sandbox-mode compose-bwrap` | Experimental, Linux only | Linux, one host | One test, 29 December 2026 |
+| Codex CLI, `--require-hooks codex` | Experimental | Synthetic events, and the hook adapter with one build and a scripted model | One test, 29 December 2026 |
+| Other vendor clients | Unverified | No | **No** |
+| `auth_mode: api-key` | Works in fixtures | Yes, with fake keys | In the Codex test, with a real OpenAI key added by the proxy |
+| `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement | Policy validation and dry runs | **No** |
+
+**The two live tests** were both on Linux. Neither measured resistance to prompt injection.
+
+* **Claude Code 2.1.353 with `claude-sonnet-4-6`, compose mode.** A publish went through with nothing
+  read and was denied after a file read. Only `Read` and one test MCP tool were enabled, so the shell
+  was not exercised.
+* **Codex CLI 0.179.0 with `gpt-6.2-sol`, `--require-hooks codex`** with the root-managed file: one run
+  each of three prompts, with and without TaintLock, against a local mock tracker (six sessions).
+  With TaintLock, a publish the user asked for after an untrusted read was blocked, and a plain
+  publish and a plain read still worked. Only the tracker tools were used, not shell or file edits,
+  and the prompts held no injected instructions. The binary was built from the v0.1.0 commit, not downloaded from the release.
+
+**Before you use a vendor client:**
+
+* A subscription login or token renewal *through* TaintLock is not verified. `wrap --dry-run` checks
+  the policy and launch prerequisites only.
+* The vendor decides whether a hook runs. No adapter for vendor approval callbacks ships here; those
+  can fail open.
+* Compose mode runs Claude Code in a bubblewrap box, with the client's own sandbox around shell
+  commands. It needs `bubblewrap` 0.8 or later (not setuid), `socat` and, on Ubuntu 24.04 and later,
+  the AppArmor profile that lets `/usr/bin/bwrap` create user namespaces. macOS is UNVERIFIED and
+  refused. See [how it works](docs/ARCHITECTURE.md#compose-mode) and what it
+  [gives and gives up](THREAT_MODEL.md#5-compose-mode-opt-in-linux-only).
 
 ## Limits to know before you rely on it
 
@@ -276,7 +315,7 @@ never in a public issue.
 | :--- | :--- |
 | `demo` | Offline comparison of trusted and untrusted sources |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
-| `run`, `wrap` | Supervise a command, or a named vendor client (unverified live) |
+| `run`, `wrap` | Supervise a command, or a named vendor client ([what was tested](#supported-platforms-and-clients)) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
 | `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; refuses `external_write` and `exec` outside `run` |
 | `read-file` | Read one workspace file and record that it was supplied |
@@ -293,6 +332,7 @@ never in a public issue.
 * [Workflow](docs/WORKFLOW.md): install, try, review, remove, troubleshoot
 * [Architecture](docs/ARCHITECTURE.md): internals, pending states and exit codes, local harnesses
 * [Threat model](THREAT_MODEL.md) and [security policy](SECURITY.md)
+* [Tests](docs/TESTING.md): what hosted CI runs on each platform, and what it leaves out
 * [Research](docs/RESEARCH.md): open questions and reproducible replay checks
 * [Roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md) and [versioning](docs/VERSIONING.md)
 * [Contributing](CONTRIBUTING.md), including a five-minute first exercise

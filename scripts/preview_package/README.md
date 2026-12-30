@@ -4,8 +4,9 @@ Builds and tests an **UNSIGNED** TaintLock preview bundle for the machine it run
 here signs, tags, uploads or needs root. On macOS 27.2.1 (Apple silicon), the builder tests
 (22/22), bundle build, clean-install verifier (30/30) and local tarball installation via the
 root `install.sh` passed; live GitHub downloads and redirects, browser Gatekeeper behavior and
-two-clone reproducibility on macOS remain **UNVERIFIED**. See [docs/VERSIONING.md](../../docs/VERSIONING.md) for version
-labels.
+two-clone reproducibility on macOS remain **UNVERIFIED**. The published bundles are on the
+[v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0). See
+[docs/VERSIONING.md](../../docs/VERSIONING.md) for version labels.
 
 ## Install from a bundle
 
@@ -65,8 +66,9 @@ currently `v0.1.0`. `TAINTLOCK_RELEASE_BASE_URL` points it at your own copy.
 It checks each redirect before following it, at most five per file. The project's releases may
 redirect only to `github.com`, `objects.githubusercontent.com` and
 `release-assets.githubusercontent.com`, over HTTPS. A `TAINTLOCK_RELEASE_BASE_URL` may redirect only
-within its own scheme, host and port, and not at all over loopback HTTP. This is tested offline;
-the redirects of the live GitHub hosts are UNVERIFIED.
+within its own scheme, host and port, and not at all over loopback HTTP. This is tested offline.
+Installing the published v0.1.0 from GitHub was also tried on Linux x86_64 with `curl`, on 30 December
+2026. The same with `wget`, or on macOS, is UNVERIFIED.
 
 It is separate from the `install.sh` inside a bundle. It writes no receipt, replaces an
 existing `taintlock` in the target directory, and is undone by deleting that one file. Do not
@@ -141,7 +143,7 @@ The manifest keeps four claims separate, and the build establishes none of them:
 | `hosted_ci` | A hosted CI run for the exact source commit |
 | `clean_install` | A passing report whose `tarball_sha256` matches the manifest |
 | `platform_confinement` | Dedicated confinement tests on the target host. The smoke test is **not** one, although it does start a Landlock or Seatbelt session |
-| `live_vendor_compat` | A test with a real vendor client. None has been run |
+| `live_vendor_compat` | A test of this bundle with a real vendor client. The few live tests so far are in the [README](../../README.md#supported-platforms-and-clients) |
 
 The manifest is not edited after the build. The verifier writes a separate report.
 
@@ -150,5 +152,7 @@ The manifest is not edited after the build. The verifier writes a separate repor
 * On macOS 27.2.1 (Apple silicon), the arm64 bundle build, clean-install verifier (30/30) and local
   tarball installation via the root `install.sh` passed; live GitHub downloads and redirects,
   browser quarantine/Gatekeeper prompts and two-clone reproducibility on macOS remain UNVERIFIED.
-* The bundled `README.md` is the repository's own file, so its relative links do not
-  resolve inside the bundle.
+* The bundled `README.md` is the repository's own file with its links to files outside the bundle
+  pointed at GitHub, at the bundle's source commit. They resolve only once that commit is on GitHub,
+  and need a network connection. The published v0.1.0 bundles were built before this change, so the
+  relative links in their `README.md` do not resolve.

@@ -1,5 +1,6 @@
 # Lint and test only the reviewed defensive targets.
 # Review new cases and helpers before adding them to an allowed target.
+# docs/TESTING.md says which targets run where, and why the others do not. Keep it in step.
 name: CI
 
 on:
@@ -19,7 +20,7 @@ jobs:
   linux-landlock:
     name: Linux defensive checks and release build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,7 +43,25 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy lints
-        run: cargo clippy --locked --lib --bins --test launch_preflight --test sensitive_paths_reserved --test pending_workflow --test policy_schema_and_audit_chain -- -D warnings
+        run: >-
+          cargo clippy --locked --lib --bins
+          --test launch_preflight
+          --test sensitive_paths_reserved
+          --test pending_workflow
+          --test policy_schema_and_audit_chain
+          --test hook_adapter_fail_closed
+          --test shell_deny_a2
+          --test demo_comparison
+          --test source_tracking_provenance
+          --test review_experience
+          --test replay_decision
+          --test mcp_approval_preview
+          --test late_approval
+          --test schema_and_audit
+          --test taint_ipc_gate
+          --test vault_proxy_scrubber
+          --test hardening_release
+          -- -D warnings
 
       - name: Run defensive tests
         run: |
@@ -51,6 +70,18 @@ jobs:
           timeout 300 cargo test --locked --test sensitive_paths_reserved
           timeout 300 cargo test --locked --test pending_workflow
           timeout 300 cargo test --locked --test policy_schema_and_audit_chain
+          timeout 300 cargo test --locked --test hook_adapter_fail_closed -- --test-threads=2
+          timeout 300 cargo test --locked --test shell_deny_a2 -- --test-threads=2
+          timeout 300 cargo test --locked --test demo_comparison -- --test-threads=2
+          timeout 300 cargo test --locked --test source_tracking_provenance -- --test-threads=2
+          timeout 300 cargo test --locked --test review_experience -- --test-threads=2
+          timeout 300 cargo test --locked --test replay_decision -- --test-threads=2
+          timeout 300 cargo test --locked --test mcp_approval_preview -- --test-threads=2
+          timeout 300 cargo test --locked --test late_approval -- --test-threads=2
+          timeout 300 cargo test --locked --test schema_and_audit -- --test-threads=2
+          timeout 300 cargo test --locked --test taint_ipc_gate -- --test-threads=2
+          timeout 300 cargo test --locked --test vault_proxy_scrubber -- --test-threads=2
+          timeout 300 cargo test --locked --test hardening_release -- --test-threads=2
 
       - name: Build release and print SHA-256 checksum
         run: cargo build --locked --release && sha256sum target/release/taintlock
@@ -58,7 +89,7 @@ jobs:
   macos-arm64:
     name: macOS defensive checks and release build
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,11 +112,30 @@ jobs:
           test -x /usr/bin/sandbox-exec
 
       - name: Clippy lints
-        run: cargo clippy --locked --lib --bins --test launch_preflight --test sensitive_paths_reserved --test pending_workflow --test policy_schema_and_audit_chain --test hook_adapter_fail_closed --test shell_deny_a2 -- -D warnings
+        run: >-
+          cargo clippy --locked --lib --bins
+          --test launch_preflight
+          --test sensitive_paths_reserved
+          --test pending_workflow
+          --test policy_schema_and_audit_chain
+          --test hook_adapter_fail_closed
+          --test shell_deny_a2
+          --test demo_comparison
+          --test source_tracking_provenance
+          --test review_experience
+          --test replay_decision
+          --test mcp_approval_preview
+          --test late_approval
+          --test schema_and_audit
+          --test taint_ipc_gate
+          --test vault_proxy_scrubber
+          --test hardening_release
+          -- -D warnings
 
-      # macOS has no `timeout` command, so the step carries the limit.
+      # macOS has no `timeout` command, so the step carries the limit. It has no `setsid` either,
+      # which the one skipped test needs to start a command without a terminal.
       - name: Run defensive tests
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           cargo test --locked --lib
           cargo test --locked --test launch_preflight
@@ -94,6 +144,16 @@ jobs:
           cargo test --locked --test policy_schema_and_audit_chain
           cargo test --locked --test hook_adapter_fail_closed -- --test-threads=2
           cargo test --locked --test shell_deny_a2 -- --test-threads=2
+          cargo test --locked --test demo_comparison -- --test-threads=2
+          cargo test --locked --test source_tracking_provenance -- --test-threads=2
+          cargo test --locked --test review_experience -- --test-threads=2
+          cargo test --locked --test replay_decision -- --test-threads=2
+          cargo test --locked --test mcp_approval_preview -- --test-threads=2 --skip mcp_approval_without_terminal_denies_fail_closed
+          cargo test --locked --test late_approval -- --test-threads=2
+          cargo test --locked --test schema_and_audit -- --test-threads=2
+          cargo test --locked --test taint_ipc_gate -- --test-threads=2
+          cargo test --locked --test vault_proxy_scrubber -- --test-threads=2
+          cargo test --locked --test hardening_release -- --test-threads=2
 
       - name: Build release and print SHA-256 checksum
         run: cargo build --locked --release && shasum -a 256 target/release/taintlock

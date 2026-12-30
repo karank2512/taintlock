@@ -91,9 +91,10 @@ set_origin() {
     origin=https://${origin%:443}
 }
 
-# The project's releases may redirect to GitHub's download hosts. That list has only been
-# tested offline; which hosts the live service uses is UNVERIFIED. An overridden location, even
-# one naming the same URL, may redirect only within its own scheme, host and port.
+# The project's releases may redirect to GitHub's download hosts. A download of v0.1.0 with curl
+# on Linux was redirected to release-assets.githubusercontent.com. GitHub can change that, and a
+# host outside this list is refused. An overridden location, even one naming the same URL, may
+# redirect only within its own scheme, host and port.
 redirect_allowed() {
     set_origin "$base"
     base_origin=$origin
