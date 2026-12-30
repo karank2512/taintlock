@@ -1,14 +1,19 @@
 # Roadmap
 
-There are no dates here. An item moves up only when there is evidence for it. TaintLock is at
-`0.1.0` in development, with no tags and no published release.
+There are no dates here. An item moves up only when there is evidence for it. TaintLock is in
+`0.1.x` development. The first release,
+[v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0), is an unsigned, experimental
+prerelease for Linux x86_64 and macOS arm64, published on 29 December 2026. `main` is ahead of it:
+see `[Unreleased]` in the [changelog](../CHANGELOG.md).
 
 ## Works locally today
 
-Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
+Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8). What was checked on macOS arm64 is in the
+[compatibility tables](../README.md#supported-platforms-and-clients).
 
 | Capability | How to check it |
 | :--- | :--- |
+| Install the published release | The [quickstart](../README.md#install-the-preview-binary) |
 | Source changes the decision | `taintlock demo` |
 | Supervised `git push`, allowed or held | [WORKFLOW.md](WORKFLOW.md) |
 | Read-only review and redacted handoff | `taintlock review` |
@@ -36,18 +41,26 @@ Checked offline on Linux x86_64 (Ubuntu 24.04, Linux 6.8):
 * **`oauth-compat`.** Fresh login and token renewal are unsupported.
 * **Cost of supervision.** Not yet published; see [RESEARCH.md](RESEARCH.md#3-what-does-supervision-cost).
 
-## Needed before a `0.2.0-preview.1` tag or a pilot
+## Needed for every release
 
-1. The version change described in [VERSIONING.md](VERSIONING.md), in one reviewed commit.
-2. Hosted CI, a bundle build and a clean-install report for that exact commit.
-3. A dedicated confinement test of the installed package on Linux.
-4. The offline suites repeated on macOS arm64, or macOS left out of the preview.
-5. A maintainer decision about signing, or a clear unsigned label on every artifact.
-6. For a pilot, at least one person other than the author completing
-   [WORKFLOW.md](WORKFLOW.md) on their own machine and reporting what broke.
+1. A new version, changed as described in [VERSIONING.md](VERSIONING.md#preparing-a-release), in one
+   reviewed commit.
+2. Hosted CI on Linux and macOS, a bundle build on each platform and a clean-install report for that
+   exact commit.
+3. A clear unsigned label on every artifact, as in v0.1.0, or a maintainer decision about signing.
 
-A live vendor client needs its own verification before any claim of support: a real session on a
-disposable account, covering login, token renewal, reads, a hold and recovery from failure.
+## Still open after v0.1.0
+
+* A dedicated confinement test of the installed package on Linux.
+* On macOS arm64: the live download with `install.sh`, Gatekeeper prompts for a file downloaded with a
+  browser, and a reproducibility check from two clones.
+* For a pilot, at least one person other than the author completing [WORKFLOW.md](WORKFLOW.md) on
+  their own machine and reporting what broke.
+
+One live test each of Claude Code and Codex CLI is
+[recorded](../README.md#supported-platforms-and-clients). Neither is enough for a claim of support.
+That needs a real session on a disposable account, covering login, token renewal, reads, a hold and
+recovery from failure.
 
 ## Later, if evidence supports it
 

@@ -9,16 +9,33 @@ Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8) and macOS arm64 (27.2.1). See
 
 ## 1. Install
 
-From a checkout, with Rust 1.85+ and a C compiler:
+You need a checkout in any case, because step 2 copies an example policy from it:
 
 ```bash
-cargo install --path . --locked
-taintlock --version                 # taintlock 0.1.0
-export TL_REPO="$PWD"               # used below to copy an example policy
+git clone https://github.com/karank2512/taintlock.git
+cd taintlock
+export TL_REPO="$PWD"
 ```
 
-On Linux x86_64 you can build and install an unsigned
-[preview bundle](../scripts/preview_package/README.md) instead.
+Then install the program in one of two ways. From source, with Rust 1.85+ and a C compiler:
+
+```bash
+cargo install --path . --locked     # installs to ~/.cargo/bin
+```
+
+Or the unsigned v0.1.0 binary, for Linux x86_64 with glibc 2.39+ or macOS on Apple silicon:
+
+```bash
+sh install.sh --version v0.1.0      # installs to ~/.local/bin and runs the demo
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+This walkthrough works with both. You can also build your own
+[preview bundle](../scripts/preview_package/README.md).
+
+```bash
+taintlock --version                 # taintlock 0.1.0
+```
 
 Check the installation without touching any project:
 
@@ -162,8 +179,11 @@ taintlock replay --trace .taintlock/audit.jsonl --baseline-policy taintlock.yaml
 ```bash
 cd ~ && rm -rf ~/taintlock-try
 unset GIT_CONFIG_GLOBAL TL_REPO ID HASH
-cargo uninstall taintlock           # or ./uninstall.sh from the extracted bundle
+cargo uninstall taintlock           # if you installed from source
+rm ~/.local/bin/taintlock           # if you used the root install.sh
 ```
+
+For a bundle, run `./uninstall.sh` from the extracted directory instead.
 
 If you wrapped an MCP configuration, restore it before you uninstall:
 
@@ -189,7 +209,8 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
 6. Start the command with `taintlock run`. A wrapped server used outside `run` still pins and
    logs reads, and refuses `external_write` and `exec` tools (`-32002`) telling you to start the
    client under `taintlock run` (pass `--allow-unsupervised-no-protection` only if you want no
-   write protection).
+   write protection). The v0.1.0 binary has neither that refusal nor that option: it lets those
+   calls through outside `run`.
 
 Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.
@@ -217,7 +238,7 @@ Live model testing is limited to one Claude Code test and one Codex test, both o
   `run` prints a warning when enforcement is partial and stops if Landlock is unavailable. UDP is
   not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
   Ubuntu 24.04).
-* **macOS arm64:** checked on macOS 27.2.1. Build from source: there is a script for a macOS
-  bundle, but it is UNVERIFIED on a Mac. The home-directory and sibling-directory restrictions
-  above are Linux behaviour: Seatbelt uses a deny-list for reads.
+* **macOS arm64:** checked on macOS 27.2.1, from source and with a locally built bundle. The
+  download of the published binary is UNVERIFIED on a Mac. The home-directory and sibling-directory
+  restrictions above are Linux behaviour: Seatbelt uses a deny-list for reads.
 * **Windows:** not supported.

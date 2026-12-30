@@ -39,6 +39,25 @@ record. Relabelling them would break the pins and rewrite the evidence.
 
 ## First public release
 
-[`v0.1.0`](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) was published on 29 December 2026 from commit `7cf7d2f` as an unsigned prerelease.
-Earlier builds of other commits also reported `0.1.0`, so identify a build by its candidate ID and
-tarball SHA-256. The next release needs a new version.
+[`v0.1.0`](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) was published on
+29 December 2026 from commit `7cf7d2f` as an unsigned prerelease.
+
+`main` still says `0.1.0` until the next release is prepared, although it contains later changes. So
+a build from source can report `taintlock 0.1.0` and behave differently from the published binary.
+Identify a build by its source commit, or a bundle by its candidate ID and tarball SHA-256.
+
+## Preparing a release
+
+The next release needs a new version, because of rule 5. One commit changes:
+
+| File | Change |
+| :--- | :--- |
+| `Cargo.toml`, `Cargo.lock` | `package.version` |
+| `install.sh` | `TREE_TAG`, which names the version of the tree |
+| `CHANGELOG.md` | `[Unreleased]` becomes the version and its date |
+| This page and the package notes | Examples and the list of releases |
+
+A second commit follows once the files of the release can be downloaded. It sets `PUBLISHED_TAG` in
+`install.sh`, which is what the script installs without `--version`, and the version in the install
+commands of `README.md` and `docs/WORKFLOW.md`. The `install.sh` at a release's own tag therefore does
+not name that release as its default, so those commands always pass `--version`.

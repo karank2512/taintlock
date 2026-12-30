@@ -513,5 +513,47 @@ class Installers(unittest.TestCase):
                     shutil.rmtree(self.home / ".local")
 
 
+class BundledReadme(unittest.TestCase):
+    def test_every_link_resolves_from_an_installed_bundle(self):
+        _name, members, _tarball = assemble(LINUX)
+        text = members["README.md"][1].decode()
+        prefix = f"{builder.REPOSITORY_URL}/"
+        links = [link for _image, _label, link in builder.MARKDOWN_LINK.findall(text)]
+        # Nothing that looks like a link may escape the pattern above.
+        self.assertEqual(len(links), len(re.findall(r"\]\(", text)))
+        pinned = 0
+        for link in links:
+            with self.subTest(link):
+                if link.startswith("#"):
+                    continue
+                if not link.startswith("https://"):
+                    self.assertIn(link, members)
+                    continue
+                view, _, rest = link.removeprefix(prefix).partition("/")
+                if view in ("blob", "tree", "raw") and rest.startswith(f"{COMMIT}/"):
+                    pinned += 1
+                    path = REPO / rest.removeprefix(f"{COMMIT}/").partition("#")[0]
+                    self.assertEqual(path.is_dir(), view == "tree")
+                    self.assertTrue(path.exists())
+        self.assertGreater(pinned, 10)
+
+    def test_only_links_that_leave_the_bundle_change(self):
+        base = builder.REPOSITORY_URL
+        for text, expected in (
+            ("[a](#x) [b](LICENSE) [c](https://example.test/y)", None),
+            ("```bash\n[a](SECURITY.md)\n```\n", None),
+            ("[a](docs/WORKFLOW.md#9-x)", f"[a]({base}/blob/{COMMIT}/docs/WORKFLOW.md#9-x)"),
+            ("[`d/`](docs/)", f"[`d/`]({base}/tree/{COMMIT}/docs/)"),
+            ("![g](docs/assets/demo.gif)", f"![g]({base}/raw/{COMMIT}/docs/assets/demo.gif)"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(builder.bundled_readme(text, COMMIT), expected or text)
+
+    def test_a_link_to_a_missing_file_stops_the_build(self):
+        for link in ("docs/NO_SUCH_FILE.md", "../outside.md"):
+            with self.subTest(link), self.assertRaisesRegex(SystemExit, "missing file"):
+                builder.bundled_readme(f"[a]({link})", COMMIT)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

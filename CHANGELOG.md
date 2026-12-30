@@ -5,6 +5,9 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
+Not part of the published v0.1.0 binaries. Builds from `main` still report `0.1.0`; see
+[docs/VERSIONING.md](docs/VERSIONING.md#first-public-release).
+
 ### Changed
 
 * `taintlock mcp-proxy` started outside `taintlock run` (with no supervisor IPC attached) now
@@ -23,12 +26,24 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
   `external_write` and `exec` MCP tools without a supervisor session (no write protection). Prints
   a startup warning to standard error and records `mcp_unsupervised_no_protection` in the audit
   log.
+* The terminal prompt for a gated MCP write shows the arguments of the call. Vaulted and
+  secret-shaped values are masked, control characters are escaped, and long values are shortened
+  with a note and can be shown in full.
 
-Documentation only: the README updates the MCP proxy section for fail-closed unsupervised
-behaviour, lists related limits, and adds the one-line install and a short summary.
+### Fixed
 
-Documentation only: recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with
-`gpt-6.2-sol`, Linux, mock tracker, no injected instructions). See the README for its limits.
+* If the MCP client disconnects or cancels a call while its approval prompt is open, the proxy drops
+  the call. A later answer neither forwards it nor clears taint.
+* The `README.md` in a preview bundle links to GitHub instead of to files that the bundle does not
+  contain.
+
+### Documentation
+
+* The README has a shorter compatibility table, says how `main` differs from v0.1.0, and covers the
+  fail-closed MCP proxy and its limits.
+* Recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with `gpt-6.2-sol`, Linux, mock
+  tracker, no injected instructions). See the README for its limits.
+* The roadmap, workflow, versioning and package pages no longer say that nothing is published.
 
 ## [0.1.0] - 2026-12-29
 
@@ -70,10 +85,10 @@ First release, an [unsigned, experimental prerelease](https://github.com/karank2
 * `init`, `validate`, `doctor`, `check-repo`, `audit verify`, `audit explain` and
   `wrap --dry-run`.
 * Unsigned Linux x86_64 preview packaging with user-local install and uninstall scripts and a
-  clean-install check. The same scripts build and check a macOS arm64 bundle, tested so far only
-  with stand-ins on Linux. Building and installing it on a Mac is UNVERIFIED.
+  clean-install check. The same scripts build and check a macOS arm64 bundle, checked on one Mac
+  (macOS 27.2.1).
 * A root `install.sh` that checks a release's SHA-256, installs it for one user and runs the demo.
-  No release is published yet, so it is tested only against a local server on Linux x86_64.
+  Before this release it was tested only against a local server.
 * Example policies, a workflow guide, architecture, research and roadmap pages, a contributing
   guide and issue templates.
 
@@ -132,7 +147,7 @@ First release, an [unsigned, experimental prerelease](https://github.com/karank2
 
 * Live model testing covers one Claude Code session pair on Linux in compose mode. Other clients and modes are unverified.
 * `oauth-compat` does not support fresh login or token renewal.
-* macOS arm64 has been checked on one machine, from source only. Windows is not supported.
+* macOS arm64 has been checked on one machine. Windows is not supported.
 * `taint.sensitive_paths` is accepted but not enforced.
 * Write confinement of the pending store and mock sink is unverified.
 * On Linux, files inside the workspace, including `.env`, are not protected by `deny_read` or
