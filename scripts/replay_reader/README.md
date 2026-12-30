@@ -43,7 +43,12 @@ candidate trusts it, or the recorded policy gives it the same class. It works ou
 An export contains no server command. `comparison.impact.changed_server_commands` lists the servers whose
 command differs between the policies, because another command may start another server. If it lists any,
 the sources count as changed: neither such a read nor a taint mark that names no read is then known to
-mean the same under the candidate.
+mean the same under the candidate. `check_redaction.py` accepts only a list of aliases of the form
+`srv:p0` there, the form that a server of the recorded policy has.
+
+`evidence` lists the latest reads behind a decision, and `evidence_total` counts all of them. If several
+taint marks name one read, it is listed and counted once for each mark. The reader checks both for every
+recorded decision, also one that has too little evidence to compare, and for every candidate result.
 
 ## Exports of 0.1.0
 
@@ -96,3 +101,7 @@ decision and `changed_server_commands` come from the bundle. The first four can 
 out. So can the gating of an MCP call by the proxy, which is taken as given only if the recorded policy
 does not name the tool and the candidate names a new one, or if the session had another policy. Whether
 a read taints the session must fit its stated class.
+
+The rows in `faithfulness.decisions` and `comparison.decisions` also repeat fields of the recorded event,
+such as the session, the task, what a person did and the expected verdict, and the labels behind the first
+check. The reader does not compare these copies and does not show them.

@@ -2837,7 +2837,7 @@ fn a_changed_server_command_is_exported_and_leaves_an_unclassified_read_unknown(
     let mut forged = bundle.clone();
     forged["comparison"]["impact"]["changed_server_commands"] = json!([]);
     assert_eq!(refused(&forged), [clean]);
-    for value in [Value::Null, json!(["srv:p9"]), json!(["srv:p0", "srv:p0"])] {
+    for value in [json!(["srv:p9"]), json!(["srv:p0", "srv:p0"])] {
         forged["comparison"]["impact"]["changed_server_commands"] = value;
         let error = &refused(&forged)[0];
         assert!(error.contains("does not list servers"), "{error}");
@@ -2926,5 +2926,132 @@ fn aliases_of_another_policy_name_nothing_for_the_reader_either() {
             let line = format!("DISAGREES: evt:{seq}: this reader finds insufficient_evidence, the bundle says otherwise");
             assert!(error.contains(&line), "{error:?}");
         }
+    }
+}
+
+#[test]
+fn a_read_with_several_marks_is_evidence_once_for_each_of_them() {
+    // F5/5001 with three marks before the last decision: two name evt:3 and one names no read.
+    let mut lines = exported("F5/5001");
+    let at = lines
+        .iter()
+        .position(|l| l["event"]["label"] == "untrusted")
+        .unwrap();
+    assert_eq!(lines[at]["event"]["source_seq"], 3);
+    let mark = lines[at].clone();
+    for (n, source) in [(1, json!(3)), (2, Value::Null)] {
+        let mut more = mark.clone();
+        more["event"]["source_seq"] = source;
+        more["event"]["state_seq"] = json!(1 + n);
+        lines.insert(at + n, more);
+    }
+    renumber(&mut lines);
+    // A duplicate names an earlier record, which moved too.
+    for line in &mut lines[at + 3..] {
+        if let Some(of) = line["event"]["of"].as_u64() {
+            line["event"]["of"] = json!(of + 2);
+        }
+    }
+    let last = lines
+        .iter()
+        .rposition(|l| l["event"]["type"] == "sink_proposal")
+        .unwrap();
+    lines[last]["event"]["recorded"]["state_seq"] = json!(3);
+    let (unlinked, last) = (format!("evt:{}", at + 1), last - 1);
+
+    let dir = tempdir().unwrap();
+    let trace = write_trace(&dir, &lines);
+    let command = edited_policy(|c| c.mcp_servers[0].command = vec!["other-server".to_string()]);
+    for candidate in [policy(RECORDED), command] {
+        // `compare_edited` has the reader accept the genuine export with exit 0.
+        let (bundle, _) = compare_edited(&trace, &candidate);
+        for (section, input) in [("faithfulness", ""), ("comparison", "/candidate_input")] {
+            let rows = bundle[section]["decisions"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .position(|r| r["event_ref"] == format!("evt:{last}"))
+                .unwrap();
+            let at = format!("/{section}/decisions/{row}{input}");
+            let given = bundle.pointer(&at).unwrap();
+            assert_eq!(given["evidence"], json!(["evt:3", "evt:3", unlinked]));
+            assert_eq!(given["evidence_total"], 3);
+
+            for older in [false, true] {
+                let mut forged = bundle.clone();
+                if older {
+                    // Without the summary the rules for exports of 0.1.0 apply.
+                    let comparison = forged["comparison"].as_object_mut().unwrap();
+                    comparison.remove("impact");
+                    assert_eq!(inspect(&forged).status.code(), Some(0));
+                }
+                let given = forged.pointer_mut(&at).unwrap();
+                given["evidence"] = json!(["evt:3", unlinked]);
+                given["evidence_total"] = json!(2);
+                // Exit 3 and an empty standard output.
+                let error = refused(&forged);
+                assert_eq!(error.len(), 1, "{error:?}");
+                assert!(error[0].contains("source evidence differs"), "{error:?}");
+            }
+        }
+    }
+
+    // A decision that cannot be compared lists its reads too, here by the order of the records.
+    lines[last + 1]["event"]["recorded"]["state_seq"] = Value::Null;
+    let (mut bundle, _) = compare_edited(&write_trace(&dir, &lines), &policy(RECORDED));
+    let rows = bundle["faithfulness"]["decisions"].as_array_mut().unwrap();
+    let row = rows
+        .iter_mut()
+        .find(|r| r["event_ref"] == format!("evt:{last}"))
+        .unwrap();
+    assert_eq!(row["reason"], "incomplete_record");
+    assert_eq!(row["evidence"], json!(["evt:3", "evt:3", unlinked]));
+    row["evidence"] = json!(["evt:3", unlinked]);
+    row["evidence_total"] = json!(2);
+    assert!(refused(&bundle)[0].contains("source evidence differs"));
+}
+
+#[test]
+fn the_redaction_check_takes_only_server_aliases_as_changed_commands() {
+    let dir = tempdir().unwrap();
+    let command = edited_policy(|c| c.mcp_servers[0].command = vec!["other-server".to_string()]);
+    let (mut bundle, _) = compare_edited(&fixture("F5/5001"), &command);
+    let path = dir.path().join("bundle.json");
+    let mut check = |value: Value| {
+        bundle["comparison"]["impact"]["changed_server_commands"] = value;
+        fs::write(&path, bundle.to_string()).unwrap();
+        let out = redaction_checker(&path);
+        let same = reader(&["--check-redaction", path.to_str().unwrap()]);
+        assert_eq!((same.status, same.stdout), (out.status, out.stdout.clone()));
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            inspect(&bundle).status.code(),
+        )
+    };
+    for value in [json!([]), json!(["srv:p0"]), json!(["srv:p0", "srv:p12"])] {
+        assert_eq!(check(value.clone()).0, Some(0), "{value}");
+    }
+    for value in [
+        json!(["git"]),
+        json!(["host:p0"]),
+        json!([7]),
+        json!(["srv:x0"]),
+        json!(["srv:p"]),
+        json!(["srv:p0\n"]),
+        json!(["srv:p0", "tool:p0.0"]),
+        json!([true]),
+        json!([null]),
+        json!([["srv:p0"]]),
+        json!([{"server": "srv:p0"}]),
+        json!({"server": "srv:p0"}),
+        json!("srv:p0"),
+        json!(7),
+        Value::Null,
+    ] {
+        let (code, text, inspected) = check(value.clone());
+        assert_eq!(code, Some(5), "{value}");
+        assert!(text.contains("changed_server_commands"), "{value}: {text}");
+        assert!(text.contains("FAIL (1 problems)"), "{value}: {text}");
+        assert_eq!(inspected, Some(2), "{value}");
     }
 }

@@ -112,6 +112,8 @@ TOKEN = re.compile(
     rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})"
 )
 HASH = re.compile(r"[0-9a-f]{64}")
+# A server of the recorded policy. Only these can be listed as having another command.
+POLICY_SERVER = re.compile(r"srv:p[0-9]{1,9}")
 # The only sentences an export contains, word for word.
 PROSE = {
     "EXPERIMENTAL OFFLINE ANALYSIS (read-only; nothing was executed, sent or approved)",
@@ -167,7 +169,15 @@ KEYS = set(
 
 def redaction_problems(value, key="", where="$"):
     """Yield the location of each value that is not allowed, without repeating the value."""
-    if isinstance(value, dict):
+    if key == "changed_server_commands":
+        # Any other alias, word or number here is not a server, so it is refused too.
+        if not isinstance(value, list):
+            yield f"{where}: not a list of server aliases"
+            return
+        for i, v in enumerate(value):
+            if not isinstance(v, str) or not POLICY_SERVER.fullmatch(v):
+                yield f"{where}[{i}]: not the alias of a server in the recorded policy"
+    elif isinstance(value, dict):
         for i, (k, v) in enumerate(value.items()):
             if k in KEYS or k in WORDS or TOKEN.fullmatch(k):
                 yield from redaction_problems(v, k, f"{where}.{k}")

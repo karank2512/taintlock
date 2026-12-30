@@ -150,6 +150,23 @@ class Session:
                 reads.append(self.changes[n]["seq"] if body["source_seq"] is None else body["source_seq"])
         return reads
 
+    def reads_before(self, e):
+        """The same at a decision. Without usable revisions TaintLock goes by the order of the records."""
+        revision = e["event"]["recorded"]["state_seq"]
+        reads = None if revision is None else self.reads_at(revision)
+        if reads is not None:
+            return reads
+        reads = []
+        for change in self.events:
+            body = change["event"]
+            if change["seq"] >= e["seq"]:
+                break
+            if body["type"] == "taint_clear":
+                reads = []
+            elif body["type"] == "taint_mark" and body["label"] == "untrusted":
+                reads.append(change["seq"] if body["source_seq"] is None else body["source_seq"])
+        return reads
+
     def excluded(self, e, policy_sha256):
         body, start = e["event"], self.start
         recorded = body["recorded"]
@@ -255,7 +272,7 @@ def refs(seqs):
 
 
 def same_evidence(row, reads):
-    """A bundle lists the latest reads and how many there were."""
+    """A bundle lists the latest reads and how many there were. A read counts once for each of its marks."""
     return row.get("evidence") == refs(reads[-MAX_EVIDENCE:]) and row.get("evidence_total") == len(reads)
 
 
@@ -311,9 +328,9 @@ def verify_baseline(bundle, sessions):
                 configured = SINK_CLASS[tool["sink"] if tool else server["default_sink"]]
             same = verdict == (recorded["verdict"], recorded["rule"]) and configured == recorded["sink_kind"]
             results[ref] = ("match" if same else "mismatch", None, verdict)
-            if not same_evidence(rows.get(ref, {}), reads):
-                problems.append(f"{ref}: source evidence differs")
         row = rows.get(ref, {})
+        if not same_evidence(row, session.reads_before(e)):
+            problems.append(f"{ref}: source evidence differs")
         outcome, why, verdict = results[ref]
         if (row.get("outcome"), row.get("reason")) != (outcome, why):
             problems.append(f"{ref}: this reader finds {outcome}, the bundle says otherwise")
@@ -369,17 +386,18 @@ def candidate_reads(session, raises, e, revision, unlinked=False):
     """The candidate's label and the reads behind it. `unlinked` is what a mark without a read counts as."""
     cleared = max((n for n, c in session.changes.items() if n <= revision and c["event"]["type"] == "taint_clear"), default=0)
     cleared_seq = session.changes[cleared]["seq"] if cleared else -1
-    found = {}
+    # Like TaintLock, keep a read once for each mark that names it.
+    found = []
     for n in (n for n in session.changes if cleared < n <= revision):
         body = session.changes[n]["event"]
         if body["type"] == "taint_mark" and body["label"] == "untrusted":
             read = body["source_seq"]
-            found[session.changes[n]["seq"] if read is None else read] = unlinked if read is None else raises[read]
+            found.append((session.changes[n]["seq"], unlinked) if read is None else (read, raises[read]))
     for seq in session.unraised:
         if cleared_seq < seq < e["seq"] and seq not in session.marked:
-            found[seq] = raises[seq]
-    found = {seq: r for seq, r in found.items() if r is not False}
-    return (True if True in found.values() else None if found else False), sorted(found)
+            found.append((seq, raises[seq]))
+    found = [(seq, r) for seq, r in found if r is not False]
+    return (True if any(r for _, r in found) else None if found else False), sorted(seq for seq, _ in found)
 
 
 def newly_refused_shell(bundle, session, body):
@@ -713,11 +731,12 @@ def verify_comparison(bundle, sessions, baseline):
     if problems:
         return problems
     raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
-    unlinked = {
-        e["seq"] for e in bundle["events"]
-        if e["event"]["type"] == "taint_mark" and e["event"]["label"] == "untrusted" and e["event"]["source_seq"] is None
-    }
-    legacy, stands = "impact" not in c, True if same_sources(bundle) else None
+    legacy = "impact" not in c
+    # What a mark without a read may count as. It stands only if no source setting differs. An export of
+    # 0.1.0 does not say so for the commands, so there the decisions must all fit the same answer.
+    stands = [True] if same_sources(bundle) else [None]
+    if legacy and same_exported_sources(bundle):
+        stands = [True, None]
     calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
     stated = {} if legacy else {r["event_ref"]: r["verdict"] for r in c["impact"]["newly_gated_calls"]["calls"]}
     undetermined = []
@@ -764,12 +783,12 @@ def verify_comparison(bundle, sessions, baseline):
                     return problems + [f"{ref}: the bundle gives up on a decision that this reader can check"]
                 given = row["candidate_input"]
                 now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
-                # A mark without a read stands only if no source setting differs. For an export of 0.1.0
-                # that is not known.
-                if not (legacy and unlinked):
-                    label, reads = candidate_reads(session, raises, e, body["recorded"]["state_seq"], stands)
-                    if label != given["untrusted_read"] or not same_evidence(given, reads):
-                        problems.append(f"{ref}: candidate source evidence differs")
+                found = [(u, *candidate_reads(session, raises, e, body["recorded"]["state_seq"], u)) for u in stands]
+                fits = [u for u, label, _ in found if label is given["untrusted_read"]]
+                # The answer changes the label only, never which reads are listed.
+                if not fits or not same_evidence(given, found[0][2]):
+                    problems.append(f"{ref}: candidate source evidence differs")
+                stands = fits or stands
                 if now:
                     status = "unchanged" if now[0] == was[0] else "changed"
                     revision = body["recorded"]["state_seq"]
