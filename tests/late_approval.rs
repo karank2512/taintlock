@@ -184,6 +184,8 @@ fn push() -> IpcOp {
             payload_sha256: None,
         },
         argv: None,
+        mcp_arguments: None,
+        mcp_extra_params: None,
     }
 }
 

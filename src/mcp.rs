@@ -15,8 +15,9 @@ use crate::config::{Config, McpServerConfig, TaintSinkClass};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::IpcClient;
 use crate::lockfile::{
-    canonical_json_string, hash_mcp_tools, sha256_hex, Lockfile, McpToolDefinition,
+    canonical_json_string, canonicalize_json_value, hash_mcp_tools, Lockfile, McpToolDefinition,
 };
+use crate::mcp_preview::mcp_payload_sha256;
 use crate::provenance::{
     classify_resource_read, classify_tool_read, new_ref, Classification, McpRead, SOURCE_READ_EVENT,
 };
@@ -515,16 +516,56 @@ where
                 .get(&tool_name)
                 .map_or(server_cfg.default_sink, |policy| policy.sink);
 
+            let mut line_to_forward: Option<String> = None;
             if matches!(
                 sink_class,
                 TaintSinkClass::ExternalWrite | TaintSinkClass::Exec
             ) {
-                let args_val = msg
-                    .get("params")
-                    .and_then(|p| p.get("arguments"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let args_canonical = canonical_json_string(&args_val).unwrap_or_default();
+                let params_obj = msg.get("params").and_then(Value::as_object);
+                let mut forwarded_params = serde_json::Map::new();
+                forwarded_params.insert("name".to_string(), Value::String(tool_name.clone()));
+                let mut extra_params = serde_json::Map::new();
+                let mut has_arguments_key = false;
+                let mut args_val = Value::Null;
+                if let Some(obj) = params_obj {
+                    for (k, v) in obj {
+                        if k == "name" {
+                            continue;
+                        } else if k == "arguments" {
+                            has_arguments_key = true;
+                            args_val = canonicalize_json_value(v);
+                        } else {
+                            let canonical_v = canonicalize_json_value(v);
+                            extra_params.insert(k.clone(), canonical_v.clone());
+                            forwarded_params.insert(k.clone(), canonical_v);
+                        }
+                    }
+                }
+                if has_arguments_key {
+                    forwarded_params.insert("arguments".to_string(), args_val.clone());
+                }
+
+                let mut forwarded_msg = serde_json::Map::new();
+                forwarded_msg.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+                if let Some(id) = &raw_id {
+                    forwarded_msg.insert("id".to_string(), canonicalize_json_value(id));
+                }
+                forwarded_msg.insert(
+                    "method".to_string(),
+                    Value::String("tools/call".to_string()),
+                );
+                forwarded_msg.insert("params".to_string(), Value::Object(forwarded_params));
+
+                let outbound_line = canonical_json_string(&Value::Object(forwarded_msg))?;
+                let args_canonical = canonical_json_string(&args_val)?;
+                let extra_canonical = if extra_params.is_empty() {
+                    None
+                } else {
+                    Some(canonical_json_string(&Value::Object(extra_params))?)
+                };
+                let payload_digest =
+                    mcp_payload_sha256(&args_canonical, extra_canonical.as_deref());
+
                 let sink_kind = match sink_class {
                     TaintSinkClass::ExternalWrite => SinkKind::McpExternalWrite,
                     TaintSinkClass::Exec => SinkKind::McpExec,
@@ -537,17 +578,30 @@ where
                     method: tool_name.clone(),
                     path: format!("mcp://{}/{}", options.server_name, tool_name),
                     summary: format!("MCP {} tool '{}'", options.server_name, tool_name),
-                    payload_sha256: Some(sha256_hex(args_canonical.as_bytes())),
+                    payload_sha256: Some(payload_digest),
                 };
 
                 if let Some(ipc) = &options.ipc_client {
                     let action_sha256 = action.action_sha256();
-                    let check = ipc.check_sink(action).await;
+                    let check = ipc
+                        .check_mcp_sink(action, args_canonical, extra_canonical)
+                        .await;
                     // Any answer means the supervisor evaluated the sink and wrote the verdict
                     // to its own record. It is not repeated here because it is not known here.
                     let evaluated = matches!(&check, Ok(r) if r.action_sha256.is_some());
                     let denied_reason = match check {
-                        Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => None,
+                        Ok(resp)
+                            if resp.status == 200
+                                && resp.allowed == Some(true)
+                                && resp.action_sha256.as_deref()
+                                    == Some(action_sha256.as_str()) =>
+                        {
+                            None
+                        }
+                        Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => Some(
+                            "supervisor approval digest did not match forwarded MCP call (fail closed)"
+                                .to_string(),
+                        ),
                         Ok(resp) => Some(resp.reason.unwrap_or_else(|| {
                             "MCP sink denied by supervisor taint policy".to_string()
                         })),
@@ -592,13 +646,14 @@ where
                         return Ok(());
                     }
                 }
+                line_to_forward = Some(outbound_line);
             }
 
             if let Some(id) = raw_id {
                 let key = id_map_key(&id);
                 pending.insert(key, PendingCall::ToolsCall { tool_name });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, line_to_forward.as_deref().unwrap_or(raw_line)).await?;
         }
         Some("resources/read") => {
             if let Some(id) = raw_id {

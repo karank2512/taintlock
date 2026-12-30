@@ -22,9 +22,11 @@ use crate::hook_policy::{
     refuse, HookAck, HookObserver, HookRefusal, HookReply, HookSessionStart, HookSinkReply,
     HookSinkRequest, HookToolCall,
 };
+use crate::mcp_preview::{verify_mcp_payload_digest, ApprovalPreview};
+use crate::scrubber::ScrubRuleSet;
 use crate::taint::{
     constant_time_eq, mint_random_hex_token, ApprovalDecision, ApprovalGate, GateClosure,
-    SinkAction, SinkDecisionRecord, SinkEnforcementOutcome, TaintEngine, TaintSnapshot,
+    SinkAction, SinkDecisionRecord, SinkEnforcementOutcome, SinkKind, TaintEngine, TaintSnapshot,
     UNDELIVERED_APPROVAL_EVENT,
 };
 
@@ -36,6 +38,8 @@ pub const IPC_TOKEN_ENV: &str = "TAINTLOCK_IPC_TOKEN";
 pub const SESSION_ID_ENV: &str = "TAINTLOCK_SESSION_ID";
 
 pub(crate) const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+/// Maximum inbound IPC request line size; allows MCP write arguments up to the 8 MiB MCP limit.
+const MAX_IPC_REQUEST_BYTES: usize = 9 * 1024 * 1024;
 /// How long accepted connections may take to finish once the server stops accepting new ones.
 const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 /// Connections served at one time. Any other is closed unread, which every client takes as a
@@ -68,6 +72,13 @@ pub enum IpcOp {
         /// Exact argv of a shimmed shell command; required to persist a pending hold.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         argv: Option<Vec<String>>,
+        /// Exact canonical JSON of MCP `params.arguments`, verified against `action.payload_sha256`
+        /// and used only for interactive terminal approval previews. Never persisted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_arguments: Option<String>,
+        /// Optional canonical JSON object of extra MCP `params` keys besides `name` and `arguments`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_extra_params: Option<String>,
     },
     ClearTaint {
         #[serde(default)]
@@ -243,6 +254,7 @@ struct IpcState {
     taint: Arc<TaintEngine>,
     approval_gate: Arc<dyn ApprovalGate>,
     audit: Option<Arc<Mutex<AuditLogger>>>,
+    scrubber: Option<Arc<ScrubRuleSet>>,
     session_id: String,
     /// Shutdown was requested: finish what was admitted, admit nothing new.
     closing: AtomicBool,
@@ -502,6 +514,17 @@ impl IpcServer {
         audit: Option<Arc<Mutex<AuditLogger>>>,
         session_id: impl Into<String>,
     ) -> Result<IpcHandle> {
+        Self::start_with_scrubber(socket_path, taint, approval_gate, audit, None, session_id).await
+    }
+
+    pub async fn start_with_scrubber(
+        socket_path: impl Into<PathBuf>,
+        taint: Arc<TaintEngine>,
+        approval_gate: Arc<dyn ApprovalGate>,
+        audit: Option<Arc<Mutex<AuditLogger>>>,
+        scrubber: Option<Arc<ScrubRuleSet>>,
+        session_id: impl Into<String>,
+    ) -> Result<IpcHandle> {
         let socket_path = socket_path.into();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -535,6 +558,7 @@ impl IpcServer {
             taint,
             approval_gate,
             audit,
+            scrubber,
             session_id: session_id.into(),
             closing: AtomicBool::new(false),
             lifecycle: Mutex::new(false),
@@ -594,7 +618,7 @@ impl IpcServer {
 
 async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
-    let mut limited = BufReader::new(read_half.take((MAX_IPC_LINE_BYTES + 1) as u64));
+    let mut limited = BufReader::new(read_half.take((MAX_IPC_REQUEST_BYTES + 1) as u64));
     let mut line = String::new();
     let n = in_time(&state, limited.read_line(&mut line)).await?;
     if n == 0 {
@@ -602,7 +626,7 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
     }
 
     let mut approval = None;
-    let response = if line.len() > MAX_IPC_LINE_BYTES {
+    let response = if line.len() > MAX_IPC_REQUEST_BYTES {
         Answer::Other(IpcResponse::err(
             400,
             "IPC request line exceeded maximum size",
@@ -786,10 +810,48 @@ async fn process_ipc_op(
             }
             IpcResponse::ok_snapshot(state.taint.snapshot())
         }
-        IpcOp::CheckSink { action, argv } => {
+        IpcOp::CheckSink {
+            action,
+            argv,
+            mcp_arguments,
+            mcp_extra_params,
+        } => {
             if state.sealed.load(Ordering::SeqCst) {
                 return IpcResponse::err(503, "the session has ended");
             }
+            let preview = match (mcp_arguments.as_deref(), mcp_extra_params.as_deref()) {
+                (Some(args_json), extra_json) => {
+                    let Some(expected_sha) = action.payload_sha256.as_deref() else {
+                        return IpcResponse::err(
+                            400,
+                            "MCP arguments provided without payload_sha256",
+                        );
+                    };
+                    match verify_mcp_payload_digest(expected_sha, args_json, extra_json) {
+                        Ok((args_val, extra_map)) => Some(ApprovalPreview::from_verified_values(
+                            &args_val,
+                            extra_map.as_ref(),
+                            state.scrubber.as_ref(),
+                        )),
+                        Err(reason) => return IpcResponse::err(400, reason),
+                    }
+                }
+                (None, Some(_)) => {
+                    return IpcResponse::err(400, "MCP extra params provided without arguments");
+                }
+                (None, None) => {
+                    if action.surface == AuditSurface::Mcp
+                        && matches!(action.kind, SinkKind::McpExternalWrite | SinkKind::McpExec)
+                        && action.payload_sha256.is_some()
+                    {
+                        return IpcResponse::err(
+                            400,
+                            "MCP write check missing arguments for approval preview",
+                        );
+                    }
+                    None
+                }
+            };
             let taint = Arc::clone(&state.taint);
             let gate = Arc::clone(&state.approval_gate);
             let action_clone = action.clone();
@@ -798,7 +860,12 @@ async fn process_ipc_op(
             };
             let waits = caller.waits();
             let enforced = tokio::task::spawn_blocking(move || {
-                taint.enforce_sink_for(&action_clone, gate.as_ref(), &waits)
+                taint.enforce_sink_for_with_preview(
+                    &action_clone,
+                    gate.as_ref(),
+                    preview.as_ref(),
+                    &waits,
+                )
             })
             .await;
             let Ok(enforced) = enforced else {
@@ -996,7 +1063,13 @@ impl IpcClient {
     }
 
     pub async fn check_sink(&self, action: SinkAction) -> Result<IpcResponse> {
-        self.send(IpcOp::CheckSink { action, argv: None }).await
+        self.send(IpcOp::CheckSink {
+            action,
+            argv: None,
+            mcp_arguments: None,
+            mcp_extra_params: None,
+        })
+        .await
     }
 
     /// Check a shimmed shell command, sending its exact argv so a hold can be persisted.
@@ -1008,6 +1081,25 @@ impl IpcClient {
         self.send(IpcOp::CheckSink {
             action,
             argv: Some(argv),
+            mcp_arguments: None,
+            mcp_extra_params: None,
+        })
+        .await
+    }
+
+    /// Check an MCP write or exec sink, sending the exact canonical JSON arguments whose
+    /// SHA-256 matches `action.payload_sha256` so the terminal prompt can show a verified preview.
+    pub async fn check_mcp_sink(
+        &self,
+        action: SinkAction,
+        mcp_arguments: String,
+        mcp_extra_params: Option<String>,
+    ) -> Result<IpcResponse> {
+        self.send(IpcOp::CheckSink {
+            action,
+            argv: None,
+            mcp_arguments: Some(mcp_arguments),
+            mcp_extra_params,
         })
         .await
     }
@@ -1067,6 +1159,7 @@ mod audit_tests {
             taint: Arc::new(TaintEngine::new(&cfg).unwrap()),
             approval_gate: Arc::new(NonInteractiveDenyGate),
             audit: Some(Arc::new(Mutex::new(log))),
+            scrubber: None,
             session_id: "fixture".into(),
             closing: AtomicBool::new(false),
             lifecycle: Mutex::new(false),
@@ -1097,6 +1190,8 @@ mod audit_tests {
                 payload_sha256: None,
             },
             argv: None,
+            mcp_arguments: None,
+            mcp_extra_params: None,
         }
     }
 
