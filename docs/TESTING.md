@@ -10,9 +10,12 @@ an account or contacts a model provider.
 ## In hosted CI
 
 Both jobs run Clippy on the targets below, the unit tests (`--lib`) and a release build. Linux also
-checks formatting. The numbers are the tests that run on each platform.
+checks formatting. The Linux numbers were measured in a local run on Linux x86_64. **The macOS numbers
+are expected counts, not results:** they are derived from the conditional compilation (`#[cfg(...)]`)
+of the tests and the one explicit skip described below. The expanded macOS job awaits its first hosted
+run, and the counts could not be verified on the Linux host.
 
-| Target | Linux x86_64 | macOS arm64 | What it checks |
+| Target | Linux x86_64 | macOS arm64 (expected) | What it checks |
 | :--- | :--- | :--- | :--- |
 | `launch_preflight` | 4 | 4 | Launch prerequisites |
 | `sensitive_paths_reserved` | 4 | 4 | `taint.sensitive_paths` has no effect, as documented |
@@ -67,7 +70,8 @@ cargo test --locked --test mcp_proxy_rugpull -- --test-threads=2
   confinement test, and none uses an installed package.
 * **A vendor client or a live model.** A script stands in for the client. The few live tests were done
   by hand and are in the [README](../README.md#supported-platforms-and-clients).
-* **Other systems.** Hosted CI covers one Linux image and one macOS image. Which kernel and Landlock
-  version the Linux image has is printed in the job log.
+* **Other systems.** Hosted CI covers one Linux image and one macOS image. The Linux
+  job prints kernel information (`uname -a`) and tries to list the enabled Linux security modules
+  (`cat /sys/kernel/security/lsm || true`). It does not measure the Landlock ABI version.
 * **The bundle and the installers.** Their Python tests are run by hand; see the
   [package notes](../scripts/preview_package/README.md).
