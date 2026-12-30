@@ -10,12 +10,12 @@ two-clone reproducibility on macOS remain **UNVERIFIED**. The published bundles 
 
 ## Install from a bundle
 
-For example, with version `0.1.0-preview` on Linux x86_64:
+For example, with version `0.1.1-preview` on Linux x86_64:
 
 ```bash
-sha256sum --check taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz.sha256 &&
-  tar -xzf taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz &&
-  cd taintlock-0.1.0-preview-linux-x86_64-unsigned &&
+sha256sum --check taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz &&
+  cd taintlock-0.1.1-preview-linux-x86_64-unsigned &&
   ./install.sh &&
   "${PREFIX:-$HOME/.local}/bin/taintlock" demo
 ```
@@ -23,9 +23,9 @@ sha256sum --check taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz.sha256 &&
 Or on macOS arm64:
 
 ```bash
-shasum -a 256 --check taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz.sha256 &&
-  tar -xzf taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz &&
-  cd taintlock-0.1.0-preview-macos-arm64-unsigned &&
+shasum -a 256 --check taintlock-0.1.1-preview-macos-arm64-unsigned.tar.gz.sha256 &&
+  tar -xzf taintlock-0.1.1-preview-macos-arm64-unsigned.tar.gz &&
+  cd taintlock-0.1.1-preview-macos-arm64-unsigned &&
   ./install.sh &&
   "${PREFIX:-$HOME/.local}/bin/taintlock" demo
 ```
@@ -109,12 +109,12 @@ python3 -B -I scripts/preview_package/verify_clean_install.py --bundle-dir ../pr
 ```
 
 The output directory must be new or empty and outside the repository. It receives the
-tarball, its `.sha256` file and `candidate-manifest.json`. For version `0.1.0` the tarballs are:
+tarball, its `.sha256` file and `candidate-manifest.json`. For version `0.1.1` the tarballs are:
 
 | Host | Tarball | Recorded requirement |
 | :--- | :--- | :--- |
-| Linux x86_64 | `taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz` | `glibc_floor`, from `objdump` |
-| macOS arm64 | `taintlock-0.1.0-preview-macos-arm64-unsigned.tar.gz` | `macos_minos` and `macos_sdk`, from `otool` |
+| Linux x86_64 | `taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz` | `glibc_floor`, from `objdump` |
+| macOS arm64 | `taintlock-0.1.1-preview-macos-arm64-unsigned.tar.gz` | `macos_minos` and `macos_sdk`, from `otool` |
 
 On macOS the build stops if the binary needs a library outside `/usr/lib` and `/System/Library`,
 such as one from Homebrew.

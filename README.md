@@ -36,10 +36,12 @@ notes.
 > * A local-only runtime supervisor written in Rust, in `0.1.x` development.
 >   [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) is an unsigned,
 >   experimental prerelease. There is no hosted service.
-> * **This page describes `main`, which is ahead of v0.1.0.** In the v0.1.0 binary, `mcp-proxy`
+> * **This page describes v0.1.1. If you have v0.1.0, upgrade.** In the v0.1.0 binary, `mcp-proxy`
 >   outside `taintlock run` does **not** refuse `external_write` and `exec` tools, and the approval
->   prompt does not show the arguments of an MCP write. Both are in the
->   [changelog](CHANGELOG.md) under `[Unreleased]`. Build from source to get them.
+>   prompt does not show the arguments of an MCP write. Both are fixed in v0.1.1, which
+>   also adds `demo --same-tool` and a clearer `replay` comparison; see the
+>   [changelog](CHANGELOG.md). The install commands below name v0.1.0 until the v0.1.1 files can be
+>   downloaded. Until then, build from source to get the fixes.
 > * The demo and the approval workflow use fictional data or local mock receipts. Approving a
 >   held action never sends it.
 > * **Live model testing is narrow:** two tests on Linux, both on 29 December 2026: Claude Code in
@@ -87,16 +89,16 @@ taintlock demo
 ### Or build a preview bundle yourself
 
 This packages your clean checkout in the format of the release files, and installs it for your
-user without root. A build of `main` also reports `0.1.0` but is not the published v0.1.0; the
+user without root. A build of `main` can report `0.1.1` without being the v0.1.1 release; the
 `source_commit` in its `BUNDLE-INFO` tells them apart. On Linux x86_64, with Python 3.12+ and
 `objdump`:
 
 ```bash
 scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
 cd ../preview-bundle
-sha256sum --check taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz.sha256
-tar -xzf taintlock-0.1.0-preview-linux-x86_64-unsigned.tar.gz
-cd taintlock-0.1.0-preview-linux-x86_64-unsigned
+sha256sum --check taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz.sha256
+tar -xzf taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz
+cd taintlock-0.1.1-preview-linux-x86_64-unsigned
 ./install.sh                        # installs to ~/.local/bin; ./uninstall.sh removes it
 ```
 
@@ -136,7 +138,7 @@ for it decides the outcome:
 
 You configure which origins to trust, TaintLock records the origin class of each read, and the
 policy decides. The origin is what the pinned MCP server reports; TaintLock does not verify it.
-This option is not in the v0.1.0 binary, so build from source to try it.
+This option is new in v0.1.1. The v0.1.0 binary does not have it.
 
 #### Review the held example
 
@@ -252,7 +254,7 @@ that is unknown, and the report says so. The Python
 
 | Platform | Install | Checked | Not verified |
 | :--- | :--- | :--- | :--- |
-| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 22 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 23 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
 | **macOS arm64** | v0.1.0 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
 | **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
