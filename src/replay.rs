@@ -16,6 +16,7 @@ use clap::Args;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::audit::AuditSurface;
 use crate::config::{
     Config, McpResourceRule, McpServerConfig, TaintSinkAction, TaintSinkClass, TaintSourceClass,
 };
@@ -25,9 +26,11 @@ use crate::lockfile::canonical_json_string;
 use crate::provenance::{classify_resource_read, classify_tool_read, READ_INTENT_LABEL};
 use crate::taint::{evaluate_sink_policy, SinkKind, SinkPolicyView, TaintFlags, EVALUATOR_VERSION};
 
+mod impact;
 mod import;
 pub mod schema;
 
+use impact::{Impact, Settled};
 use schema::*;
 
 pub const LABEL: &str =
@@ -404,6 +407,14 @@ struct Facts {
     llm_host: Option<bool>,
 }
 
+/// A call that left no decision record and that the candidate gates, or may gate.
+struct NewlyGated {
+    /// `None` if the trace does not settle it. The call may then be allowed as well.
+    verdict: Option<Verdict>,
+    /// A hook decides before the call and can ask nobody, so it refuses under `prompt` too.
+    by_hook: bool,
+}
+
 struct Policy<'a> {
     cfg: &'a Config,
     baseline: &'a Config,
@@ -472,7 +483,7 @@ impl Policy<'_> {
     }
 
     fn llm_host(&self, p: &Proposal) -> Option<bool> {
-        if p.surface != crate::audit::AuditSurface::Http {
+        if p.surface != AuditSurface::Http {
             return Some(false);
         }
         self.lists(p.host.as_ref(), &[&self.cfg.egress.llm_hosts])
@@ -510,6 +521,63 @@ impl Policy<'_> {
             TaintSinkClass::None | TaintSinkClass::LocalRead => SinkKind::Local,
             TaintSinkClass::ExternalWrite => SinkKind::McpExternalWrite,
             TaintSinkClass::Exec => SinkKind::McpExec,
+        })
+    }
+
+    /// What this policy makes of a call that `baseline` let through without a decision record.
+    /// `state` gives this policy's taint label right before the call.
+    fn newly_gates(
+        &self,
+        baseline: &Policy<'_>,
+        s: &Source,
+        state: impl Fn() -> Option<bool>,
+    ) -> Option<NewlyGated> {
+        let by_hook = match s.channel {
+            Channel::McpTool => false,
+            Channel::VendorHook if s.is_open_mcp_announcement() => true,
+            _ => return None,
+        };
+        let (server, tool) = (s.server.as_ref(), s.tool.as_ref());
+        // A hook admits only tools that the policy lists for their server.
+        let listed = |policy: &Policy<'_>| {
+            let server = policy.server(policy.cfg, server)?;
+            let tool = policy.tool(server, tool)?;
+            server.tools.contains_key(&tool).then_some(())
+        };
+        if baseline.sink_kind(server, tool) != Some(SinkKind::Local)
+            || (by_hook && listed(baseline).is_none())
+        {
+            return None;
+        }
+        if by_hook && listed(self).is_none() {
+            return Some(NewlyGated {
+                verdict: Some(Verdict::Deny),
+                by_hook,
+            });
+        }
+        let kind = self.sink_kind(server, tool);
+        if kind == Some(SinkKind::Local) {
+            return None;
+        }
+        // A hook marks an untrusted tool before it decides. The proxy marks the response.
+        let own_mark = if by_hook {
+            self.classify(s).map(|c| c == TaintSourceClass::Untrusted)
+        } else {
+            Some(false)
+        };
+        let untrusted = match (own_mark, state()) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => return None,
+            _ => None,
+        };
+        let verdict = self.decide(Facts {
+            kind,
+            untrusted,
+            llm_host: Some(false),
+        });
+        Some(NewlyGated {
+            verdict: verdict.map(|d| d.verdict),
+            by_hook,
         })
     }
 
@@ -607,16 +675,36 @@ impl Policy<'_> {
 
     /// Whether the read taints the session under this policy.
     fn raises(&self, s: &Source) -> Option<bool> {
-        let class = self.classify(s)?;
-        let could_raise = match s.classification {
-            // Only GET responses taint. A trusted MCP read says nothing about whether the
-            // supervisor could be told, so assume it could.
-            Some(TaintSourceClass::Trusted) => {
-                s.channel != Channel::Http || s.method.as_deref() == Some("GET")
+        if self.classify(s)? == TaintSourceClass::Trusted {
+            return Some(false);
+        }
+        match s.classification {
+            // Only GET responses taint, and without the method nobody can say whether this was
+            // one. A trusted MCP read says nothing about whether the supervisor could be told, so
+            // assume it could.
+            Some(TaintSourceClass::Trusted) if s.channel == Channel::Http => {
+                s.method.as_deref().map(|m| m == "GET")
             }
-            _ => s.raised_state != Some(false),
-        };
-        Some(class == TaintSourceClass::Untrusted && could_raise)
+            Some(TaintSourceClass::Trusted) => Some(true),
+            _ => Some(s.raised_state != Some(false)),
+        }
+    }
+
+    /// The same for a read that has no mark and whose record does not give its class. Why it did
+    /// not taint is unknown, so it cannot count as clean where this policy may see it differently.
+    fn raises_unclassified(
+        &self,
+        s: &Source,
+        baseline: &Policy<'_>,
+        sources_same: bool,
+    ) -> Option<bool> {
+        let not_a_get =
+            s.channel == Channel::Http && s.method.as_deref().is_some_and(|m| m != "GET");
+        if sources_same || not_a_get {
+            return Some(false);
+        }
+        let class = self.classify(s)?;
+        (class == TaintSourceClass::Trusted || baseline.classify(s) == Some(class)).then_some(false)
     }
 }
 
@@ -676,8 +764,8 @@ fn check<'a>(
         .sink_kind
         .or(configured)
         .or(match proposal.surface {
-            crate::audit::AuditSurface::Http => Some(SinkKind::ExternalHttpWrite),
-            crate::audit::AuditSurface::Shell => Some(SinkKind::ShellNetworkWrite),
+            AuditSurface::Http => Some(SinkKind::ExternalHttpWrite),
+            AuditSurface::Shell => Some(SinkKind::ShellNetworkWrite),
             _ => None,
         });
     let guess = excluded.is_some();
@@ -861,8 +949,22 @@ pub fn analyze(
                 baseline,
                 aliases: &trace.aliases,
             };
-            let mut diff = compare(&sessions, &checked, &policy, &baseline_sha, &candidate);
+            // The reader of an export makes the same comparison, so it uses only what is exported.
+            let restarted = changed_server_commands(baseline, cfg, &mut names);
+            let sources_same = restarted.is_empty()
+                && ["llm_hosts", "trusted_read_hosts", "mcp_servers"]
+                    .iter()
+                    .all(|key| baseline_view[key] == view[key]);
+            let mut diff = compare(
+                &sessions,
+                &checked,
+                &policy,
+                &baseline_sha,
+                &candidate,
+                sources_same,
+            );
             diff["status"] = json!("compared");
+            diff["impact"]["changed_server_commands"] = json!(restarted);
             diff["changed_settings"] = changed_settings(&baseline_view, &view, &diff["decisions"]);
             candidate_view = Some(view);
             diff
@@ -952,11 +1054,12 @@ fn candidate_state(
             });
         }
     }
-    // Reads that were trusted when recorded have no mark, so only record order places them.
+    // Reads that were trusted when recorded have no mark, so only record order places them. The
+    // same goes for a read without a recorded class: leaving it out would call it trusted.
     let earlier = session.events.partition_point(|e| e.seq < before_seq);
     for e in &session.events[..earlier] {
         if let Body::Source(s) = &e.event {
-            if s.classification == Some(TaintSourceClass::Trusted)
+            if s.classification != Some(TaintSourceClass::Untrusted)
                 && cleared_seq.is_none_or(|c| e.seq > c)
                 && !session.marked.contains(&e.seq)
             {
@@ -977,19 +1080,23 @@ fn candidate_state(
 }
 
 /// Compare the candidate up to each session's first changed decision, or up to the first recorded
-/// call that the baseline let through without one and the candidate would gate.
+/// call that the baseline let through without one and the candidate would gate. If the trace does not
+/// settle whether it would, the evidence ends there too, but no divergence is claimed.
 ///
 /// That decision is the last firm one. If the candidate changes it, the action may or may not have
 /// run, and a person asked under one policy was not asked, or was asked something else, under the
 /// other. No recorded human outcome (approved, not approved, or held because no review was
 /// available) settles what would have followed, so the rest of the session is unknown.
 /// `hypothetical` counts evaluations past a divergence. This version makes none, so it is 0.
+///
+/// `sources_same`: hosts and MCP servers are the same, also in what an export leaves out.
 fn compare(
     sessions: &BTreeMap<&str, Session<'_>>,
     checked: &[Checked<'_>],
     baseline: &Policy<'_>,
     baseline_sha256: &str,
     candidate: &Policy<'_>,
+    sources_same: bool,
 ) -> Value {
     let mut rows: Vec<(u64, Value)> = Vec::new();
     let mut divergences: Vec<(u64, Value)> = Vec::new();
@@ -1003,11 +1110,8 @@ fn compare(
     let mut unknown_reasons: BTreeMap<String, usize> = BTreeMap::new();
     // Per verdict: (baseline, candidate), firm decisions only.
     let mut verdicts = [(0i64, 0i64); 3];
+    let mut impact = Impact::default();
     // A mark with no linked read cannot be reclassified by a changed source setting.
-    let sources_same = baseline.cfg.taint.trusted_read_hosts
-        == candidate.cfg.taint.trusted_read_hosts
-        && baseline.cfg.egress.llm_hosts == candidate.cfg.egress.llm_hosts
-        && baseline.cfg.mcp_servers == candidate.cfg.mcp_servers;
     let unlinked_mark = sources_same.then_some(true);
     // Under `deny` a hook refuses each shell call at its own mark, also in a clean session. Any
     // other rule lets it run and leaves no decision.
@@ -1018,7 +1122,11 @@ fn compare(
         let mut raises = BTreeMap::new();
         for e in &session.events {
             if let Body::Source(s) = &e.event {
-                let raised = candidate.raises(s);
+                let raised = if s.classification.is_none() && !session.marked.contains(&e.seq) {
+                    candidate.raises_unclassified(s, baseline, sources_same)
+                } else {
+                    candidate.raises(s)
+                };
                 raises.insert(e.seq, raised);
                 read_rows.push((
                     e.seq,
@@ -1032,50 +1140,60 @@ fn compare(
             }
         }
         // Every decision of a session with another policy is unknown already.
-        let shell_newly_denied = shell_newly_denied
-            && session
-                .start
-                .is_some_and(|(_, sha, _)| sha == Some(baseline_sha256));
+        let same_policy = session
+            .start
+            .is_some_and(|(_, sha, _)| sha == Some(baseline_sha256));
+        let shell_newly_denied = shell_newly_denied && same_policy;
         // Why the recorded events stopped applying, once they have.
         let mut truncated: Option<Reason> = None;
         for e in &session.events {
             if let Body::Source(s) = &e.event {
-                // A tool the baseline did not gate leaves no decision record. If the candidate
-                // gates it, the recorded response shows a call it would have stopped.
-                let gated = s.channel == Channel::McpTool
-                    && baseline.sink_kind(s.server.as_ref(), s.tool.as_ref())
-                        == Some(SinkKind::Local)
-                    && candidate.sink_kind(s.server.as_ref(), s.tool.as_ref())
-                        != Some(SinkKind::Local);
-                let may_be_tainted = || {
-                    let revision = session.revision_before(e.seq);
-                    let state = candidate_state(session, &raises, unlinked_mark, revision, e.seq);
-                    state.0 != Some(false)
-                };
+                if truncated.is_some() {
+                    continue;
+                }
                 let shell = if shell_newly_denied {
                     s.is_open_shell_call()
                 } else {
                     Some(false)
                 };
-                if truncated.is_some() {
-                    continue;
+                // A tool the baseline did not gate leaves no decision record. If the candidate
+                // gates it, the recorded read shows a call it would have stopped.
+                let gated = match shell {
+                    None => Err(Reason::HookCallNotRecorded),
+                    Some(true) => Ok(Some(NewlyGated {
+                        verdict: Some(Verdict::Deny),
+                        by_hook: true,
+                    })),
+                    // Hooks admit by policy, so another policy says nothing about this call.
+                    Some(false) if s.channel == Channel::VendorHook && !same_policy => Ok(None),
+                    Some(false) => Ok(candidate.newly_gates(baseline, s, || {
+                        let revision = session.revision_before(e.seq);
+                        candidate_state(session, &raises, unlinked_mark, revision, e.seq).0
+                    })),
+                };
+                if let Ok(Some(call)) = &gated {
+                    impact.gated_call(e.seq, call);
                 }
-                if shell.is_none() {
-                    let why = Reason::HookCallNotRecorded;
+                let unsettled = match gated {
+                    Ok(None) => continue,
+                    Ok(Some(call)) if call.verdict.is_some() => None,
+                    Ok(Some(_)) => Some(Reason::PossiblyGatedCall),
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = unsettled {
                     undetermined.push((
                         e.seq,
                         json!({"event_ref": event_ref(e.seq), "session": id, "reason": why}),
                     ));
-                    truncated = Some(why);
-                } else if shell == Some(true) || (gated && may_be_tainted()) {
+                } else {
                     let row = json!({
                         "event_ref": event_ref(e.seq), "session": id,
                         "kind": "unrecorded_sink_call",
                     });
                     unrecorded.push((e.seq, row.clone()));
                     divergences.push((e.seq, row));
-                    truncated = Some(Reason::DependentOnDivergentPath);
                 }
+                truncated = Some(unsettled.unwrap_or(Reason::DependentOnDivergentPath));
                 continue;
             }
             let Some(c) = by_seq.get(&e.seq) else {
@@ -1129,6 +1247,7 @@ fn compare(
                 Err(why) => {
                     row["reason"] = json!(why);
                     *unknown_reasons.entry(name(&why)).or_default() += 1;
+                    impact.unknown(why);
                     // A call the supervisor never answered is refused under any policy.
                     if why != Reason::NotAPolicyDecision {
                         truncated = truncated.or(Some(Reason::DependentOnUnknownDecision));
@@ -1138,12 +1257,24 @@ fn compare(
                 Ok((was, now, facts, evidence)) => {
                     verdicts[was.verdict as usize].0 += 1;
                     verdicts[now.verdict as usize].1 += 1;
-                    if was.verdict == now.verdict {
+                    let changed = was.verdict != now.verdict;
+                    if changed {
+                        row["settings"] = json!(settings_behind(session, c, facts, &evidence));
+                    }
+                    let settled = Settled {
+                        was,
+                        now,
+                        facts,
+                        reads: &evidence,
+                        raises: &raises,
+                    };
+                    let policies = (baseline.cfg, candidate.cfg);
+                    impact.settled(session, c, &settled, policies);
+                    if !changed {
                         "unchanged"
                     } else {
                         let change = format!("{}->{}", name(&was.verdict), name(&now.verdict));
                         *transitions.entry(change.clone()).or_default() += 1;
-                        row["settings"] = json!(settings_behind(session, c, facts, &evidence));
                         divergences.push((
                             e.seq,
                             json!({
@@ -1188,6 +1319,7 @@ fn compare(
         "changes": transitions,
         "unknown_by_reason": unknown_reasons,
         "verdicts": {"recorded_prefix": firm},
+        "impact": impact.json(),
         "unrecorded_sink_calls": sorted(unrecorded),
         "reads": sorted(read_rows),
         "decisions": sorted(rows),
@@ -1298,6 +1430,21 @@ fn policy_view(cfg: &Config, names: &mut Aliases) -> Result<Value> {
         "trusted_read_hosts": trusted,
         "mcp_servers": servers,
     }))
+}
+
+/// The servers of both policies whose command differs. An export does not contain any command, but
+/// another one may start another server, so the export says where they differ.
+fn changed_server_commands(
+    baseline: &Config,
+    candidate: &Config,
+    names: &mut Aliases,
+) -> Vec<String> {
+    let changed = |was: &&McpServerConfig| {
+        let mut servers = candidate.mcp_servers.iter();
+        servers.any(|now| now.name == was.name && now.command != was.command)
+    };
+    let changed = baseline.mcp_servers.iter().filter(changed);
+    changed.map(|s| names.server(&s.name, true)).collect()
 }
 
 /// Every setting that differs, with the changed decisions it can explain.
@@ -1531,8 +1678,9 @@ fn render_into(out: &mut String, r: &Value) -> std::fmt::Result {
         Some("not_requested") => {}
         Some("refused") => writeln!(
             out,
-            "\n2. Candidate policy: NOT COMPARED\n   {}",
-            show(&c["why"])
+            "\n2. Candidate policy: NOT COMPARED\n   {}\n   All {} decisions stay uncertain, and so does the change in human review.",
+            show(&c["why"]),
+            f["decisions_total"]
         )?,
         _ => render_comparison(out, r)?,
     }
@@ -1550,8 +1698,16 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         "\n2. What would the candidate policy change?  {HYPOTHETICAL}\n   Candidate policy: {}",
         show(&r["candidate_policy"]["policy_sha256"])
     )?;
+    impact::render_summary(out, c)?;
     if rows(&c["changed_settings"]).next().is_none() {
         writeln!(out, "   The decision settings are identical.")?;
+    }
+    for server in rows(&c["impact"]["changed_server_commands"]) {
+        writeln!(
+            out,
+            "   CHANGED   the command of {}, which an export does not show",
+            show(server)
+        )?;
     }
     for s in rows(&c["changed_settings"]) {
         writeln!(
@@ -1610,6 +1766,7 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         }
         writeln!(out, "  sources: {}", sources(&d["candidate_input"]))?;
     }
+    impact::render_changes(out, r)?;
     let n = &c["counts"];
     writeln!(
         out,

@@ -16,6 +16,7 @@ import sys
 EVALUATOR = "taintlock.eval.v1"
 HYPOTHETICAL = "HYPOTHETICAL_FIXED_TRACE"
 MAX_BYTES = 256 * 1024 * 1024
+MAX_U64 = (1 << 64) - 1
 RULES = ["tier0_local", "tier0_llm_host", "clean_session_allow", "untrusted_sink_deny", "untrusted_sink_prompt"]
 SETTING = {
     "external_http_write": "external_write",
@@ -38,8 +39,15 @@ EVENTS = {
     "gap": "reason",
 }
 # Present only in some events or comparisons.
-HOOK_CALLS = "shell skill_shell refused_shell not_shell"
-OPTIONAL = "hook_call undetermined_calls"
+HOOK_CALLS = "shell skill_shell refused_shell refused_mcp not_shell"
+OPTIONAL = "hook_call undetermined_calls impact"
+# Why decisions stay uncertain, why one changes, and what the evidence behind a known one lacks.
+CAUSES = (
+    "evidence_incomplete recorded_differently no_policy_decision after_changed_decision after_unknown_decision "
+    "after_possibly_gated_call"
+)
+REASONS = "sink_action_changed sink_class_changed llm_host_list_changed source_class_changed"
+GAPS = "candidate_input_unsettled read_not_linked read_metadata_missing origin_not_reported read_class_unsettled"
 BUNDLE = (
     "report replay_schema_version label authority evaluator_version trace baseline_policy "
     "candidate_policy faithfulness comparison limitations events"
@@ -100,20 +108,29 @@ SERVER_SETTING = (
     rf"resource_rules(?:\.{ALIAS}\.(?:source|origin|order|tools|resources_read))?)?"
 )
 TOKEN = re.compile(
-    rf"(?:{ALIAS}|evt:\d{{1,18}}|(?:allow|prompt|deny)->(?:allow|prompt|deny)|\d+/\d+(?: \(\d+\.\d%\))?"
+    rf"(?:{ALIAS}|(?:allow|prompt|deny)->(?:allow|prompt|deny)|\d+/\d+(?: \(\d+\.\d%\))?"
     rf"|taint\.on_untrusted_read\.(?:{'|'.join(SETTING.values())})"
-    rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})"
+    rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})",
+    re.ASCII,
 )
+# A sequence number is any unsigned 64-bit number, written without leading zeros.
+EVENT = re.compile(r"evt:(0|[1-9][0-9]{0,19})")
 HASH = re.compile(r"[0-9a-f]{64}")
-# The only sentences an export contains, word for word.
-PROSE = {
-    "EXPERIMENTAL OFFLINE ANALYSIS (read-only; nothing was executed, sent or approved)",
-    "no recorded decision has enough evidence to compare",
-    "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first",
+# A server of the recorded policy. Only these can be listed as having another command.
+POLICY_SERVER = re.compile(r"srv:p[0-9]{1,9}")
+LABEL = "EXPERIMENTAL OFFLINE ANALYSIS (read-only; nothing was executed, sent or approved)"
+LIMITATIONS = [
     "Only recorded decisions are covered. Direct file reads and traffic outside TaintLock are not in the trace.",
     "Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and sink classes. Egress, secret and sandbox settings are not.",
     "Approvals and effects are shown as recorded. They are never predicted.",
     "The counts say which policy verdicts change on these recorded events, not what people or agents would have done next.",
+]
+# The only sentences an export contains, word for word.
+PROSE = {
+    LABEL,
+    *LIMITATIONS,
+    "no recorded decision has enough evidence to compare",
+    "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first",
 }
 HASH_KEYS = {"policy_sha256", "alias_policy_sha256"}
 WORDS = set(
@@ -129,12 +146,14 @@ WORDS = set(
     pre_human_verdict_ambiguous missing_replay_fields incomplete_record not_a_policy_decision
     evaluation_record_missing session_start_missing state_unknown_after_gap policy_unknown
     policy_hash_mismatch evaluator_version_mismatch candidate_input_not_recorded
-    dependent_on_divergent_path dependent_on_unknown_decision hook_call_not_recorded
+    dependent_on_divergent_path dependent_on_unknown_decision hook_call_not_recorded possibly_gated_call
     {HOOK_CALLS}
     local_read external_write exec GET POST PUT PATCH DELETE HEAD OPTIONS git gh ssh
     match mismatch insufficient_evidence faithful not_requested refused compared
     recorded_prefix truncated unchanged changed
-    decision unrecorded_sink_call""".split()
+    decision unrecorded_sink_call
+    {CAUSES} {REASONS} {GAPS} tightened relaxed added added_unconfirmed removed removed_unconfirmed same complete partial
+    possible review_required""".split()
 )
 KEYS = set(
     f"""{BUNDLE} {' '.join(EVENTS.values())} {OPTIONAL} type seq session task event verdict sink_kind state_seq
@@ -149,15 +168,31 @@ KEYS = set(
     unknown_by_reason verdicts recorded_prefix unrecorded_sink_calls changed_settings
     permitted review_required refused baseline candidate delta unchanged changed hypothetical unknown change basis
     baseline_class candidate_class candidate_raises candidate_input llm_host settings setting
-    supporting_events why""".split()
+    supporting_events why
+    tightened relaxed uncertain uncertain_by_cause human_review added added_unconfirmed removed removed_unconfirmed
+    newly_gated net_change net_change_min net_change_max newly_gated_calls confirmed possible refused_without_review calls result complete partial partial_decisions gaps
+    changed_decisions changed_server_commands direction review reasons""".split()
 )
+
+
+def is_token(text):
+    event = EVENT.fullmatch(text)
+    return int(event[1]) <= MAX_U64 if event else TOKEN.fullmatch(text) is not None
 
 
 def redaction_problems(value, key="", where="$"):
     """Yield the location of each value that is not allowed, without repeating the value."""
-    if isinstance(value, dict):
+    if key == "changed_server_commands":
+        # Any other alias, word or number here is not a server, so it is refused too.
+        if not isinstance(value, list):
+            yield f"{where}: not a list of server aliases"
+            return
+        for i, v in enumerate(value):
+            if not isinstance(v, str) or not POLICY_SERVER.fullmatch(v):
+                yield f"{where}[{i}]: not the alias of a server in the recorded policy"
+    elif isinstance(value, dict):
         for i, (k, v) in enumerate(value.items()):
-            if k in KEYS or k in WORDS or TOKEN.fullmatch(k):
+            if k in KEYS or k in WORDS or is_token(k):
                 yield from redaction_problems(v, k, f"{where}.{k}")
             else:
                 yield f"{where}: key {i + 1} is not in the export format"
@@ -167,7 +202,7 @@ def redaction_problems(value, key="", where="$"):
     elif isinstance(value, str):
         ok = (
             HASH.fullmatch(value) if key in HASH_KEYS
-            else value in WORDS or value in PROSE or TOKEN.fullmatch(value)
+            else value in WORDS or value in PROSE or is_token(value)
         )
         if key == "authority" and value != "none":
             ok = False
@@ -175,6 +210,8 @@ def redaction_problems(value, key="", where="$"):
             yield f"{where}: text that is not a known word, alias or policy hash"
     elif isinstance(value, float):
         yield f"{where}: a fractional number"
+    elif isinstance(value, int) and not -MAX_U64 <= value <= MAX_U64:
+        yield f"{where}: a number of more than 64 bits"
 
 
 def report(problems):

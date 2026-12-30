@@ -336,6 +336,10 @@ impl Importer {
             (AuditSurface::Shell, false) if boxed_shell => Some(HookCall::NotShell),
             (AuditSurface::Shell, true) => Some(HookCall::SkillShell),
             (AuditSurface::Shell, false) => Some(HookCall::Shell),
+            // Only a tool that the policy lists is recorded with its server.
+            (AuditSurface::Mcp, false) if text(d, "server").is_some() && refused() => {
+                Some(HookCall::RefusedMcp)
+            }
             (_, true) => None,
             (_, false) => Some(HookCall::NotShell),
         }
