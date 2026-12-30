@@ -112,7 +112,7 @@ class Session:
     def __init__(self):
         self.start = self.gap = None
         self.changes, self.conflict, self.events = {}, False, []
-        self.marked, self.trusted = set(), []
+        self.marked, self.unraised = set(), []
 
     def add(self, e):
         self.events.append(e)
@@ -124,8 +124,9 @@ class Session:
         elif body["type"] in ("taint_mark", "taint_clear") and body["state_seq"] is not None:
             self.conflict |= body["state_seq"] in self.changes
             self.changes[body["state_seq"]] = e
-        elif body["type"] == "source" and body["classification"] == "trusted":
-            self.trusted.append(e["seq"])
+        elif body["type"] == "source" and body["classification"] != "untrusted":
+            # Also a read without a recorded class, which must not pass for a trusted one.
+            self.unraised.append(e["seq"])
         if body["type"] == "taint_mark" and body["label"] == "untrusted":
             self.marked.add(body["source_seq"])
 
@@ -363,7 +364,7 @@ def candidate_reads(session, raises, e, revision):
         body = session.changes[n]["event"]
         if body["type"] == "taint_mark" and body["label"] == "untrusted" and body["source_seq"] is not None:
             found[body["source_seq"]] = raises[body["source_seq"]]
-    for seq in session.trusted:
+    for seq in session.unraised:
         if cleared_seq < seq < e["seq"] and seq not in session.marked:
             found[seq] = raises[seq]
     found = {seq: r for seq, r in found.items() if r is not False}

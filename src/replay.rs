@@ -618,6 +618,23 @@ impl Policy<'_> {
         };
         Some(class == TaintSourceClass::Untrusted && could_raise)
     }
+
+    /// The same for a read that has no mark and whose record does not give its class. Why it did
+    /// not taint is unknown, so it cannot count as clean where this policy may see it differently.
+    fn raises_unclassified(
+        &self,
+        s: &Source,
+        baseline: &Policy<'_>,
+        sources_same: bool,
+    ) -> Option<bool> {
+        let not_a_get =
+            s.channel == Channel::Http && s.method.as_deref().is_some_and(|m| m != "GET");
+        if sources_same || not_a_get {
+            return Some(false);
+        }
+        let class = self.classify(s)?;
+        (class == TaintSourceClass::Trusted || baseline.classify(s) == Some(class)).then_some(false)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -952,11 +969,12 @@ fn candidate_state(
             });
         }
     }
-    // Reads that were trusted when recorded have no mark, so only record order places them.
+    // Reads that were trusted when recorded have no mark, so only record order places them. The
+    // same goes for a read without a recorded class: leaving it out would call it trusted.
     let earlier = session.events.partition_point(|e| e.seq < before_seq);
     for e in &session.events[..earlier] {
         if let Body::Source(s) = &e.event {
-            if s.classification == Some(TaintSourceClass::Trusted)
+            if s.classification != Some(TaintSourceClass::Untrusted)
                 && cleared_seq.is_none_or(|c| e.seq > c)
                 && !session.marked.contains(&e.seq)
             {
@@ -1018,7 +1036,11 @@ fn compare(
         let mut raises = BTreeMap::new();
         for e in &session.events {
             if let Body::Source(s) = &e.event {
-                let raised = candidate.raises(s);
+                let raised = if s.classification.is_none() && !session.marked.contains(&e.seq) {
+                    candidate.raises_unclassified(s, baseline, sources_same)
+                } else {
+                    candidate.raises(s)
+                };
                 raises.insert(e.seq, raised);
                 read_rows.push((
                     e.seq,

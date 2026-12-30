@@ -26,6 +26,9 @@ If the candidate denies the shell and the recorded policy does not, the reader l
 stop there. At a built-in tool's event without a `hook_call` it must stop as well, and say that the
 call may have been a shell call.
 
+A read without a `classification` and without a taint mark is never taken as trusted. A decision that
+depends on it is `unknown`.
+
 ## When a read is not compared
 
 A read is `not_compared` if any of these holds. Otherwise it is a match or a mismatch.

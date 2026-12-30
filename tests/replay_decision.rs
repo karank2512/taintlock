@@ -1568,3 +1568,43 @@ fn the_reader_finds_a_hidden_shell_call_by_itself() {
         assert_eq!(inspect(&forged), Some(2), "{field}");
     }
 }
+
+#[test]
+fn a_read_without_a_recorded_class_is_unknown_and_never_trusted() {
+    // The handbook read was trusted, so it left no mark. Without its class nobody can say so.
+    let mut lines = exported("F5/5001");
+    assert_eq!(lines[2]["event"]["classification"], "trusted");
+    lines[2]["event"]["classification"] = Value::Null;
+    let dir = tempdir().unwrap();
+    let trace = write_trace(&dir, &lines);
+    let bundle = dir.path().join("bundle.json");
+    let more = ["--export-redacted", bundle.to_str().unwrap()];
+    let (report, code) = compare_with(&trace, "handbook-untrusted", &more);
+    assert_eq!(code, 0);
+    let row = decision(&report, "comparison", 2);
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["reason"], "candidate_input_not_recorded");
+    assert_eq!(row["candidate_input"]["untrusted_read"], Value::Null);
+    assert_reader_accepts(&bundle);
+
+    // It matters only to a policy that may see the read differently.
+    for same in [RECORDED, "shell-deny"] {
+        let (report, _) = compare_with(&trace, same, &[]);
+        assert_eq!(
+            decision(&report, "comparison", 2)["status"],
+            "unchanged",
+            "{same}"
+        );
+    }
+
+    // A read recorded without any metadata at all, and one whose tool is not known either.
+    for key in ["basis", "rule", "origin_status", "raised_state", "tool"] {
+        lines[2]["event"][key] = Value::Null;
+        let report = analyze_with(jsonl(&lines).as_bytes(), &policy("handbook-untrusted"));
+        assert_eq!(
+            decision(&report, "comparison", 2)["status"],
+            "unknown",
+            "{key}"
+        );
+    }
+}
