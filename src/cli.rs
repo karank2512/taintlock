@@ -13,6 +13,7 @@ use crate::compose::{self, ComposeRender};
 use crate::config::{AuthMode, Config, SandboxMode};
 use crate::demo::{
     handle_demo, run_demo_client, run_demo_mcp_server, run_demo_receiver, DemoArgs, DemoClientArgs,
+    DemoServerArgs,
 };
 use crate::error::{Result, TaintLockError};
 use crate::hook_adapter::{self, HookAdapterArgs};
@@ -110,7 +111,7 @@ pub enum Commands {
     Shim(ShimArgs),
     /// Internal `taintlock demo` fixture: local stdio MCP server.
     #[command(name = "__demo-mcp-server", hide = true)]
-    DemoMcpServer,
+    DemoMcpServer(DemoServerArgs),
     /// Internal `taintlock demo` fixture: deterministic client.
     #[command(name = "__demo-client", hide = true)]
     DemoClient(DemoClientArgs),
@@ -723,7 +724,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         },
         Commands::Shim(args) => execute_shim(&args.tool, &args.args),
         Commands::Demo(args) => handle_demo(args),
-        Commands::DemoMcpServer => run_demo_mcp_server(),
+        Commands::DemoMcpServer(args) => run_demo_mcp_server(args),
         Commands::DemoClient(args) => run_demo_client(args),
     }
 }

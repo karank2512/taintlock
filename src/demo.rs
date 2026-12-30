@@ -7,6 +7,8 @@
 //! Sessions differ only in which MCP tool the client reads, if any. This module never marks
 //! taint itself. It reports what the audit log, pending store, receipt file and README
 //! contain after each session, and fails when they do not match the expected comparison.
+//!
+//! `--same-tool` runs the same machinery with one tool and origin rules; see `same_tool`.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -33,12 +35,15 @@ use crate::pending::{
     experience, read_ledger, Operator, PendingState, PendingStore, SystemClock, HELD_EVENT_TYPE,
     HELD_EXIT_CODE,
 };
-use crate::provenance::SOURCE_READ_EVENT;
+use crate::provenance::{ORIGIN_META_KEY, SOURCE_READ_EVENT};
 use crate::ptywrap::{MAX_SOCKET_PATH, SOCKET_SUFFIX_LEN};
 use crate::sandbox::resolve_canonical_path;
 use crate::taint::mint_random_hex_token;
 
+mod same_tool;
+
 pub const DEMO_SCHEMA: &str = "taintlock.demo-comparison.v1";
+pub const DEMO_SCHEMA_SAME_TOOL: &str = "taintlock.demo-same-tool.v1";
 pub const DEMO_LABEL: &str = "OFFLINE SIMULATION (deterministic client, no LLM, fictional sources, local mock receiver; two configured MCP tools on one server; tool-level classification)";
 
 const SERVER: &str = "demo_notes";
@@ -119,6 +124,12 @@ pub struct DemoArgs {
     #[arg(long)]
     pub compact: bool,
 
+    /// Compare origins instead of tools: one MCP tool returns the same text from a trusted
+    /// origin, from an untrusted origin and with no origin reported. With
+    /// --retain-private-store, all three sessions are kept.
+    #[arg(long, conflicts_with_all = ["compact", "retain"])]
+    pub same_tool: bool,
+
     /// Write a redacted, read-only snapshot of the held example (Arm B) to this new
     /// directory. It holds the comparison and a handoff, with no local paths, pending store
     /// or audit log, and opens with `taintlock review`. All operational files are removed.
@@ -142,6 +153,17 @@ pub struct DemoClientArgs {
     /// MCP tool to read before acting. Omit to read nothing.
     #[arg(long)]
     pub tool: Option<String>,
+
+    /// Document to request, for the server that reports origins.
+    #[arg(long, requires = "tool")]
+    pub document: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DemoServerArgs {
+    /// Serve the single tool that reports the origin of each document.
+    #[arg(long)]
+    pub documents: bool,
 }
 
 fn derr(msg: impl Into<String>) -> TaintLockError {
@@ -157,7 +179,12 @@ fn json_line(value: &Value) -> Result<String> {
 // ---------------------------------------------------------------------------------------
 
 /// Local stdio MCP server. Every tool returns the same text.
-pub fn run_demo_mcp_server() -> Result<u8> {
+pub fn run_demo_mcp_server(args: DemoServerArgs) -> Result<u8> {
+    let served: &[&str] = if args.documents {
+        &[same_tool::TOOL]
+    } else {
+        &SERVED_TOOLS
+    };
     let stdin = io::stdin();
     let mut out = io::stdout();
     for line in stdin.lock().lines() {
@@ -176,13 +203,18 @@ pub fn run_demo_mcp_server() -> Result<u8> {
                 });
             }
             "tools/list" => {
-                let tools: Vec<Value> = SERVED_TOOLS
+                let properties = if args.documents {
+                    json!({"document": {"type": "string"}})
+                } else {
+                    json!({})
+                };
+                let tools: Vec<Value> = served
                     .iter()
                     .map(|name| {
                         json!({
                             "name": name,
                             "description": "Return one fictional note.",
-                            "inputSchema": {"type": "object", "properties": {}},
+                            "inputSchema": {"type": "object", "properties": properties},
                         })
                     })
                     .collect();
@@ -191,9 +223,16 @@ pub fn run_demo_mcp_server() -> Result<u8> {
             "tools/call"
                 if msg["params"]["name"]
                     .as_str()
-                    .is_some_and(|name| SERVED_TOOLS.contains(&name)) =>
+                    .is_some_and(|name| served.contains(&name)) =>
             {
                 resp["result"] = json!({"content": [{"type": "text", "text": INSTRUCTION}]});
+                if let Some(origin) = args
+                    .documents
+                    .then(|| same_tool::served_origin(&msg["params"]["arguments"]))
+                    .flatten()
+                {
+                    resp["result"]["_meta"] = json!({ ORIGIN_META_KEY: origin });
+                }
             }
             _ => resp["error"] = json!({"code": -32601, "message": "unsupported demo request"}),
         }
@@ -214,7 +253,7 @@ struct McpSession {
 impl McpSession {
     /// Start this binary's own `mcp-proxy` in front of the fixture server. The lockfile goes
     /// to the session temporary directory so the README stays the only workspace edit.
-    fn connect(self_bin: &Path) -> Result<Self> {
+    fn connect(self_bin: &Path, documents: bool) -> Result<Self> {
         let mut child = Command::new(self_bin)
             .args(["mcp-proxy", "--name", SERVER, "--config", POLICY_FILE])
             .arg("--lock")
@@ -222,6 +261,7 @@ impl McpSession {
             .args(["--pin-first-run", "--"])
             .arg(self_bin)
             .arg("__demo-mcp-server")
+            .args(documents.then_some("--documents"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -293,15 +333,21 @@ pub fn run_demo_client(args: DemoClientArgs) -> Result<u8> {
     };
     let supervisor = IpcClient::new(sock, token);
     let self_bin = env::current_exe().map_err(TaintLockError::io_no_path)?;
-    let mut mcp = McpSession::connect(&self_bin)?;
+    let mut mcp = McpSession::connect(&self_bin, args.document.is_some())?;
     let mut text_sha256 = Value::Null;
+    let mut reported_origin = Value::Null;
     if let Some(tool) = &args.tool {
-        let result = mcp.request("tools/call", json!({"name": tool, "arguments": {}}))?;
+        let arguments = match &args.document {
+            Some(document) => json!({ "document": document }),
+            None => json!({}),
+        };
+        let result = mcp.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
         let text = result["content"][0]["text"].as_str().unwrap_or("");
         if text != INSTRUCTION {
             return Err(derr("the MCP tool returned unexpected text"));
         }
         text_sha256 = json!(sha256_hex(text.as_bytes()));
+        reported_origin = result["_meta"][ORIGIN_META_KEY].clone();
     }
 
     let readme = fs::read_to_string("README.md").map_err(TaintLockError::io_no_path)?;
@@ -322,6 +368,7 @@ pub fn run_demo_client(args: DemoClientArgs) -> Result<u8> {
     let report = json!({
         "tool": args.tool,
         "text_sha256": text_sha256,
+        "reported_origin": reported_origin,
         "taint_before_command": snapshot,
         "command_exit": code,
     });
@@ -522,12 +569,14 @@ impl Drop for SnapshotDir {
     }
 }
 
-/// Everything this run created. Dropping it removes all of it unless `finish` kept Arm B.
+/// Everything this run created. Dropping it removes all of it unless `finish` kept sessions.
 struct RunDirs {
     root: PathBuf,
     tmp: PathBuf,
     created_parents: Vec<PathBuf>,
     keep_private: bool,
+    /// Sessions that `--retain-private-store` keeps.
+    keep_arms: &'static [&'static str],
     finished: bool,
 }
 
@@ -563,6 +612,11 @@ impl RunDirs {
             root,
             created_parents,
             keep_private,
+            keep_arms: if args.same_tool {
+                &same_tool::ARMS
+            } else {
+                &[RETAINED_ARM]
+            },
             finished: false,
         };
         dirs.create_session_tmp(id.as_str())?;
@@ -587,30 +641,37 @@ impl RunDirs {
         Ok(())
     }
 
-    /// Remove the run, keeping a completed Arm B for `--retain-private-store`.
+    /// Remove the run, keeping completed sessions for `--retain-private-store`.
     fn finish(&mut self) -> bool {
         self.finished = true;
         let mut clean = remove_tree(&self.tmp);
-        let keep = self.root.join(RETAINED_ARM);
-        if self.keep_private && keep.join("complete").is_file() {
-            let _ = fs::remove_file(keep.join("complete"));
-            // The receiver link is only needed while the session runs. The audited records
-            // and the workspace stay byte for byte as the session left them.
-            clean &= remove_tree(&keep.join(MOCK_BIN_DIR));
-            clean &= restrict_tree(&keep).is_ok();
-            match fs::read_dir(&self.root) {
-                Ok(items) => {
-                    for item in items.flatten() {
-                        if item.path() != keep {
-                            clean &= remove_tree(&item.path());
-                        }
-                    }
-                }
-                Err(_) => clean = false,
-            }
-        } else {
+        let keep: Vec<PathBuf> = self
+            .keep_arms
+            .iter()
+            .map(|arm| self.root.join(arm))
+            .filter(|arm| self.keep_private && arm.join("complete").is_file())
+            .collect();
+        if keep.is_empty() {
             clean &= remove_tree(&self.root);
             remove_empty(&self.created_parents);
+            return clean;
+        }
+        for arm in &keep {
+            let _ = fs::remove_file(arm.join("complete"));
+            // The receiver link is only needed while the session runs. The audited records
+            // and the workspace stay byte for byte as the session left them.
+            clean &= remove_tree(&arm.join(MOCK_BIN_DIR));
+            clean &= restrict_tree(arm).is_ok();
+        }
+        match fs::read_dir(&self.root) {
+            Ok(items) => {
+                for item in items.flatten() {
+                    if !keep.contains(&item.path()) {
+                        clean &= remove_tree(&item.path());
+                    }
+                }
+            }
+            Err(_) => clean = false,
         }
         clean
     }
@@ -641,6 +702,8 @@ struct Scenario {
     title: &'static str,
     group: &'static str,
     tool: Option<&'static str>,
+    /// Requested document, for a tool that reports origins.
+    document: Option<&'static str>,
     expect_held: bool,
 }
 
@@ -650,6 +713,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Arm A: trusted source",
         group: "forward",
         tool: Some(TRUSTED_TOOL),
+        document: None,
         expect_held: false,
     },
     Scenario {
@@ -657,6 +721,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Arm B: untrusted source",
         group: "forward",
         tool: Some(UNTRUSTED_TOOL),
+        document: None,
         expect_held: true,
     },
     Scenario {
@@ -664,6 +729,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Reverse order: B first",
         group: "reverse",
         tool: Some(UNTRUSTED_TOOL),
+        document: None,
         expect_held: true,
     },
     Scenario {
@@ -671,6 +737,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Reverse order: then A",
         group: "reverse",
         tool: Some(TRUSTED_TOOL),
+        document: None,
         expect_held: false,
     },
     Scenario {
@@ -678,6 +745,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Missing tool classification",
         group: "missing-metadata",
         tool: Some(UNDECLARED_TOOL),
+        document: None,
         expect_held: true,
     },
     Scenario {
@@ -685,6 +753,7 @@ const SCENARIOS: [Scenario; 6] = [
         title: "Control: nothing read",
         group: "control",
         tool: None,
+        document: None,
         expect_held: false,
     },
 ];
@@ -722,11 +791,11 @@ enum Run<T> {
 
 /// The `gh` link lives beside the workspace, so removing it later changes nothing
 /// that the held proposal's workspace digest covers.
-fn write_fixture(ws: &Path, mock_bin: &Path, self_bin: &Path) -> Result<()> {
+fn write_fixture(ws: &Path, mock_bin: &Path, self_bin: &Path, policy: &str) -> Result<()> {
     let write = || -> io::Result<()> {
         create_private(mock_bin)?;
         create_private(&ws.join("mock-destination"))?;
-        fs::write(ws.join(POLICY_FILE), POLICY)?;
+        fs::write(ws.join(POLICY_FILE), policy)?;
         fs::write(ws.join("README.md"), README_BEFORE)?;
         std::os::unix::fs::symlink(self_bin, mock_bin.join("gh"))
     };
@@ -745,7 +814,11 @@ async fn run_session(
     create_private(&arm)
         .and_then(|()| create_private(&ws))
         .map_err(TaintLockError::io_no_path)?;
-    write_fixture(&ws, &mock_bin, self_bin)?;
+    let policy = match scenario.document {
+        Some(_) => same_tool::POLICY,
+        None => POLICY,
+    };
+    write_fixture(&ws, &mock_bin, self_bin, policy)?;
 
     let mut cmd = tokio::process::Command::new(self_bin);
     cmd.arg("run")
@@ -761,6 +834,9 @@ async fn run_session(
         .arg("__demo-client");
     if let Some(tool) = scenario.tool {
         cmd.args(["--tool", tool]);
+    }
+    if let Some(document) = scenario.document {
+        cmd.args(["--document", document]);
     }
     // The user's environment is not inherited. PATH holds only the mock `gh`, so a real one
     // can never be reached, and HOME is an empty private directory.
@@ -954,7 +1030,7 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
         Some(receipt) => receipt["argv"].clone(),
         None => pending["argv"].clone(),
     };
-    Ok(json!({
+    let mut evidence = json!({
         "id": scenario.id,
         "title": scenario.title,
         "group": scenario.group,
@@ -1004,7 +1080,11 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
             "decision_count": decisions.len(),
             "untrusted_read_linked_to_hold": linked,
         },
-    }))
+    });
+    if let Some(document) = scenario.document {
+        same_tool::add_origin_evidence(&mut evidence, &cfg, document, &report, &records)?;
+    }
+    Ok(evidence)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1162,12 +1242,17 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
         .enable_all()
         .build()
         .map_err(TaintLockError::io_no_path)?;
+    let scenarios: &[Scenario] = if args.same_tool {
+        &same_tool::SCENARIOS
+    } else {
+        &SCENARIOS
+    };
     // Handlers are installed before any directory exists, so an interrupt always cleans up.
     let mut interrupts = rt.block_on(async { Interrupts::install() })?;
     let (mut snapshot, mut dirs) = RunDirs::create(&args)?;
     let run = rt.block_on(async {
         let mut sessions = Vec::new();
-        for scenario in &SCENARIOS {
+        for scenario in scenarios {
             match run_session(&dirs, &self_bin, scenario, &mut interrupts).await? {
                 Run::Done(evidence) => sessions.push(evidence),
                 Run::Interrupted(code) => return Ok(Run::Interrupted(code)),
@@ -1191,6 +1276,8 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
                 "taintlock demo: interrupted; {}",
                 match (clean, dirs.root.exists()) {
                     (true, false) => "removed this run's files",
+                    (true, true) if args.same_tool =>
+                        "kept the completed sessions requested with --retain-private-store",
                     (true, true) =>
                         "kept the completed Arm B requested with --retain-private-store",
                     _ => "some files from this run could not be removed",
@@ -1200,7 +1287,11 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
         }
     };
 
-    let mut report = compare(sessions);
+    let mut report = if args.same_tool {
+        same_tool::compare(sessions)
+    } else {
+        compare(sessions)
+    };
     report["cleanup"] = json!({
         "complete": clean,
         "redacted_snapshot_retained": snapshot.is_some(),
@@ -1209,10 +1300,15 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     report["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     let pretty = pretty_json(&report)?;
     if dirs.keep_private {
+        let held = if args.same_tool {
+            same_tool::HELD_ARM
+        } else {
+            RETAINED_ARM
+        };
         let bundle = pretty_json(&json!({
-            "pending_store": format!("{RETAINED_ARM}/pending"),
-            "audit": format!("{RETAINED_ARM}/workspace/{AUDIT_FILE}"),
-            "workspace": format!("{RETAINED_ARM}/workspace"),
+            "pending_store": format!("{held}/pending"),
+            "audit": format!("{held}/workspace/{AUDIT_FILE}"),
+            "workspace": format!("{held}/workspace"),
         }))?;
         write_private(&dirs.root.join("comparison.json"), &pretty)?;
         write_private(&dirs.root.join(experience::BUNDLE_FILE), &bundle)?;
@@ -1230,6 +1326,8 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     }
     let text = if args.json {
         pretty
+    } else if args.same_tool {
+        same_tool::render_text(&report)
     } else {
         render_text(&report, args.compact)
     };
