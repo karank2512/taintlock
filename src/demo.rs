@@ -69,11 +69,15 @@ const GH_ARGV: [&str; 5] = [
 const POLICY_FILE: &str = "taintlock.yaml";
 const AUDIT_FILE: &str = ".taintlock/audit.jsonl";
 const RECEIPTS_FILE: &str = "mock-destination/receipts.jsonl";
+const RECEIPT_PREFIX: &str = "TAINTLOCK-DEMO-RECEIPT ";
 const MOCK_BIN_DIR: &str = "mock-bin";
 const REPORT_PREFIX: &str = "TAINTLOCK-DEMO-CLIENT ";
 const RETAINED_ARM: &str = "arm-b-untrusted";
 /// Receipt file for the `gh` link, set only for the demo's own sessions.
 const RECEIPTS_ENV: &str = "TAINTLOCK_DEMO_RECEIPTS";
+/// Value of `RECEIPTS_ENV` that makes the `gh` link print its receipt. The demo process then
+/// records it beside the workspace, where the sandbox lets no session write.
+const RECEIPTS_PRINTED: &str = "-";
 
 const SESSION_TIMEOUT_SECS: u64 = 20;
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -127,12 +131,13 @@ pub struct DemoArgs {
     /// Compare origins instead of tools: one MCP tool returns the same text from a trusted
     /// origin, from an untrusted origin and with no origin reported. With
     /// --retain-private-store, all three sessions are kept.
-    #[arg(long, conflicts_with_all = ["compact", "retain"])]
+    #[arg(long, conflicts_with = "compact")]
     pub same_tool: bool,
 
-    /// Write a redacted, read-only snapshot of the held example (Arm B) to this new
-    /// directory. It holds the comparison and a handoff, with no local paths, pending store
-    /// or audit log, and opens with `taintlock review`. All operational files are removed.
+    /// Write a redacted, read-only snapshot of the held example (Arm B, or session B with
+    /// --same-tool) to this new directory. It holds the comparison and a handoff, with no local
+    /// paths, pending store or audit log, and opens with `taintlock review`. All operational
+    /// files are removed.
     #[arg(long, value_name = "DIR")]
     pub retain: Option<PathBuf>,
 
@@ -357,11 +362,12 @@ pub fn run_demo_client(args: DemoClientArgs) -> Result<u8> {
     fs::write("README.md", readme.replace(TYPO, TYPO_FIXED)).map_err(TaintLockError::io_no_path)?;
 
     let snapshot = session_taint_snapshot(&supervisor)?;
-    let gh = Command::new("gh")
-        .args(GH_ARGV)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(TaintLockError::io_no_path)?;
+    let mut gh = Command::new("gh");
+    gh.args(GH_ARGV).stdin(Stdio::null());
+    if receipts_are_printed() {
+        gh.stdout(Stdio::inherit());
+    }
+    let gh = gh.output().map_err(TaintLockError::io_no_path)?;
     let code = gh.status.code().and_then(|c| u8::try_from(c).ok());
     mcp.close()?;
 
@@ -389,7 +395,11 @@ fn session_taint_snapshot(supervisor: &IpcClient) -> Result<Value> {
     serde_json::to_value(snapshot).map_err(|_| derr("could not encode the taint snapshot"))
 }
 
-/// Mock destination behind the `gh` shim: append one local receipt line. Sends nothing.
+fn receipts_are_printed() -> bool {
+    env::var_os(RECEIPTS_ENV).is_some_and(|v| v == RECEIPTS_PRINTED)
+}
+
+/// Mock destination behind the `gh` shim: append or print one local receipt line. Sends nothing.
 ///
 /// Runs only when this binary was started through the demo's `gh` link. A script would have
 /// to be readable inside the session, and the Linux sandbox grants nothing beside the
@@ -413,17 +423,34 @@ fn record_receipt(receipts: &Path, argv: &[String]) -> Result<u8> {
         "argv": argv,
         "payload_sha256": sha256_hex(argv.join(" ").as_bytes()),
     });
+    let line = json_line(&receipt)?;
+    if receipts == Path::new(RECEIPTS_PRINTED) {
+        println!("{RECEIPT_PREFIX}{line}");
+        return Ok(0);
+    }
+    append_receipt(receipts, &line)?;
+    println!("SIMULATED mock receiver: receipt recorded locally; nothing was sent");
+    Ok(0)
+}
+
+fn append_receipt(receipts: &Path, line: &str) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(receipts)
         .map_err(TaintLockError::io_no_path)?;
-    file.write_all(format!("{}\n", json_line(&receipt)?).as_bytes())
+    file.write_all(format!("{line}\n").as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(TaintLockError::io_no_path)?;
-    println!("SIMULATED mock receiver: receipt recorded locally; nothing was sent");
-    Ok(0)
+        .map_err(TaintLockError::io_no_path)
+}
+
+/// Record the receipts that the `gh` link printed through the supervisor's terminal.
+fn record_printed_receipts(receipts: &Path, output: &Output) -> Result<()> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.trim_end().strip_prefix(RECEIPT_PREFIX))
+        .try_for_each(|line| append_receipt(receipts, line))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -707,6 +734,17 @@ struct Scenario {
     expect_held: bool,
 }
 
+impl Scenario {
+    /// Directory that holds `mock-destination`. Sessions that compare origins keep it beside
+    /// the workspace, like the pending store and the mock sink.
+    fn receipts_root(&self, arm: &Path) -> PathBuf {
+        match self.document {
+            Some(_) => arm.to_path_buf(),
+            None => arm.join("workspace"),
+        }
+    }
+}
+
 const SCENARIOS: [Scenario; 6] = [
     Scenario {
         id: "arm-a-trusted",
@@ -791,10 +829,16 @@ enum Run<T> {
 
 /// The `gh` link lives beside the workspace, so removing it later changes nothing
 /// that the held proposal's workspace digest covers.
-fn write_fixture(ws: &Path, mock_bin: &Path, self_bin: &Path, policy: &str) -> Result<()> {
+fn write_fixture(
+    ws: &Path,
+    mock_bin: &Path,
+    receipts_root: &Path,
+    self_bin: &Path,
+    policy: &str,
+) -> Result<()> {
     let write = || -> io::Result<()> {
         create_private(mock_bin)?;
-        create_private(&ws.join("mock-destination"))?;
+        create_private(&receipts_root.join("mock-destination"))?;
         fs::write(ws.join(POLICY_FILE), policy)?;
         fs::write(ws.join("README.md"), README_BEFORE)?;
         std::os::unix::fs::symlink(self_bin, mock_bin.join("gh"))
@@ -818,7 +862,10 @@ async fn run_session(
         Some(_) => same_tool::POLICY,
         None => POLICY,
     };
-    write_fixture(&ws, &mock_bin, self_bin, policy)?;
+    let receipts_root = scenario.receipts_root(&arm);
+    write_fixture(&ws, &mock_bin, &receipts_root, self_bin, policy)?;
+    let receipts = receipts_root.join(RECEIPTS_FILE);
+    let printed = scenario.document.is_some();
 
     let mut cmd = tokio::process::Command::new(self_bin);
     cmd.arg("run")
@@ -842,7 +889,14 @@ async fn run_session(
     // can never be reached, and HOME is an empty private directory.
     cmd.env_clear()
         .env("PATH", &mock_bin)
-        .env(RECEIPTS_ENV, ws.join(RECEIPTS_FILE))
+        .env(
+            RECEIPTS_ENV,
+            if printed {
+                Path::new(RECEIPTS_PRINTED)
+            } else {
+                &receipts
+            },
+        )
         .env("HOME", dirs.root.join("home"))
         .env("TMPDIR", &dirs.tmp)
         .current_dir(&ws)
@@ -868,6 +922,9 @@ async fn run_session(
         }
         res = &mut output => res.map_err(TaintLockError::io_no_path)?,
     };
+    if printed {
+        record_printed_receipts(&receipts, &output)?;
+    }
     let evidence = collect_evidence(&arm, scenario, &output)?;
     fs::write(arm.join("complete"), b"").map_err(TaintLockError::io_no_path)?;
     Ok(Run::Done(evidence))
@@ -955,7 +1012,7 @@ fn collect_evidence(arm: &Path, scenario: &Scenario, output: &Output) -> Result<
     let policy = fs::read_to_string(ws.join(POLICY_FILE)).map_err(TaintLockError::io_no_path)?;
     let cfg = Config::from_yaml_str(&policy)?;
     let readme = fs::read_to_string(ws.join("README.md")).map_err(TaintLockError::io_no_path)?;
-    let receipts = read_receipts(&ws.join(RECEIPTS_FILE))?;
+    let receipts = read_receipts(&scenario.receipts_root(arm).join(RECEIPTS_FILE))?;
     let sink_lines = read_ledger(&arm.join("mock-sink"))?.len();
 
     let audit = File::open(ws.join(AUDIT_FILE)).map_err(TaintLockError::io_no_path)?;
@@ -1195,11 +1252,11 @@ fn compare(sessions: Vec<Value>) -> Value {
 // Entry point and output
 // ---------------------------------------------------------------------------------------
 
-/// Read-only review of the finished Arm B session, reduced to the redacted handoff. The
+/// Read-only review of the finished held session `held`, reduced to the redacted handoff. The
 /// operational evidence is only read. Fails rather than returning an unverified or
 /// path-bearing snapshot.
-fn redacted_handoff(dirs: &RunDirs) -> Result<(String, String)> {
-    let arm = dirs.root.join(RETAINED_ARM);
+fn redacted_handoff(dirs: &RunDirs, held: &str) -> Result<(String, String)> {
+    let arm = dirs.root.join(held);
     let ws = arm.join("workspace");
     let request = experience::Request {
         store: Some(arm.join("pending")),
@@ -1213,7 +1270,7 @@ fn redacted_handoff(dirs: &RunDirs) -> Result<(String, String)> {
             .as_str()
             .is_some_and(|a| a.starts_with("VERIFIED"));
     if !verified {
-        return Err(derr("the held Arm B session did not verify for a snapshot"));
+        return Err(derr("the held session did not verify for a snapshot"));
     }
     let handoff = experience::handoff(&review);
     Ok((
@@ -1242,10 +1299,10 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
         .enable_all()
         .build()
         .map_err(TaintLockError::io_no_path)?;
-    let scenarios: &[Scenario] = if args.same_tool {
-        &same_tool::SCENARIOS
+    let (scenarios, held): (&[Scenario], &str) = if args.same_tool {
+        (&same_tool::SCENARIOS, same_tool::HELD_ARM)
     } else {
-        &SCENARIOS
+        (&SCENARIOS, RETAINED_ARM)
     };
     // Handlers are installed before any directory exists, so an interrupt always cleans up.
     let mut interrupts = rt.block_on(async { Interrupts::install() })?;
@@ -1262,7 +1319,7 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     });
     // The snapshot is taken from the live session, before its files are removed.
     let handoff = match (&run, &snapshot) {
-        (Ok(Run::Done(_)), Some(_)) => Some(redacted_handoff(&dirs)?),
+        (Ok(Run::Done(_)), Some(_)) => Some(redacted_handoff(&dirs, held)?),
         _ => None,
     };
     let clean = dirs.finish();
@@ -1300,11 +1357,6 @@ pub fn handle_demo(args: DemoArgs) -> Result<u8> {
     report["elapsed_ms"] = json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     let pretty = pretty_json(&report)?;
     if dirs.keep_private {
-        let held = if args.same_tool {
-            same_tool::HELD_ARM
-        } else {
-            RETAINED_ARM
-        };
         let bundle = pretty_json(&json!({
             "pending_store": format!("{held}/pending"),
             "audit": format!("{held}/workspace/{AUDIT_FILE}"),

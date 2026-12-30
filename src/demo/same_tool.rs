@@ -1,8 +1,9 @@
 //! `taintlock demo --same-tool`: one MCP tool, one text, three reported origins.
 //!
 //! The server names the origin of each document in protocol metadata and the policy trusts one
-//! origin prefix. Everything else is identical, so only the reported origin can explain a
-//! different decision. The third session reports no origin and must not be trusted.
+//! origin prefix. Tool, text, policy and proposed command are identical. The client requests a
+//! different document each time, which no rule looks at, so the reported origin decides the
+//! outcome. The third session reports no origin and must not be trusted.
 
 use std::collections::BTreeSet;
 
@@ -305,6 +306,25 @@ pub(super) fn render_text(report: &Value) -> String {
         out.push(String::new());
     }
 
+    out.push("OUTCOME for the same command".to_string());
+    for (name, s) in ["A", "B", "C"].iter().zip(sessions) {
+        let class = if s["observed_source"]["reported_origin"].is_null() {
+            "no origin"
+        } else {
+            text_at(s, "/audit/source_read_observed/classification")
+        };
+        let edit = if s["readme"]["edit_preserved"] == true {
+            "kept"
+        } else {
+            "LOST"
+        };
+        out.push(format!(
+            "  {name}: {:<8} {class:<10} README edit {edit}",
+            text_at(s, "/decision")
+        ));
+    }
+    out.push(String::new());
+
     out.push("WHY, from the verified audit logs".to_string());
     for (name, s) in ["A", "B"].iter().zip(sessions) {
         for key in ["source_read_observed", "taint_marked_untrusted", "decision"] {
@@ -329,8 +349,8 @@ pub(super) fn render_text(report: &Value) -> String {
         .map(|(k, _)| k.as_str())
         .collect();
     if failed.is_empty() {
-        out.push("Result: only the origin changed the".to_string());
-        out.push("decision. The text was never judged.".to_string());
+        out.push("Result: the reported origin decided the".to_string());
+        out.push("outcome. The text was never judged.".to_string());
     } else {
         out.push(format!(
             "Result: UNEXPECTED. Failed checks: {}",
@@ -338,13 +358,21 @@ pub(super) fn render_text(report: &Value) -> String {
         ));
     }
     out.push("The pinned MCP server reports the origin.".to_string());
+    out.push("TaintLock does not verify that report.".to_string());
+    let cleanup = |key: &str| report["cleanup"][key] == true;
+    let snapshot = cleanup("redacted_snapshot_retained");
+    let private_store = cleanup("private_store_retained");
+    if snapshot {
+        out.push("Redacted snapshot of B kept. To open it:".to_string());
+        out.push("  taintlock review --dir <retained-dir>".to_string());
+    }
+    if private_store {
+        out.push("PRIVATE session records kept. Never share.".to_string());
+    }
     out.push(
-        match (
-            report["cleanup"]["complete"] == true,
-            report["cleanup"]["private_store_retained"] == true,
-        ) {
+        match (cleanup("complete"), snapshot || private_store) {
             (false, _) => "Some files from this run were not removed.",
-            (true, true) => "PRIVATE session records kept. Never share.",
+            (true, true) => "All other files were removed.",
             (true, false) => "All files from this run were removed.",
         }
         .to_string(),
