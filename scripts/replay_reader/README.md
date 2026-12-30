@@ -37,23 +37,29 @@ file.
 
 A read without a `classification` and without a taint mark is never taken as trusted. A decision that
 depends on it is `unknown`. The reader accepts `candidate_raises: false` for it only if the policies have
-the same hosts and MCP servers, the read was an HTTP request other than GET, the candidate trusts it, or
-the recorded policy gives it the same class. It works out that last class itself.
+the same hosts and MCP servers with the same commands, the read was an HTTP request other than GET, the
+candidate trusts it, or the recorded policy gives it the same class. It works out that last class itself.
+
+An export contains no server command. `comparison.impact.changed_server_commands` lists the servers whose
+command differs between the policies, because another command may start another server. If it lists any,
+the sources count as changed: neither such a read nor a taint mark that names no read is then known to
+mean the same under the candidate.
 
 ## Exports of 0.1.0
 
 A comparison without `impact` is one that TaintLock 0.1.0 wrote. The reader checks it by what that
 version did, and exits `0` if it is consistent. That version took some things as known that a current
-export leaves open. If the policies differ in their hosts or MCP servers, the reader prints a `NOTE
+export leaves open. If the exported hosts or MCP servers differ, the reader prints a `NOTE
 older export` for each of these, and the results after it may be too certain:
 
 * a read without a recorded class, or a trusted HTTP read without a method, that counts as clean
 * a hooked MCP call that the candidate gates, at which the comparison did not stop
 * a call listed as newly gated that only may be
 
-Compare the original trace again with a current TaintLock to settle them. The notes depend on
-`impact` being absent, so a current export with `impact` removed is read as an older one. Where the two
-versions differ in a result, it then fails the check.
+That version did not say whether a server command differs, so for a difference only there the reader
+cannot print a note. Compare the original trace again with a current TaintLock to settle all of these.
+The notes depend on `impact` being absent, so a current export with `impact` removed is read as an older
+one. Where the two versions differ in a result, it then fails the check.
 
 In a 0.1.0 trace, `not_shell` also stands for a listed MCP tool that a hook refused whatever its class.
 Such a call may be named as gated although it never ran.
@@ -66,7 +72,8 @@ A read is `not_compared` if any of these holds. Otherwise it is a match or a mis
 * The event has no `classification`, or `session_policy` is `false`: the component that classified
   it used another policy.
 * It is not a `local_file` read or a built-in tool's `vendor_hook` read, and the header's `alias_policy_sha256` is not `baseline_policy`.
-  The aliases then number the names of some other policy.
+  The aliases then number the names of some other policy. For the same reason a decision about an HTTP
+  host is then `incomplete_record` if its verdict depends on whether that host is an LLM host.
 * An `http` read has no `host`.
 * An MCP read has no `server` or one that is not in the policy, or a tool read has no `tool`.
 * A resource rule covers the tool or `resources/read`, and the event has no `origin_status`, or it
@@ -83,8 +90,9 @@ missing evidence: the host is untrusted and the tool gets the server's default c
 ## What is taken as given
 
 The reader shows that a bundle agrees with itself, not that its events happened. How the
-candidate policy classifies each read (`candidate_class`), its other inputs (`candidate_input`) and the
-settings listed for each decision come from the bundle. They can depend on names that an export leaves
+candidate policy classifies each read (`candidate_class`, unless both policies are exported with the
+same hosts and MCP servers), the sink kind and LLM host in `candidate_input`, the settings listed for each
+decision and `changed_server_commands` come from the bundle. The first four can depend on names that an export leaves
 out. So can the gating of an MCP call by the proxy, which is taken as given only if the recorded policy
 does not name the tool and the candidate names a new one, or if the session had another policy. Whether
 a read taints the session must fit its stated class.

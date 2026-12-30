@@ -161,7 +161,7 @@ KEYS = set(
     supporting_events why
     tightened relaxed uncertain uncertain_by_cause human_review added added_unconfirmed removed removed_unconfirmed
     newly_gated net_change net_change_min net_change_max newly_gated_calls confirmed possible refused_without_review calls result complete partial partial_decisions gaps
-    changed_decisions direction review reasons""".split()
+    changed_decisions changed_server_commands direction review reasons""".split()
 )
 
 

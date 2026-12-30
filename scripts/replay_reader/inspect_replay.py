@@ -41,7 +41,7 @@ COMPARISON = (
 )
 IMPACT = (
     "unchanged tightened relaxed uncertain uncertain_by_cause human_review newly_gated_calls evidence "
-    "changed_decisions"
+    "changed_decisions changed_server_commands"
 )
 MISMATCHED = "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first"
 NO_EVIDENCE = "no recorded decision has enough evidence to compare"
@@ -283,6 +283,8 @@ def fraction(part, whole):
 def verify_baseline(bundle, sessions):
     """Return each decision's own result and every disagreement with the bundle."""
     policy, problems, results = bundle["baseline_policy"], [], {}
+    # Aliases numbered by another policy name no host or server of this one.
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == policy["policy_sha256"]
     rows = {r["event_ref"]: r for r in bundle["faithfulness"]["decisions"]}
     proposals = [e for e in bundle["events"] if e["event"]["type"] == "sink_proposal"]
     if len(rows) != len(bundle["faithfulness"]["decisions"]) or list(rows) != refs(e["seq"] for e in proposals):
@@ -295,16 +297,16 @@ def verify_baseline(bundle, sessions):
         else:
             reads = session.reads_at(recorded["state_seq"])
             llm = body["surface"] == "http" and body["host"] in policy["llm_hosts"]
-            if body["surface"] == "http" and body["host"] is None:
+            if body["surface"] == "http" and (body["host"] is None or not usable):
                 llm = None
             verdict = evaluate_partly_known(policy, recorded["sink_kind"], bool(reads), llm)
             if verdict is None:
                 reason = "incomplete_record"
                 results[ref] = ("insufficient_evidence", reason, None)
         if not reason:
-            server = policy["mcp_servers"].get(body["server"])
+            server = policy["mcp_servers"].get(body["server"]) if usable else None
             configured = recorded["sink_kind"]
-            if server:
+            if server and body["tool"] is not None:
                 tool = server["tools"].get(body["tool"])
                 configured = SINK_CLASS[tool["sink"] if tool else server["default_sink"]]
             same = verdict == (recorded["verdict"], recorded["rule"]) and configured == recorded["sink_kind"]
@@ -460,10 +462,27 @@ def newly_gates(bundle, session, raises, e):
     return verdict and verdict[0], hook
 
 
-def same_sources(bundle):
+def same_exported_sources(bundle):
     """Whether both policies are exported with the same hosts and MCP servers."""
     baseline, candidate = bundle["baseline_policy"], bundle["candidate_policy"]
     return all(same(baseline[key], candidate[key]) for key in ("llm_hosts", "trusted_read_hosts", "mcp_servers"))
+
+
+def same_sources(bundle):
+    """The same, also in the server commands, which are not exported. TaintLock 0.1.0 did not say so."""
+    impact = bundle["comparison"].get("impact")
+    return same_exported_sources(bundle) and not (impact and impact["changed_server_commands"])
+
+
+def check_server_commands(bundle):
+    """The servers whose command differs: each once, and only servers that both policies have."""
+    if "impact" not in bundle["comparison"]:
+        return []
+    given = bundle["comparison"]["impact"].get("changed_server_commands")
+    both = set(bundle["baseline_policy"]["mcp_servers"]) & set(bundle["candidate_policy"]["mcp_servers"])
+    if isinstance(given, list) and len(set(given)) == len(given) and set(given) <= both:
+        return []
+    return ["comparison.impact.changed_server_commands does not list servers of both policies"]
 
 
 def unclassified_raises(bundle, body, now):
@@ -483,6 +502,8 @@ def unclassified_raises(bundle, body, now):
 def check_raises(bundle, sessions):
     """Check whether each read taints under the candidate, given the class the bundle states for it."""
     rows, legacy = bundle["comparison"]["reads"], "impact" not in bundle["comparison"]
+    baseline, alike, unchanged = bundle["baseline_policy"], same_exported_sources(bundle), same_sources(bundle)
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
     reads = [e for e in bundle["events"] if e["event"]["type"] == "source"]
     if [r["event_ref"] for r in rows] != refs(e["seq"] for e in reads):
         return ["the comparison does not list every read exactly once"]
@@ -490,9 +511,11 @@ def check_raises(bundle, sessions):
     for e, row in zip(reads, rows):
         body, now, given = e["event"], row["candidate_class"], row["candidate_raises"]
         was = body["classification"]
+        # Policies that are exported alike class every read alike, so here the class is not taken as given.
+        if alike and now != classify(baseline, body, usable):
+            problems.append(f"evt:{e['seq']}: the candidate's class of the read differs")
         if was is None and e["seq"] not in sessions[e["session"]].marked:
-            # Policies that are exported alike can still differ in a setting that an export leaves out.
-            ok = legacy or given is unclassified_raises(bundle, body, now) or (given is False and same_sources(bundle))
+            ok = legacy or given is (False if unchanged else unclassified_raises(bundle, body, now))
         elif now is None:
             ok = given is None
         elif now == "trusted":
@@ -672,6 +695,8 @@ def verify_impact(bundle, known, reasons, gated):
             "partial_decisions": [row for _, row in sorted(partial, key=lambda p: p[0])],
         },
         "changed_decisions": [row for _, row in sorted(changed, key=lambda c: c[0])],
+        # Only the exporter sees the commands. `check_server_commands` has checked the form.
+        "changed_server_commands": impact["changed_server_commands"],
     }, "comparison.impact") + (["comparison.impact has unknown fields"] if set(impact) != set(IMPACT.split()) else [])
 
 
@@ -684,7 +709,7 @@ def verify_comparison(bundle, sessions, baseline):
     if len(rows) != len(c["decisions"]) or list(rows) != list(baseline):
         problems.append("the comparison does not list every recorded decision exactly once")
         return problems
-    problems += check_raises(bundle, sessions)
+    problems += check_server_commands(bundle) or check_raises(bundle, sessions)
     if problems:
         return problems
     raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
@@ -692,7 +717,7 @@ def verify_comparison(bundle, sessions, baseline):
         e["seq"] for e in bundle["events"]
         if e["event"]["type"] == "taint_mark" and e["event"]["label"] == "untrusted" and e["event"]["source_seq"] is None
     }
-    legacy = "impact" not in c
+    legacy, stands = "impact" not in c, True if same_sources(bundle) else None
     calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
     stated = {} if legacy else {r["event_ref"]: r["verdict"] for r in c["impact"]["newly_gated_calls"]["calls"]}
     undetermined = []
@@ -739,8 +764,10 @@ def verify_comparison(bundle, sessions, baseline):
                     return problems + [f"{ref}: the bundle gives up on a decision that this reader can check"]
                 given = row["candidate_input"]
                 now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
-                if not unlinked:
-                    label, reads = candidate_reads(session, raises, e, body["recorded"]["state_seq"])
+                # A mark without a read stands only if no source setting differs. For an export of 0.1.0
+                # that is not known.
+                if not (legacy and unlinked):
+                    label, reads = candidate_reads(session, raises, e, body["recorded"]["state_seq"], stands)
                     if label != given["untrusted_read"] or not same_evidence(given, reads):
                         problems.append(f"{ref}: candidate source evidence differs")
                 if now:
@@ -874,6 +901,8 @@ def show(bundle, baseline, notes):
     if c["status"] == "compared":
         for s in c["changed_settings"]:
             print(f"Changed setting {s['setting']}: {json.dumps(s['baseline'])} -> {json.dumps(s['candidate'])}")
+        for server in c.get("impact", {}).get("changed_server_commands", []):
+            print(f"Changed setting: the command of {server}, which the export does not show")
         first = (c["first_divergence"] or {}).get("event_ref", "none")
         n = c["counts"]
         print(f"First divergence: {first} ({HYPOTHETICAL})")

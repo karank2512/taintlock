@@ -949,8 +949,22 @@ pub fn analyze(
                 baseline,
                 aliases: &trace.aliases,
             };
-            let mut diff = compare(&sessions, &checked, &policy, &baseline_sha, &candidate);
+            // The reader of an export makes the same comparison, so it uses only what is exported.
+            let restarted = changed_server_commands(baseline, cfg, &mut names);
+            let sources_same = restarted.is_empty()
+                && ["llm_hosts", "trusted_read_hosts", "mcp_servers"]
+                    .iter()
+                    .all(|key| baseline_view[key] == view[key]);
+            let mut diff = compare(
+                &sessions,
+                &checked,
+                &policy,
+                &baseline_sha,
+                &candidate,
+                sources_same,
+            );
             diff["status"] = json!("compared");
+            diff["impact"]["changed_server_commands"] = json!(restarted);
             diff["changed_settings"] = changed_settings(&baseline_view, &view, &diff["decisions"]);
             candidate_view = Some(view);
             diff
@@ -1074,12 +1088,15 @@ fn candidate_state(
 /// other. No recorded human outcome (approved, not approved, or held because no review was
 /// available) settles what would have followed, so the rest of the session is unknown.
 /// `hypothetical` counts evaluations past a divergence. This version makes none, so it is 0.
+///
+/// `sources_same`: hosts and MCP servers are the same, also in what an export leaves out.
 fn compare(
     sessions: &BTreeMap<&str, Session<'_>>,
     checked: &[Checked<'_>],
     baseline: &Policy<'_>,
     baseline_sha256: &str,
     candidate: &Policy<'_>,
+    sources_same: bool,
 ) -> Value {
     let mut rows: Vec<(u64, Value)> = Vec::new();
     let mut divergences: Vec<(u64, Value)> = Vec::new();
@@ -1095,10 +1112,6 @@ fn compare(
     let mut verdicts = [(0i64, 0i64); 3];
     let mut impact = Impact::default();
     // A mark with no linked read cannot be reclassified by a changed source setting.
-    let sources_same = baseline.cfg.taint.trusted_read_hosts
-        == candidate.cfg.taint.trusted_read_hosts
-        && baseline.cfg.egress.llm_hosts == candidate.cfg.egress.llm_hosts
-        && baseline.cfg.mcp_servers == candidate.cfg.mcp_servers;
     let unlinked_mark = sources_same.then_some(true);
     // Under `deny` a hook refuses each shell call at its own mark, also in a clean session. Any
     // other rule lets it run and leaves no decision.
@@ -1419,6 +1432,21 @@ fn policy_view(cfg: &Config, names: &mut Aliases) -> Result<Value> {
     }))
 }
 
+/// The servers of both policies whose command differs. An export does not contain any command, but
+/// another one may start another server, so the export says where they differ.
+fn changed_server_commands(
+    baseline: &Config,
+    candidate: &Config,
+    names: &mut Aliases,
+) -> Vec<String> {
+    let changed = |was: &&McpServerConfig| {
+        let mut servers = candidate.mcp_servers.iter();
+        servers.any(|now| now.name == was.name && now.command != was.command)
+    };
+    let changed = baseline.mcp_servers.iter().filter(changed);
+    changed.map(|s| names.server(&s.name, true)).collect()
+}
+
 /// Every setting that differs, with the changed decisions it can explain.
 fn changed_settings(baseline: &Value, candidate: &Value, decisions: &Value) -> Value {
     fn leaves(at: String, v: &Value, out: &mut BTreeMap<String, Value>) {
@@ -1673,6 +1701,13 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
     impact::render_summary(out, c)?;
     if rows(&c["changed_settings"]).next().is_none() {
         writeln!(out, "   The decision settings are identical.")?;
+    }
+    for server in rows(&c["impact"]["changed_server_commands"]) {
+        writeln!(
+            out,
+            "   CHANGED   the command of {}, which an export does not show",
+            show(server)
+        )?;
     }
     for s in rows(&c["changed_settings"]) {
         writeln!(

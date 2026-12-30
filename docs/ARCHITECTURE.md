@@ -730,7 +730,9 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
   executes untrusted, a hook would now mark the session before it decides that same call. Replay
   evaluates the call as the MCP proxy would, without that mark.
 * Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and
-  sink classes. Egress, secret and sandbox settings are not.
+  sink classes. Egress, secret and sandbox settings are not. If a server's command differs, the server
+  is named in `impact.changed_server_commands` without the command, and evidence that depends on both
+  policies having the same servers is unknown.
 * Exports replace names with aliases and omit paths, payloads, action hashes, session ids and
   times. `--export-trace` writes the redacted JSONL trace alone. `host:p0` is position 0 in the
   recorded policy's sorted hosts, so only someone with that policy can read it back. Some

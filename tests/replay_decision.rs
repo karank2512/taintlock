@@ -2776,3 +2776,155 @@ fn an_unclassified_read_is_clean_only_where_both_policies_class_it_alike() {
         assert!(error.contains("evt:1: whether the read taints"), "{error}");
     }
 }
+
+/// The disagreements the reader names for a bundle it refuses.
+fn refused(bundle: &Value) -> Vec<String> {
+    let out = inspect(bundle);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert!(out.stdout.is_empty());
+    error.lines().skip(1).map(str::to_string).collect()
+}
+
+fn renumber(lines: &mut [Value]) {
+    lines[0]["records"] = json!(lines.len() - 1);
+    for (seq, line) in lines[1..].iter_mut().enumerate() {
+        line["seq"] = json!(seq);
+    }
+}
+
+#[test]
+fn a_changed_server_command_is_exported_and_leaves_an_unclassified_read_unknown() {
+    // The first read of F5/5001 again, without its class, right before the session ends.
+    let mut lines = exported("F5/5001");
+    let mut read = lines[2].clone();
+    assert_eq!(read["event"]["server"], "srv:p0");
+    read["event"]["classification"] = Value::Null;
+    let end = lines.len() - 1;
+    assert_eq!(lines[end]["event"]["type"], "session_end");
+    lines.insert(end, read);
+    renumber(&mut lines);
+    let dir = tempdir().unwrap();
+    let trace = write_trace(&dir, &lines);
+
+    let clean = "DISAGREES: evt:9: whether the read taints under the candidate differs";
+    let command = edited_policy(|c| c.mcp_servers[0].command = vec!["other-server".to_string()]);
+    // `compare_edited` has the reader accept the genuine export.
+    let (bundle, text) = compare_edited(&trace, &command);
+    let c = &bundle["comparison"];
+    assert_eq!(c["changed_settings"], json!([]));
+    assert_eq!(c["impact"]["changed_server_commands"], json!(["srv:p0"]));
+    assert_eq!(c["impact"]["unchanged"], 3);
+    let row = &c["reads"][2];
+    assert_eq!(row["event_ref"], "evt:9");
+    assert_eq!(row["candidate_class"], Value::Null);
+    assert_eq!(row["candidate_raises"], Value::Null);
+    assert!(text.contains("CHANGED   the command of srv:p0"));
+    let shown = String::from_utf8(inspect(&bundle).stdout).unwrap();
+    assert!(shown.contains("the command of srv:p0"));
+    assert!(!bundle.to_string().contains("other-server"));
+
+    let mut forged = bundle.clone();
+    forged["comparison"]["reads"][2]["candidate_raises"] = json!(false);
+    assert_eq!(refused(&forged), [clean]);
+    // Another class does not help. The export shows that both policies class the read alike.
+    forged["comparison"]["reads"][2]["candidate_class"] = json!("trusted");
+    assert_eq!(
+        refused(&forged),
+        ["DISAGREES: evt:9: the candidate's class of the read differs"]
+    );
+    // Without the changed command the same read would have to be clean.
+    let mut forged = bundle.clone();
+    forged["comparison"]["impact"]["changed_server_commands"] = json!([]);
+    assert_eq!(refused(&forged), [clean]);
+    for value in [Value::Null, json!(["srv:p9"]), json!(["srv:p0", "srv:p0"])] {
+        forged["comparison"]["impact"]["changed_server_commands"] = value;
+        let error = &refused(&forged)[0];
+        assert!(error.contains("does not list servers"), "{error}");
+    }
+
+    // The order of servers and hosts decides nothing and is not exported.
+    let reordered = edited_policy(|c| {
+        c.mcp_servers.reverse();
+        c.egress.llm_hosts.reverse();
+        c.taint.trusted_read_hosts.reverse();
+    });
+    for candidate in [policy(RECORDED), reordered] {
+        let (bundle, _) = compare_edited(&trace, &candidate);
+        let c = &bundle["comparison"];
+        assert_eq!(c["impact"]["changed_server_commands"], json!([]));
+        assert_eq!(c["reads"][2]["candidate_raises"], false);
+    }
+}
+
+#[test]
+fn a_mark_without_a_read_stands_only_if_no_server_command_changed() {
+    let mut lines = exported("F5/5001");
+    let mark = lines
+        .iter_mut()
+        .find(|l| l["event"]["label"] == "untrusted");
+    mark.unwrap()["event"]["source_seq"] = Value::Null;
+    let dir = tempdir().unwrap();
+    let trace = write_trace(&dir, &lines);
+    let command = edited_policy(|c| c.mcp_servers[0].command = vec!["other-server".to_string()]);
+    for (candidate, given, forged) in [
+        (policy(RECORDED), json!(true), Value::Null),
+        (command, Value::Null, json!(true)),
+    ] {
+        let (mut bundle, _) = compare_edited(&trace, &candidate);
+        let rows = bundle["comparison"]["decisions"].as_array_mut().unwrap();
+        let label = &mut rows[1]["candidate_input"]["untrusted_read"];
+        assert_eq!(*label, given);
+        *label = forged;
+        let error = refused(&bundle).join("\n");
+        assert!(
+            error.contains("candidate source evidence differs"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn aliases_of_another_policy_name_nothing_for_the_reader_either() {
+    let args = [
+        "--baseline-policy",
+        &policy_path(RECORDED),
+        "--candidate-policy",
+        &policy_path(RECORDED),
+    ];
+    let export = |lines: &[Value]| {
+        let dir = tempdir().unwrap();
+        let bundle = dir.path().join("out.json");
+        let more = ["--export-redacted", bundle.to_str().unwrap()];
+        let out = replay(&write_trace(&dir, lines), &[&args[..], &more].concat());
+        assert!(
+            matches!(out.status.code(), Some(0 | 4)),
+            "{:?}",
+            out.status.code()
+        );
+        assert_reader_accepts(&bundle);
+        serde_json::from_slice::<Value>(&fs::read(&bundle).unwrap()).unwrap()
+    };
+    for case in manifest() {
+        let name = case["file"].as_str().unwrap().trim_end_matches(".jsonl");
+        let mut lines = exported(name);
+        let known = export(&lines);
+        lines[0]["alias_policy_sha256"] = json!("0".repeat(64));
+        let genuine = export(&lines);
+        if name != "F4/4001" {
+            continue;
+        }
+        // Whether these hosts are LLM hosts is unknown now, and with it both decisions.
+        let excluded = &genuine["faithfulness"]["excluded_by_reason"];
+        assert_eq!(*excluded, json!({"incomplete_record": 2}));
+        // The results of the export whose aliases can be read, with the read totals corrected.
+        let mut forged = known.clone();
+        forged["trace"]["header"] = genuine["trace"]["header"].clone();
+        forged["faithfulness"]["reads"] = genuine["faithfulness"]["reads"].clone();
+        let error = refused(&forged);
+        for seq in [8, 12] {
+            let line = format!("DISAGREES: evt:{seq}: this reader finds insufficient_evidence, the bundle says otherwise");
+            assert!(error.contains(&line), "{error:?}");
+        }
+    }
+}
