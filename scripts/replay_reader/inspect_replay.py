@@ -15,6 +15,7 @@ Exit codes: 0 consistent, 2 not a version 1 export, 3 results disagree, 5 redact
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -31,6 +32,8 @@ from check_redaction import (  # noqa: E402
 
 SCHEMA = 1
 MAX_EVIDENCE = 8
+# Ways tried in which servers may share the names of tools. See `resolutions`.
+MAX_RESOLUTIONS = 1000
 # Reported by a hook, but not as a call that was about to run.
 NO_CALL = ("orphan_completion", "resumed_context")
 SINK_CLASS = {"none": "local", "local_read": "local", "external_write": "mcp_external_write", "exec": "mcp_exec"}
@@ -375,6 +378,47 @@ def tools_of(server):
     return set(server["tools"]).union(*(r["tools"] for r in server["resource_rules"].values()))
 
 
+def all_tools(policy):
+    return set().union(*map(tools_of, policy["mcp_servers"].values()))
+
+
+def policy_alias(alias):
+    """The alias as the exported policies write it. TaintLock reads the numbers of a `p` alias, so `srv:p01` is
+    `srv:p1`. Every other alias, also of a session, task or action, is only text."""
+    return re.sub("(?<![0-9])0+(?=[0-9])", "", alias) if alias is not None and ":p" in alias else alias
+
+
+def resolutions(bundle):
+    """Give each read and decision the `names` to look up in the policies. The aliases as recorded stay as they are.
+
+    TaintLock resolves a tool alias to a name, then looks for that name in the server of the event. If the
+    alias numbers a tool of another server, the export does not say whether both have a tool of that name.
+    So this sets the names once for each possible answer, first for none, and the caller tries them.
+    """
+    baseline, candidate = bundle["baseline_policy"], bundle["candidate_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
+    bodies = [e["event"] for e in bundle["events"] if "server" in e["event"]]
+    for body in bodies:
+        body["names"] = {key: policy_alias(body[key]) for key in ("host", "server", "tool")}
+    pairs = {(body["names"]["server"], body["names"]["tool"]) for body in bodies}
+    servers = baseline["mcp_servers"]
+    elsewhere = sorted(
+        (server, tool) for server, tool in pairs
+        if usable and server in servers and tool in all_tools(baseline) and not tool.startswith(f"tool:{server[4:]}.")
+    )
+    options = []
+    for server, _ in elsewhere:
+        here = [p["mcp_servers"][server] for p in (baseline, candidate) if p and server in p["mcp_servers"]]
+        options.append([None, *sorted(set().union(*map(tools_of, here)))])
+    for choice in itertools.islice(itertools.product(*options), MAX_RESOLUTIONS):
+        shared = {pair: tool for pair, tool in zip(elsewhere, choice) if tool}
+        for body in bodies:
+            names = body["names"]
+            names["tool"] = policy_alias(body["tool"])
+            names["tool"] = shared.get((names["server"], names["tool"]), names["tool"])
+        yield
+
+
 def classify(policy, body, aliases_usable, baseline):
     """The class a policy gives a read, or None if the export does not settle it."""
     channel = body["channel"]
@@ -388,8 +432,8 @@ def classify(policy, body, aliases_usable, baseline):
     if channel == "http":
         if body["host"] is None:
             return None
-        return "trusted" if body["host"] in policy["llm_hosts"] + policy["trusted_read_hosts"] else "untrusted"
-    server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
+        return "trusted" if body["names"]["host"] in policy["llm_hosts"] + policy["trusted_read_hosts"] else "untrusted"
+    server, tool = policy["mcp_servers"].get(body["names"]["server"]), body["names"]["tool"]
     if server is None or (channel != "mcp_resource" and tool is None):
         return None
 
@@ -401,7 +445,7 @@ def classify(policy, body, aliases_usable, baseline):
         # A hook runs before the tool, so no origin is known yet.
         if channel == "vendor_hook":
             return "untrusted"
-        before = baseline["mcp_servers"].get(body["server"])
+        before = baseline["mcp_servers"].get(body["names"]["server"])
         return by_origin(before and rules_of(before), rules, covers, body)
     if channel != "mcp_resource" and tool in server["tools"]:
         return server["tools"][tool]["source"]
@@ -425,20 +469,19 @@ def candidate_classes(bundle, session, body):
         known = baseline["llm_hosts"] + baseline["trusted_read_hosts"]
         listed = candidate["llm_hosts"] + candidate["trusted_read_hosts"]
         # A host that only the candidate lists may be the unnamed one of the trace.
-        open_ = body["host"] not in known + listed and not set(listed) <= set(known)
+        open_ = body["names"]["host"] not in known + listed and not set(listed) <= set(known)
     else:
-        open_ = channel != "mcp_resource" and tool_unnamed(bundle, body)
+        open_ = channel != "mcp_resource" and tool_unnamed(candidate, baseline, body)
     return [now, None] if open_ else [now]
 
 
-def tool_unnamed(bundle, body):
-    """Whether a tool may be one that only the candidate names, for a server of the candidate."""
-    server = bundle["candidate_policy"]["mcp_servers"].get(body["server"])
-    if server is None or body["tool"] is None:
+def tool_unnamed(policy, baseline, body):
+    """Whether a tool may be one that only this policy names, for a server of this policy."""
+    server, tool = policy["mcp_servers"].get(body["names"]["server"]), body["names"]["tool"]
+    if server is None or tool is None or tool in all_tools(baseline) | all_tools(policy):
         return False
-    before = bundle["baseline_policy"]["mcp_servers"].get(body["server"])
-    known = tools_of(before) if before else set()
-    return body["tool"] not in known and not tools_of(server) <= known
+    before = baseline["mcp_servers"].get(body["names"]["server"])
+    return not tools_of(server) <= (tools_of(before) if before else set())
 
 
 def check_reads(bundle, sessions):
@@ -518,7 +561,7 @@ def replayed(policy, session, body, usable, untrusted):
     if body["server"] is not None and body["tool"] is not None and usable:
         configured = mcp_sink(policy, policy, body)
     kinds = [kind or configured or {"http": "external_http_write", "shell": "shell_network_write"}.get(body["surface"])]
-    llm = [body["host"] in policy["llm_hosts"]]
+    llm = [body["names"]["host"] in policy["llm_hosts"]]
     if body["surface"] != "http":
         llm = [False]
     elif body["host"] is None or not usable:
@@ -665,17 +708,12 @@ UNSAID = object()
 
 def mcp_sink(policy, baseline, body):
     """The sink kind a policy gives an MCP tool, or None if it does not have the server."""
-    server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
+    server, tool = policy["mcp_servers"].get(body["names"]["server"]), body["names"]["tool"]
     if server is None:
         return None
     if tool in server["tools"]:
         return SINK_CLASS[server["tools"][tool]["sink"]]
-    # A tool the recorded policy does not name may be one that only this policy names.
-    before = baseline["mcp_servers"].get(body["server"])
-    known = tools_of(before) if before else set()
-    if tool not in known and not tools_of(server) <= known:
-        return UNSAID
-    return SINK_CLASS[server["default_sink"]]
+    return UNSAID if tool_unnamed(policy, baseline, body) else SINK_CLASS[server["default_sink"]]
 
 
 def candidate_facts(bundle, body):
@@ -689,15 +727,16 @@ def candidate_facts(bundle, body):
     else:
         kinds = [mcp_sink(candidate, baseline, body)]
         if kinds == [UNSAID]:
-            kinds = [None, SINK_CLASS[candidate["mcp_servers"][body["server"]]["default_sink"]]]
+            kinds = [None, SINK_CLASS[candidate["mcp_servers"][body["names"]["server"]]["default_sink"]]]
     if body["surface"] != "http":
         return kinds, [False]
     if body["host"] is None or not usable:
         return kinds, [None]
-    if body["host"] in candidate["llm_hosts"]:
+    host = body["names"]["host"]
+    if host in candidate["llm_hosts"]:
         return kinds, [True]
     known = baseline["llm_hosts"] + baseline["trusted_read_hosts"]
-    return kinds, [False] if body["host"] in known or set(candidate["llm_hosts"]) <= set(known) else [False, None]
+    return kinds, [False] if host in known or set(candidate["llm_hosts"]) <= set(known) else [False, None]
 
 
 def newly_gates(bundle, session, raises, e):
@@ -717,7 +756,8 @@ def newly_gates(bundle, session, raises, e):
     recorded = session.start["event"]["policy_sha256"] if session.start else None
     if hook and recorded != baseline["policy_sha256"]:
         return False
-    server, tool = baseline["mcp_servers"].get(body["server"]), body["tool"]
+    name, tool = body["names"]["server"], body["names"]["tool"]
+    server = baseline["mcp_servers"].get(name)
     if server is None:
         # In a session with another policy the names are not numbered by this one.
         return UNSAID if recorded not in (None, baseline["policy_sha256"]) else False
@@ -727,7 +767,7 @@ def newly_gates(bundle, session, raises, e):
         # A hook admits only tools that the policy lists.
         if tool not in server["tools"]:
             return False
-        if tool not in candidate["mcp_servers"].get(body["server"], {"tools": {}})["tools"]:
+        if tool not in candidate["mcp_servers"].get(name, {"tools": {}})["tools"]:
             return "deny", True
     kind = mcp_sink(candidate, baseline, body)
     if kind in ("local", UNSAID):
@@ -1274,8 +1314,14 @@ def main():
         sessions = {}
         for e in data["events"]:
             sessions.setdefault(e["session"], Session(legacy)).add(e)
-        baseline, problems = verify_baseline(data, sessions)
-        problems += verify_comparison(data, sessions, baseline)
+        problems = None
+        for _ in resolutions(data):
+            baseline, found = verify_baseline(data, sessions)
+            found += verify_comparison(data, sessions, baseline)
+            # If nothing fits, the closest answer says what is wrong.
+            problems = found if problems is None else min(problems, found, key=len)
+            if not problems:
+                break
         if problems:
             print("integrity mismatch: the bundle disagrees with its own events; its results are not shown", file=sys.stderr)
             for p in problems[:50]:

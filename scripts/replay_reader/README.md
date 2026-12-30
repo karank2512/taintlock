@@ -22,7 +22,13 @@ Each row about a decision or a read is compared as a whole. A field that is null
 missing and a field that does not belong there are three different things, and `true` is not the number 1.
 So a decision has a `reason` in the comparison only if its result is `unknown`, and evidence
 only if the candidate was applied to it. The header, the events and the policies are the input. In them
-the reader checks the fields, their types and the allowed values.
+the reader checks the fields, their types and the allowed values. A sequence number may be any unsigned
+64-bit number, so an `evt:` reference has up to 20 digits.
+
+An alias with a `p` stands for a position in the recorded policy. TaintLock reads its numbers, so
+`srv:p01`, `host:p00` and `tool:p01.02` in a trace mean `srv:p1`, `host:p0` and `tool:p1.2`, and the reader
+looks them up in the policies in the same way. The export repeats them as they were written, and so must
+the results. Every other alias is only text: `session:01` is not `session:1`.
 
 Each `source` event is classified again under `baseline_policy`. `faithfulness.reads` must state
 exactly the resulting `total`, `matches`, `not_compared` and `mismatches`.
@@ -124,5 +130,10 @@ answer:
   `candidate_class` may be any class or null for a read that depends on a name, and the gating of an MCP call by the proxy is taken from the
   bundle. So is what replay would give a decision on an unnumbered host or server, if some value of the
   missing name leads to it. No such decision is compared.
+
+* An event names a server and the number of a tool of another server. TaintLock then looks for a tool of
+  that name in the named server, and the export does not say whether both have one. The reader accepts the
+  results if one answer fits the whole export. It tries at most 1000 combinations, first that no
+  name is shared, and refuses the export if none of them fits. TaintLock never writes such an event for an audit log.
 
 Whether a read taints the session must fit its stated class in every case.

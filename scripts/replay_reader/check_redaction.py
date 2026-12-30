@@ -16,6 +16,7 @@ import sys
 EVALUATOR = "taintlock.eval.v1"
 HYPOTHETICAL = "HYPOTHETICAL_FIXED_TRACE"
 MAX_BYTES = 256 * 1024 * 1024
+MAX_U64 = (1 << 64) - 1
 RULES = ["tier0_local", "tier0_llm_host", "clean_session_allow", "untrusted_sink_deny", "untrusted_sink_prompt"]
 SETTING = {
     "external_http_write": "external_write",
@@ -107,11 +108,13 @@ SERVER_SETTING = (
     rf"resource_rules(?:\.{ALIAS}\.(?:source|origin|order|tools|resources_read))?)?"
 )
 TOKEN = re.compile(
-    rf"(?:{ALIAS}|evt:\d{{1,18}}|(?:allow|prompt|deny)->(?:allow|prompt|deny)|\d+/\d+(?: \(\d+\.\d%\))?"
+    rf"(?:{ALIAS}|(?:allow|prompt|deny)->(?:allow|prompt|deny)|\d+/\d+(?: \(\d+\.\d%\))?"
     rf"|taint\.on_untrusted_read\.(?:{'|'.join(SETTING.values())})"
     rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})",
     re.ASCII,
 )
+# A sequence number is any unsigned 64-bit number, written without leading zeros.
+EVENT = re.compile(r"evt:(0|[1-9][0-9]{0,19})")
 HASH = re.compile(r"[0-9a-f]{64}")
 # A server of the recorded policy. Only these can be listed as having another command.
 POLICY_SERVER = re.compile(r"srv:p[0-9]{1,9}")
@@ -172,6 +175,11 @@ KEYS = set(
 )
 
 
+def is_token(text):
+    event = EVENT.fullmatch(text)
+    return int(event[1]) <= MAX_U64 if event else TOKEN.fullmatch(text) is not None
+
+
 def redaction_problems(value, key="", where="$"):
     """Yield the location of each value that is not allowed, without repeating the value."""
     if key == "changed_server_commands":
@@ -184,7 +192,7 @@ def redaction_problems(value, key="", where="$"):
                 yield f"{where}[{i}]: not the alias of a server in the recorded policy"
     elif isinstance(value, dict):
         for i, (k, v) in enumerate(value.items()):
-            if k in KEYS or k in WORDS or TOKEN.fullmatch(k):
+            if k in KEYS or k in WORDS or is_token(k):
                 yield from redaction_problems(v, k, f"{where}.{k}")
             else:
                 yield f"{where}: key {i + 1} is not in the export format"
@@ -194,7 +202,7 @@ def redaction_problems(value, key="", where="$"):
     elif isinstance(value, str):
         ok = (
             HASH.fullmatch(value) if key in HASH_KEYS
-            else value in WORDS or value in PROSE or TOKEN.fullmatch(value)
+            else value in WORDS or value in PROSE or is_token(value)
         )
         if key == "authority" and value != "none":
             ok = False
@@ -202,6 +210,8 @@ def redaction_problems(value, key="", where="$"):
             yield f"{where}: text that is not a known word, alias or policy hash"
     elif isinstance(value, float):
         yield f"{where}: a fractional number"
+    elif isinstance(value, int) and not -MAX_U64 <= value <= MAX_U64:
+        yield f"{where}: a number of more than 64 bits"
 
 
 def report(problems):

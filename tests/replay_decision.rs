@@ -3394,3 +3394,286 @@ fn an_alias_has_only_ascii_digits() {
     assert_eq!(redaction_checker(&path).status.code(), Some(5));
     assert_not_shown(&forged, "another script");
 }
+
+/// The same aliases with leading zeros. Those of a session, a task or an action are only text.
+fn padded(lines: &[Value], width: usize) -> Vec<Value> {
+    let mut lines = lines.to_vec();
+    for line in &mut lines[1..] {
+        for key in ["host", "server", "tool", "rule"] {
+            let Some(alias) = line["event"][key].as_str() else {
+                continue;
+            };
+            let (kind, numbers) = alias.split_at(alias.find(':').unwrap() + 2);
+            let numbers: Vec<String> = numbers
+                .split('.')
+                .map(|n| format!("{n:0>width$}"))
+                .collect();
+            line["event"][key] = json!(format!("{kind}{}", numbers.join(".")));
+        }
+    }
+    lines
+}
+
+/// Without the events and without what repeats an alias of an event.
+fn results(bundle: &Value) -> Value {
+    let mut bundle = bundle.clone();
+    bundle["events"] = Value::Null;
+    for row in bundle["comparison"]["decisions"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("settings");
+    }
+    for setting in bundle["comparison"]["changed_settings"]
+        .as_array_mut()
+        .unwrap()
+    {
+        setting["supporting_events"] = Value::Null;
+    }
+    bundle
+}
+
+#[test]
+fn a_policy_alias_with_leading_zeros_is_the_same_position() {
+    use taintlock::config::TaintSinkClass;
+    let candidates = [
+        policy(RECORDED),
+        policy("shell-deny"),
+        policy("handbook-untrusted"),
+        no_trusted_hosts(),
+        issues_as(TaintSinkClass::ExternalWrite, true),
+    ];
+    let mut kinds = BTreeSet::new();
+    for name in ["F5/5001", "F4/4001", "F2/2002", "F7/7001"] {
+        let lines = exported(name);
+        for candidate in &candidates {
+            let dir = tempdir().unwrap();
+            let (plain, _) = compare_edited(&write_trace(&dir, &lines), candidate);
+            for width in [2, 9] {
+                let edited = padded(&lines, width);
+                let (bundle, _) = compare_edited(&write_trace(&dir, &edited), candidate);
+                assert_eq!(results(&bundle), results(&plain), "{name}");
+                for event in bundle["events"].as_array().unwrap() {
+                    for key in ["host", "server", "tool", "rule"] {
+                        // Repeated as written.
+                        if let Some(alias) = event["event"][key].as_str() {
+                            let (kind, number) = alias.split_at(alias.find(':').unwrap() + 2);
+                            assert!(number.len() >= width && number.starts_with('0'), "{alias}");
+                            kinds.insert(kind.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for kind in ["host:p", "srv:p", "tool:p", "rule:p"] {
+        assert!(kinds.contains(kind), "{kind}: {kinds:?}");
+    }
+}
+
+#[test]
+fn a_false_result_or_another_position_is_refused_with_leading_zeros_too() {
+    let mut lines = exported("F5/5001");
+    let call = lines.iter_mut().find(|l| l["seq"] == 7).unwrap();
+    assert_eq!(call["event"]["server"], "srv:p1");
+    call["event"]["server"] = json!("srv:p01");
+    let dir = tempdir().unwrap();
+    let (bundle, _) = compare_edited(&write_trace(&dir, &lines), &policy(RECORDED));
+    let input = "/comparison/decisions/2/candidate_input";
+    assert_eq!(bundle.pointer(input).unwrap()["sink_kind"], "mcp_exec");
+    for kind in [json!("local"), json!("mcp_external_write"), Value::Null] {
+        assert!(refused(&with(&bundle, input, "sink_kind", kind))[0].contains("sink kind"));
+    }
+    for (key, alias) in [
+        ("server", "srv:p00"),
+        ("server", "srv:p02"),
+        ("server", "srv:p10"),
+        ("tool", "tool:p01.00"),
+        ("tool", "tool:p01.30"),
+    ] {
+        let forged = with(&bundle, "/events/7/event", key, json!(alias));
+        assert!(!refused(&forged).is_empty(), "{alias}");
+    }
+    // Too many digits, no number, or a sign: TaintLock reads none of these.
+    for alias in ["srv:p0000000001", "srv:p", "srv:p+1", "srv:p0x1", "srv:p 1"] {
+        let forged = with(&bundle, "/events/7/event", "server", json!(alias));
+        assert_eq!(inspect(&forged).status.code(), Some(2), "{alias}");
+        let trace = with(&lines[8], "/event", "server", json!(alias));
+        let edited = [&lines[..8], &[trace], &lines[9..]].concat();
+        let args = ["--policy", &policy_path(RECORDED)];
+        let out = replay(&write_trace(&dir, &edited), &args);
+        assert_eq!(out.status.code(), Some(1), "{alias}");
+    }
+
+    // A session is not a position. The call and its copy are in another one, which has no start.
+    let mut lines = exported("F5/5001");
+    for line in &mut lines[8..10] {
+        line["session"] = json!("session:00");
+    }
+    let (bundle, _) = compare_edited(&write_trace(&dir, &lines), &policy(RECORDED));
+    let row = decision(&bundle, "faithfulness", 7);
+    assert_eq!(row["reason"], "session_start_missing");
+    assert_eq!(bundle["trace"]["sessions"], 2);
+}
+
+#[test]
+fn a_tool_number_of_another_server_stands_for_its_name() {
+    // Both servers have a tool `read_glossary`, and the call names one server and the other's number.
+    let shared = |sink| {
+        edited_policy(|c| {
+            let mut tool = c.mcp_servers[1].tools["read_glossary"].clone();
+            tool.sink = sink;
+            c.mcp_servers[0].tools.insert("read_glossary".into(), tool);
+        })
+    };
+    use taintlock::config::TaintSinkClass::{Exec, ExternalWrite};
+    let (baseline, candidate) = (shared(Exec), shared(ExternalWrite));
+    let dir = tempdir().unwrap();
+    let export = |tool: &str| {
+        let sha = baseline.decision_policy_sha256().unwrap();
+        let mut lines = exported("F5/5001");
+        let old = lines[0]["alias_policy_sha256"].clone();
+        lines[0]["alias_policy_sha256"] = json!(sha);
+        assert_eq!(lines[1]["event"]["policy_sha256"], old);
+        lines[1]["event"]["policy_sha256"] = json!(sha);
+        lines[8]["event"]["server"] = json!("srv:p00");
+        lines[8]["event"]["tool"] = json!(tool);
+        let trace = dir.path().join("in");
+        fs::create_dir_all(&trace).unwrap();
+        let trace = trace.join("trace.jsonl");
+        fs::write(&trace, jsonl(&lines)).unwrap();
+        let [was, now] = [("was", &baseline), ("now", &candidate)].map(|(name, cfg)| {
+            let path = dir.path().join(name);
+            fs::write(&path, serde_json::to_string(cfg).unwrap()).unwrap();
+            path.to_str().unwrap().to_string()
+        });
+        let out = dir.path().join("out.json");
+        let _ = fs::remove_file(&out);
+        let args = [
+            "--baseline-policy",
+            &was,
+            "--candidate-policy",
+            &now,
+            "--export-redacted",
+            out.to_str().unwrap(),
+        ];
+        assert!(replay(&trace, &args).status.code().is_some());
+        assert_reader_accepts(&out);
+        serde_json::from_slice::<Value>(&fs::read(&out).unwrap()).unwrap()
+    };
+    // `read_glossary` of `tracker` is found in `docs`.
+    let bundle = export("tool:p01.01");
+    let input = "/comparison/decisions/2/candidate_input";
+    assert_eq!(bundle["comparison"]["status"], "compared");
+    assert_eq!(
+        bundle.pointer(input).unwrap()["sink_kind"],
+        "mcp_external_write"
+    );
+    // No tool of `docs` has either class.
+    for kind in [json!("mcp_exec"), Value::Null] {
+        assert_eq!(refused(&with(&bundle, input, "sink_kind", kind)).len(), 1);
+    }
+    // `run_job` is not in `docs`, so its default applies, and the record does not fit that.
+    let bundle = export("tool:p1.3");
+    assert_eq!(bundle["faithfulness"]["status"], "mismatch");
+}
+
+/// Move the events from number `from` on up by `by`, and the references to them.
+fn moved(lines: &[Value], from: u64, by: u64) -> Vec<Value> {
+    let mut lines = lines.to_vec();
+    let up = |value: &mut Value| {
+        if let Some(seq) = value.as_u64().filter(|seq| *seq >= from) {
+            *value = json!(seq + by);
+        }
+    };
+    for line in &mut lines[1..] {
+        up(&mut line["seq"]);
+        for key in ["of", "source_seq"] {
+            if let Some(value) = line["event"].get_mut(key) {
+                up(value);
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn a_sequence_number_may_be_any_unsigned_64_bit_number() {
+    let lines = exported("F5/5001");
+    let last = lines.last().unwrap()["seq"].as_u64().unwrap();
+    let dir = tempdir().unwrap();
+    for (from, by) in [
+        (7, 10u64.pow(18)),
+        (7, 10u64.pow(19)),
+        (3, u64::MAX - last),
+        (0, u64::MAX - last),
+    ] {
+        for candidate in [RECORDED, "shell-deny"] {
+            let edited = moved(&lines, from, by);
+            let (bundle, _) = compare_edited(&write_trace(&dir, &edited), &policy(candidate));
+            let call = format!("evt:{}", 7 + by);
+            assert_eq!(bundle["comparison"]["decisions"][2]["event_ref"], call);
+            assert_eq!(bundle["comparison"]["decisions_total"], 3);
+            // One more or less is another event.
+            for seq in [6 + by, 8 + by] {
+                let at = "/comparison/decisions/2";
+                let forged = with(&bundle, at, "event_ref", json!(format!("evt:{seq}")));
+                assert!(!refused(&forged).is_empty());
+            }
+        }
+    }
+
+    // One more than fits is no sequence number, for TaintLock or for the two scripts.
+    let text = jsonl(&moved(&lines, 0, u64::MAX - last));
+    let more = text.replace(&u64::MAX.to_string(), "18446744073709551616");
+    assert_ne!(more, text);
+    let trace = write_trace(&dir, &lines);
+    fs::write(&trace, more).unwrap();
+    let out = replay(&trace, &["--policy", &policy_path(RECORDED)]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(redaction_checker(&trace).status.code(), Some(5));
+}
+
+#[test]
+fn an_event_reference_is_nothing_but_a_64_bit_number() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bundle.json");
+    let [bundle, _] = current_and_older(RECORDED);
+    let check = |value: &str| {
+        let at = "/comparison/decisions/0";
+        let forged = with(&bundle, at, "event_ref", json!(value));
+        fs::write(&path, forged.to_string()).unwrap();
+        let inspected = inspect(&forged);
+        assert!(inspected.stdout.is_empty());
+        (
+            redaction_checker(&path).status.code(),
+            inspected.status.code(),
+        )
+    };
+    for value in [
+        "evt:0",
+        "evt:999999999999999999",
+        "evt:1000000000000000007",
+        "evt:9999999999999999999",
+        "evt:10000000000000000000",
+        "evt:18446744073709551615",
+    ] {
+        // Redacted, but not the event of this row.
+        assert_eq!(check(value), (Some(0), Some(3)), "{value}");
+    }
+    for value in [
+        "evt:18446744073709551616",
+        "evt:99999999999999999999",
+        "evt:184467440737095516150",
+        "evt:00000000000000000002",
+        "evt:02",
+        "evt:",
+        "evt:-1",
+        "evt:+1",
+        "evt:1.0",
+        "evt:1e18",
+        "evt:2\n",
+        "evt:\u{662}",
+        "evt:/home/fictional",
+        "evt:2 fictional",
+    ] {
+        assert_eq!(check(value), (Some(5), Some(2)), "{value}");
+    }
+}
