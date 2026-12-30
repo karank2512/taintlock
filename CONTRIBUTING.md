@@ -69,15 +69,14 @@ If any output differs, that is a useful bug report. Include your platform and th
 | Task | Command |
 | :--- | :--- |
 | Format | `cargo fmt --check` |
-| Lint, as in CI | `cargo clippy --locked --lib --bins --test launch_preflight --test sensitive_paths_reserved --test pending_workflow --test policy_schema_and_audit_chain -- -D warnings` |
+| Lint, stricter than CI | `cargo clippy --locked --all-targets -- -D warnings` |
 | Unit tests | `cargo test --locked --lib` |
 | One integration target | `cargo test --locked --test pending_workflow` |
 | Everything | `make check` |
 
-CI runs formatting, the lint command above, the unit tests and these integration targets:
-`launch_preflight`, `sensitive_paths_reserved`, `pending_workflow` and
-`policy_schema_and_audit_chain`. A second job on macOS arm64 runs the same without the format check,
-and adds `hook_adapter_fail_closed` and `shell_deny_a2`. Also run the target nearest to your change:
+CI runs formatting, lints, the unit tests and 16 of the 22 integration targets, on Linux x86_64 and
+macOS arm64. [docs/TESTING.md](docs/TESTING.md) lists what runs where and why the rest does not. Run the
+target nearest to your change before you push:
 
 | Area | Target |
 | :--- | :--- |
@@ -85,9 +84,11 @@ and adds `hook_adapter_fail_closed` and `shell_deny_a2`. Also run the target nea
 | Review and handoff | `review_experience` |
 | Source tracking, `resource_rules` | `source_tracking_provenance` |
 | Replay and the reader | `replay_decision` |
+| MCP proxy and approval prompt | `mcp_approval_preview`, `late_approval` and `mcp_proxy_rugpull` (not in CI) |
+| Vendor hooks and the denied shell | `hook_adapter_fail_closed`, `shell_deny_a2` |
 
-`make check` also runs suites that were developed on macOS and are not part of Linux CI, such as
-`attack_harness` and `sandbox_pty_reposcan`. If one fails on your platform before your change,
+`make check` also runs the suites that are not part of CI. Two of them, `compose_bwrap` and
+`default_claude_config`, need extra tools on Linux and fail without them. If another one fails on your platform before your change,
 say so in the pull request.
 
 If you change a policy or its schema, validate every shipped file:

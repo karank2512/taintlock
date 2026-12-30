@@ -44,6 +44,8 @@ Not part of the published v0.1.0 binaries. Builds from `main` still report `0.1.
 * Recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with `gpt-6.2-sol`, Linux, mock
   tracker, no injected instructions). See the README for its limits.
 * The roadmap, workflow, versioning and package pages no longer say that nothing is published.
+* Hosted CI runs 16 of the 22 integration targets on Linux and macOS, up from 4 and 6.
+  [docs/TESTING.md](docs/TESTING.md) lists them, and why the others are left out.
 
 ## [0.1.0] - 2026-12-29
 

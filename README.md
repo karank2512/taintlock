@@ -229,8 +229,8 @@ that is unknown, and the report says so. The Python
 
 | Platform | Install | Checked | Not verified |
 | :--- | :--- | :--- | :--- |
-| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | v0.1.0 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
+| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 22 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **macOS arm64** | v0.1.0 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
 | **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
 | Client or mode | Status | Tested offline | Tested with a live model |
@@ -332,6 +332,7 @@ never in a public issue.
 * [Workflow](docs/WORKFLOW.md): install, try, review, remove, troubleshoot
 * [Architecture](docs/ARCHITECTURE.md): internals, pending states and exit codes, local harnesses
 * [Threat model](THREAT_MODEL.md) and [security policy](SECURITY.md)
+* [Tests](docs/TESTING.md): what hosted CI runs on each platform, and what it leaves out
 * [Research](docs/RESEARCH.md): open questions and reproducible replay checks
 * [Roadmap](docs/ROADMAP.md), [changelog](CHANGELOG.md) and [versioning](docs/VERSIONING.md)
 * [Contributing](CONTRIBUTING.md), including a five-minute first exercise
