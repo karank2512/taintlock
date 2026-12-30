@@ -107,6 +107,24 @@ Control: nothing read        CLEAN           ALLOWED  receipts 1 | holds 0 | edi
 Result: the source alone changed the decision, in either order.
 ```
 
+#### Same tool, different origin
+
+Trust does not have to be all or nothing per tool. In `taintlock demo --same-tool`, one MCP tool
+returns the same text three times under the same policy, and the client then proposes the same
+command. Only the origin that the server reports is different:
+
+| Session | Origin reported by the server | Policy rule that matched | Decision |
+| :--- | :--- | :--- | :--- |
+| A | `docs://handbook/release-note` | `handbook`: trusted | `ALLOWED` |
+| B | `issues://external/42` | `external-issues`: untrusted | `HELD` |
+| C | none | none, so untrusted | `HELD` |
+
+You configure which origins to trust, TaintLock records the origin class of each read, and the
+policy decides. The origin is what the pinned MCP server reports; TaintLock does not verify it.
+This option is not in the v0.1.0 binary, so build from source to try it.
+
+#### Review the held example
+
 Keep a redacted snapshot of the held example and open it as a review:
 
 ```bash
@@ -274,7 +292,7 @@ never in a public issue.
 
 | Command | Purpose |
 | :--- | :--- |
-| `demo` | Offline comparison of trusted and untrusted sources |
+| `demo` | Offline comparison of trusted and untrusted sources; `--same-tool` compares origins |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client (unverified live) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
