@@ -75,12 +75,13 @@ for raw in sys.stdin:
         if name == "post_comment":
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-        emit({
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {"content": [{"type": "text", "text": f"ok:{name}"}]}
-        })
-    else:
+        if rid is not None:
+            emit({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"content": [{"type": "text", "text": f"ok:{name}"}]}
+            })
+    elif rid is not None:
         emit({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
 "#;
 
@@ -1151,7 +1152,7 @@ async fn mcp_approval_binds_exact_forwarded_bytes_and_rejects_tampered_preview()
 }
 
 // ---------------------------------------------------------------------------
-// 9. Client gives up while prompt is open (documents docs/ARCHITECTURE.md behaviour)
+// 9. Client EOF & notifications/cancelled while prompt is open
 // ---------------------------------------------------------------------------
 
 struct BlockingPreviewGate {
@@ -1188,15 +1189,187 @@ impl ApprovalGate for BlockingPreviewGate {
     }
 }
 
-/// Documents the current behaviour noted in `docs/ARCHITECTURE.md`:
-/// "An MCP proxy that still runs forwards an approved call even if its client gave up on it."
-///
-/// While `McpProxy` awaits `ipc.check_mcp_sink(...)`, it does not poll `client_in` for EOF
-/// or cancellation, so it keeps its UDS connection to the supervisor open. When the client
-/// closes its pipes and gives up, a subsequent human approval still succeeds and `McpProxy`
-/// forwards the `tools/call` to the child MCP server before noticing client EOF.
+async fn wait_for_audit_contains(path: &Path, needle: &str) -> String {
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if raw.contains(needle) {
+                return raw;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for '{}' in {}",
+            needle,
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn read_json_line(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.expect("read proxy line");
+    assert!(n > 0, "unexpected EOF reading JSON-RPC response from proxy");
+    serde_json::from_str(&line).expect("valid JSON-RPC response")
+}
+
+/// On client EOF while an MCP approval prompt is open, `McpProxy` immediately drops the
+/// pending approval (closing its supervisor IPC socket) and never forwards the call, even if
+/// a human subsequently types "a" (allow once) or "c" (clear taint and allow).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behaviour() {
+async fn mcp_client_eof_while_prompt_is_open_drops_approval_and_never_forwards() {
+    for (decision, expected_answer) in [
+        (ApprovalDecision::AllowOnce, "allow_once"),
+        (
+            ApprovalDecision::ClearTaintAndAllow,
+            "clear_taint_and_allow",
+        ),
+    ] {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let dir = tempdir().unwrap();
+            let script = write_recording_server(dir.path());
+            let recorded = dir.path().join("recorded.jsonl");
+            let sup_audit_path = dir.path().join("sup-audit.jsonl");
+            let mcp_audit_path = dir.path().join("mcp-audit.jsonl");
+            let lock_path = dir.path().join("taintlock.lock");
+            let sock_path = dir.path().join("ipc.sock");
+
+            let cfg = mcp_prompt_config(dir.path(), &script, &sup_audit_path);
+            let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
+            let (asked_tx, asked_rx) = mpsc::channel();
+            let (answer_tx, answer_rx) = mpsc::channel();
+            let gate = Arc::new(BlockingPreviewGate {
+                asked: Mutex::new(asked_tx),
+                answers: Mutex::new(answer_rx),
+            });
+            let sup_audit = Arc::new(Mutex::new(AuditLogger::open(&sup_audit_path).unwrap()));
+            let mcp_audit = Arc::new(Mutex::new(AuditLogger::open(&mcp_audit_path).unwrap()));
+
+            let ipc = IpcServer::start(
+                &sock_path,
+                Arc::clone(&taint),
+                gate,
+                Some(Arc::clone(&sup_audit)),
+                "sess_client_eof",
+            )
+            .await
+            .unwrap();
+
+            let (mut client_to_proxy, proxy_in_raw) = tokio::io::duplex(64 * 1024);
+            let (proxy_out, client_from_proxy_raw) = tokio::io::duplex(64 * 1024);
+            let mut client_from_proxy = BufReader::new(client_from_proxy_raw);
+
+            let cfg_clone = cfg.clone();
+            let script_clone = script.clone();
+            let recorded_clone = recorded.clone();
+            let ipc_client = IpcClient::new(&sock_path, ipc.client_token());
+            let proxy_task = tokio::spawn(async move {
+                McpProxy::run_with_streams(
+                    &cfg_clone,
+                    McpProxyOptions {
+                        server_name: "mock_github".to_string(),
+                        lock_path,
+                        command_override: Some(vec![
+                            "python3".to_string(),
+                            script_clone.to_string_lossy().into_owned(),
+                            recorded_clone.to_string_lossy().into_owned(),
+                        ]),
+                        session_id: "sess_client_eof".to_string(),
+                        ipc_client: Some(ipc_client),
+                        audit: Some(mcp_audit),
+                        pin_gate: Arc::new(AutoPinFirstRunGate),
+                        scrubber: None,
+                    },
+                    BufReader::new(proxy_in_raw),
+                    proxy_out,
+                )
+                .await
+            });
+
+            // 1. Pin tools/list and taint session via fetch_issue.
+            for req in [
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_issue", "arguments": {"issue": 42}}}),
+            ] {
+                client_to_proxy
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .unwrap();
+                client_to_proxy.flush().await.unwrap();
+                let _ = read_json_line(&mut client_from_proxy).await;
+            }
+
+            // 2. Send tainted MCP write; wait until the supervisor prompt is open.
+            let write_req = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_comment",
+                    "arguments": {
+                        "repo": "example-org/widget",
+                        "body": "must-not-forward-after-eof"
+                    }
+                }
+            });
+            client_to_proxy
+                .write_all(format!("{write_req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_to_proxy.flush().await.unwrap();
+
+            let rendered_preview = tokio::task::spawn_blocking(move || {
+                asked_rx
+                    .recv_timeout(TEST_TIMEOUT)
+                    .expect("approval prompt must open")
+            })
+            .await
+            .unwrap();
+            assert!(rendered_preview.contains("must-not-forward-after-eof"));
+
+            // 3. Client disconnects (EOF) while the prompt is open.
+            // Proxy must drop the pending approval and exit cleanly without waiting for human input.
+            drop(client_to_proxy);
+            drop(client_from_proxy);
+            proxy_task
+                .await
+                .expect("join proxy task")
+                .expect("proxy exits cleanly on client EOF");
+
+            // 4. Human now approves the abandoned prompt after the client has already disconnected.
+            answer_tx.send(decision).unwrap();
+
+            let sup_raw =
+                wait_for_audit_contains(&sup_audit_path, "taint_sink_approval_late").await;
+            ipc.shutdown().await;
+
+            // Call must NEVER have been forwarded, and taint must remain raised.
+            assert!(
+                read_recorded_lines(&recorded).is_empty(),
+                "approved call must never be forwarded after client EOF ({expected_answer})"
+            );
+            assert!(
+                taint.snapshot().untrusted_read,
+                "late approval after client EOF must not clear taint ({expected_answer})"
+            );
+
+            verify_audit_log(&sup_audit_path).unwrap();
+            assert!(sup_raw.contains("taint_sink_approval_late"));
+            assert!(sup_raw.contains(expected_answer));
+            assert!(!sup_raw.contains("taint_sink_approved_once"));
+            assert!(!sup_raw.contains("taint_cleared_by_human"));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// On a matching `notifications/cancelled` while an MCP approval prompt is open, `McpProxy`
+/// drops the pending approval immediately, never forwards the cancelled call (even if a human
+/// types "a" or "c" afterwards), and processes other pipelined requests without losing them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_notifications_cancelled_drops_approval_and_preserves_pipelined_requests() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let dir = tempdir().unwrap();
         let script = write_recording_server(dir.path());
@@ -1210,6 +1383,7 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
         let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
         let (asked_tx, asked_rx) = mpsc::channel();
         let (answer_tx, answer_rx) = mpsc::channel();
+        let asked_rx = Arc::new(Mutex::new(asked_rx));
         let gate = Arc::new(BlockingPreviewGate {
             asked: Mutex::new(asked_tx),
             answers: Mutex::new(answer_rx),
@@ -1222,7 +1396,7 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
             Arc::clone(&taint),
             gate,
             Some(Arc::clone(&sup_audit)),
-            "sess_client_gives_up",
+            "sess_client_cancel",
         )
         .await
         .unwrap();
@@ -1246,7 +1420,7 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
                         script_clone.to_string_lossy().into_owned(),
                         recorded_clone.to_string_lossy().into_owned(),
                     ]),
-                    session_id: "sess_client_gives_up".to_string(),
+                    session_id: "sess_client_cancel".to_string(),
                     ipc_client: Some(ipc_client),
                     audit: Some(mcp_audit),
                     pin_gate: Arc::new(AutoPinFirstRunGate),
@@ -1268,12 +1442,10 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
                 .await
                 .unwrap();
             client_to_proxy.flush().await.unwrap();
-            let mut resp_line = String::new();
-            client_from_proxy.read_line(&mut resp_line).await.unwrap();
-            assert!(!resp_line.is_empty());
+            let _ = read_json_line(&mut client_from_proxy).await;
         }
 
-        // 2. Send tainted MCP write; wait until the supervisor prompt is open.
+        // 2. Send tainted write (id 3) and wait until prompt opens.
         let write_req = json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -1282,7 +1454,7 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
                 "name": "post_comment",
                 "arguments": {
                     "repo": "example-org/widget",
-                    "body": "sent-before-client-gave-up"
+                    "body": "must-not-forward-after-cancel"
                 }
             }
         });
@@ -1292,40 +1464,339 @@ async fn mcp_client_gives_up_while_prompt_is_open_still_forwards_current_behavio
             .unwrap();
         client_to_proxy.flush().await.unwrap();
 
-        let rendered_preview = tokio::task::spawn_blocking(move || {
-            asked_rx
+        let asked_rx_1 = Arc::clone(&asked_rx);
+        let preview_1 = tokio::task::spawn_blocking(move || {
+            asked_rx_1
+                .lock()
+                .unwrap()
                 .recv_timeout(TEST_TIMEOUT)
-                .expect("approval prompt must open")
+                .expect("prompt 1 must open")
         })
         .await
         .unwrap();
-        assert!(rendered_preview.contains("sent-before-client-gave-up"));
+        assert!(preview_1.contains("must-not-forward-after-cancel"));
 
-        // 3. Client gives up while the prompt is open: drop both halves of its connection.
-        drop(client_to_proxy);
-        drop(client_from_proxy);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 3. While prompt 1 is open, pipeline a request BEFORE the cancel, then cancel id 3,
+        // then pipeline another request AFTER the cancel, all in a single burst.
+        let pipelined_before = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "fetch_issue", "arguments": {"issue": 44}}
+        });
+        let cancel_3 = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 3, "reason": "client timed out"}
+        });
+        let pipelined_after = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "fetch_issue", "arguments": {"issue": 55}}
+        });
+        let burst = format!("{pipelined_before}\n{cancel_3}\n{pipelined_after}\n");
+        client_to_proxy.write_all(burst.as_bytes()).await.unwrap();
+        client_to_proxy.flush().await.unwrap();
 
-        // 4. Human now approves the open prompt after the client has already disconnected.
+        // Both pipelined requests must complete immediately without waiting for human input on id 3.
+        let resp_4 = read_json_line(&mut client_from_proxy).await;
+        let resp_5 = read_json_line(&mut client_from_proxy).await;
+        assert_eq!(resp_4["id"], 4);
+        assert_eq!(resp_4["result"]["content"][0]["text"], "ok:fetch_issue");
+        assert_eq!(resp_5["id"], 5);
+        assert_eq!(resp_5["result"]["content"][0]["text"], "ok:fetch_issue");
+
+        // 4. Now human answers "c" (clear taint and allow) to the abandoned prompt for id 3.
+        answer_tx.send(ApprovalDecision::ClearTaintAndAllow).unwrap();
+        let sup_raw = wait_for_audit_contains(&sup_audit_path, "taint_sink_approval_late").await;
+
+        assert!(
+            read_recorded_lines(&recorded).is_empty(),
+            "cancelled call id 3 must never be forwarded to the MCP server"
+        );
+        assert!(
+            taint.snapshot().untrusted_read,
+            "late approval after notifications/cancelled must not clear taint"
+        );
+        assert!(sup_raw.contains("clear_taint_and_allow"));
+        assert!(!sup_raw.contains("taint_sink_approved_once"));
+        assert!(!sup_raw.contains("taint_cleared_by_human"));
+
+        // 5. Connection stays healthy: a subsequent write still prompts (taint was not cleared)
+        // and forwards cleanly when approved.
+        let follow_up_write = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "post_comment",
+                "arguments": {
+                    "repo": "example-org/widget",
+                    "body": "follow-up-approved-write"
+                }
+            }
+        });
+        client_to_proxy
+            .write_all(format!("{follow_up_write}\n").as_bytes())
+            .await
+            .unwrap();
+        client_to_proxy.flush().await.unwrap();
+
+        let asked_rx_2 = Arc::clone(&asked_rx);
+        let preview_2 = tokio::task::spawn_blocking(move || {
+            asked_rx_2
+                .lock()
+                .unwrap()
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("prompt 2 must open because taint was not cleared")
+        })
+        .await
+        .unwrap();
+        assert!(preview_2.contains("follow-up-approved-write"));
+
         answer_tx.send(ApprovalDecision::AllowOnce).unwrap();
+        let resp_6 = read_json_line(&mut client_from_proxy).await;
+        assert_eq!(resp_6["id"], 6);
+        assert_eq!(resp_6["result"]["content"][0]["text"], "ok:post_comment");
 
-        // Wait for the proxy to process the approval and then exit on client EOF / broken pipe.
-        let _ = proxy_task.await.unwrap();
+        drop(client_to_proxy);
+        proxy_task
+            .await
+            .expect("join proxy task")
+            .expect("proxy exits cleanly");
         ipc.shutdown().await;
 
-        // Documented current behaviour: the approved call WAS still forwarded to the MCP server.
         let forwarded = read_recorded_lines(&recorded);
-        assert_eq!(
-            forwarded.len(),
-            1,
-            "per docs/ARCHITECTURE.md, current McpProxy still forwards an approved call after client disconnect"
-        );
-        assert!(forwarded[0].contains("sent-before-client-gave-up"));
-
+        assert_eq!(forwarded.len(), 1);
+        assert!(forwarded[0].contains("follow-up-approved-write"));
+        assert!(!forwarded[0].contains("must-not-forward-after-cancel"));
         verify_audit_log(&sup_audit_path).unwrap();
-        let sup_raw = fs::read_to_string(&sup_audit_path).unwrap();
-        assert!(sup_raw.contains("taint_sink_approved_once"));
-        assert!(!sup_raw.contains("taint_sink_approval_late"));
+    })
+    .await
+    .unwrap();
+}
+
+/// Pipelined requests sent while an approval prompt is open are not lost when the prompt is
+/// approved (nor dropped by non-matching cancels), and a queued write whose cancel was already
+/// pipelined behind it is dropped without prompting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_pipelined_requests_survive_approval_and_queued_cancel_skips_prompt() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = tempdir().unwrap();
+        let script = write_recording_server(dir.path());
+        let recorded = dir.path().join("recorded.jsonl");
+        let sup_audit_path = dir.path().join("sup-audit.jsonl");
+        let mcp_audit_path = dir.path().join("mcp-audit.jsonl");
+        let lock_path = dir.path().join("taintlock.lock");
+        let sock_path = dir.path().join("ipc.sock");
+
+        let cfg = mcp_prompt_config(dir.path(), &script, &sup_audit_path);
+        let taint = Arc::new(TaintEngine::new(&cfg).unwrap());
+        let (asked_tx, asked_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let asked_rx = Arc::new(Mutex::new(asked_rx));
+        let gate = Arc::new(BlockingPreviewGate {
+            asked: Mutex::new(asked_tx),
+            answers: Mutex::new(answer_rx),
+        });
+        let sup_audit = Arc::new(Mutex::new(AuditLogger::open(&sup_audit_path).unwrap()));
+        let mcp_audit = Arc::new(Mutex::new(AuditLogger::open(&mcp_audit_path).unwrap()));
+
+        let ipc = IpcServer::start(
+            &sock_path,
+            Arc::clone(&taint),
+            gate,
+            Some(Arc::clone(&sup_audit)),
+            "sess_pipelined",
+        )
+        .await
+        .unwrap();
+
+        let (mut client_to_proxy, proxy_in_raw) = tokio::io::duplex(64 * 1024);
+        let (proxy_out, client_from_proxy_raw) = tokio::io::duplex(64 * 1024);
+        let mut client_from_proxy = BufReader::new(client_from_proxy_raw);
+
+        let cfg_clone = cfg.clone();
+        let script_clone = script.clone();
+        let recorded_clone = recorded.clone();
+        let ipc_client = IpcClient::new(&sock_path, ipc.client_token());
+        let proxy_task = tokio::spawn(async move {
+            McpProxy::run_with_streams(
+                &cfg_clone,
+                McpProxyOptions {
+                    server_name: "mock_github".to_string(),
+                    lock_path,
+                    command_override: Some(vec![
+                        "python3".to_string(),
+                        script_clone.to_string_lossy().into_owned(),
+                        recorded_clone.to_string_lossy().into_owned(),
+                    ]),
+                    session_id: "sess_pipelined".to_string(),
+                    ipc_client: Some(ipc_client),
+                    audit: Some(mcp_audit),
+                    pin_gate: Arc::new(AutoPinFirstRunGate),
+                    scrubber: None,
+                },
+                BufReader::new(proxy_in_raw),
+                proxy_out,
+            )
+            .await
+        });
+
+        // 1. Pin tools/list and taint session via fetch_issue.
+        for req in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_issue", "arguments": {"issue": 7}}}),
+        ] {
+            client_to_proxy
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_to_proxy.flush().await.unwrap();
+            let _ = read_json_line(&mut client_from_proxy).await;
+        }
+
+        // 2. Open prompt for string id "3"; pipeline a non-matching numeric cancel (3 != "3")
+        // plus a pipelined fetch_issue (id 4). Approve "3" and verify both replies arrive.
+        let write_str_id = json!({
+            "jsonrpc": "2.0",
+            "id": "3",
+            "method": "tools/call",
+            "params": {
+                "name": "post_comment",
+                "arguments": {"repo": "example-org/widget", "body": "approved-string-id"}
+            }
+        });
+        client_to_proxy
+            .write_all(format!("{write_str_id}\n").as_bytes())
+            .await
+            .unwrap();
+        client_to_proxy.flush().await.unwrap();
+
+        let asked_rx_1 = Arc::clone(&asked_rx);
+        let p1 = tokio::task::spawn_blocking(move || {
+            asked_rx_1
+                .lock()
+                .unwrap()
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("prompt 1 must open")
+        })
+        .await
+        .unwrap();
+        assert!(p1.contains("approved-string-id"));
+
+        let wrong_type_cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 3}
+        });
+        let pipelined_read = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "fetch_issue", "arguments": {"issue": 14}}
+        });
+        client_to_proxy
+            .write_all(format!("{wrong_type_cancel}\n{pipelined_read}\n").as_bytes())
+            .await
+            .unwrap();
+        client_to_proxy.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        answer_tx.send(ApprovalDecision::AllowOnce).unwrap();
+        let resp_write = read_json_line(&mut client_from_proxy).await;
+        let resp_read = read_json_line(&mut client_from_proxy).await;
+        assert_eq!(resp_write["id"], "3");
+        assert_eq!(resp_write["result"]["content"][0]["text"], "ok:post_comment");
+        assert_eq!(resp_read["id"], 4);
+        assert_eq!(resp_read["result"]["content"][0]["text"], "ok:fetch_issue");
+
+        // 3. Open prompt for "write-5"; pipeline fetch_issue (id 6), a second write ("write-7"),
+        // cancel "write-7", and cancel "write-5". Both writes must be dropped and id 6 preserved.
+        let write_5 = json!({
+            "jsonrpc": "2.0",
+            "id": "write-5",
+            "method": "tools/call",
+            "params": {
+                "name": "post_comment",
+                "arguments": {"repo": "example-org/widget", "body": "cancelled-write-5"}
+            }
+        });
+        client_to_proxy
+            .write_all(format!("{write_5}\n").as_bytes())
+            .await
+            .unwrap();
+        client_to_proxy.flush().await.unwrap();
+
+        let asked_rx_2 = Arc::clone(&asked_rx);
+        let p2 = tokio::task::spawn_blocking(move || {
+            asked_rx_2
+                .lock()
+                .unwrap()
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("prompt 2 must open")
+        })
+        .await
+        .unwrap();
+        assert!(p2.contains("cancelled-write-5"));
+
+        let read_6 = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "fetch_issue", "arguments": {"issue": 16}}
+        });
+        let write_7 = json!({
+            "jsonrpc": "2.0",
+            "id": "write-7",
+            "method": "tools/call",
+            "params": {
+                "name": "post_comment",
+                "arguments": {"repo": "example-org/widget", "body": "cancelled-write-7"}
+            }
+        });
+        let cancel_7 = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": "write-7"}
+        });
+        let cancel_5 = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": "write-5"}
+        });
+        let burst = format!("{read_6}\n{write_7}\n{cancel_7}\n{cancel_5}\n");
+        client_to_proxy.write_all(burst.as_bytes()).await.unwrap();
+        client_to_proxy.flush().await.unwrap();
+
+        let resp_6 = read_json_line(&mut client_from_proxy).await;
+        assert_eq!(resp_6["id"], 6);
+        assert_eq!(resp_6["result"]["content"][0]["text"], "ok:fetch_issue");
+
+        // Answer abandoned prompt for "write-5" with AllowOnce; must record late and never forward.
+        answer_tx.send(ApprovalDecision::AllowOnce).unwrap();
+        let _ = wait_for_audit_contains(&sup_audit_path, "taint_sink_approval_late").await;
+
+        drop(client_to_proxy);
+        proxy_task
+            .await
+            .expect("join proxy task")
+            .expect("proxy exits cleanly");
+        ipc.shutdown().await;
+
+        // "write-7" must never have opened a prompt at all.
+        assert!(
+            asked_rx.lock().unwrap().try_recv().is_err(),
+            "queued write-7 cancelled in pipeline must never open an approval prompt"
+        );
+
+        let forwarded = read_recorded_lines(&recorded);
+        assert_eq!(forwarded.len(), 1);
+        assert!(forwarded[0].contains("approved-string-id"));
+        assert!(!forwarded[0].contains("cancelled-write-5"));
+        assert!(!forwarded[0].contains("cancelled-write-7"));
+        verify_audit_log(&sup_audit_path).unwrap();
     })
     .await
     .unwrap();

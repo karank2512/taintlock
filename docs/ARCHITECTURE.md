@@ -129,9 +129,13 @@ once its sending side has ended before `200`. A client that only ended its sendi
 the same way, and so is one that sent data ahead of the answer, because the end could be behind it.
 
 The HTTP proxy needs no such check: it sends an approved request itself, whether or not the client still
-waits. At the shell door an approved tunnel can still fail to open, which has its own record. An MCP
-proxy that still runs forwards an approved call even if its client gave up on it. The check was tested
-on Linux; on macOS it is UNVERIFIED.
+waits. At the shell door an approved tunnel can still fail to open, which has its own record. While an
+approval prompt is open, `taintlock mcp-proxy` keeps watching its client stream: on client EOF or a
+matching `notifications/cancelled`, it closes its supervisor socket and drops the pending call instead of
+forwarding it, so a late answer on the terminal records `taint_sink_approval_late` without allowing the
+call or clearing taint; other pipelined client messages are queued and processed in order. A client that
+leaves only after the supervisor has written the answer falls under the same last-moment case above. The
+check was tested on Linux; on macOS it is UNVERIFIED.
 
 ### What each record says
 
