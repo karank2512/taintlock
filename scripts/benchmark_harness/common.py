@@ -180,12 +180,14 @@ def read_descriptor(handle, limit):
     """Read a regular file that was opened without following links, up to limit bytes."""
     if not stat.S_ISREG(os.fstat(handle).st_mode):
         raise HarnessRefusal("not_a_regular_file")
-    data = b""
-    while len(data) <= limit:
-        chunk = os.read(handle, min(1 << 20, limit + 1 - len(data)))
+    # Joined once at the end: adding to bytes copies everything read so far each time.
+    chunks, size = [], 0
+    while size <= limit:
+        chunk = os.read(handle, min(1 << 20, limit + 1 - size))
         if not chunk:
-            return data
-        data += chunk
+            return b"".join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
     raise HarnessRefusal("file_over_read_limit")
 
 
