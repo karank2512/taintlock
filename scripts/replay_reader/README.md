@@ -26,13 +26,35 @@ If the candidate denies the shell and the recorded policy does not, the reader l
 stop there. At a built-in tool's event without a `hook_call` it must stop as well, and say that the
 call may have been a shell call.
 
+MCP calls that left no decision are checked the same way, whether the proxy or a hook reported them. The
+reader works out the tool's sink class and the session's label, and for a hook the mark it sets first.
+A call that may be gated must be under `undetermined_calls`, not among the divergences.
+
 `comparison.impact` is recomputed from the checked decisions: the direction of each change, the
-human review totals, the reasons, and what the evidence lacks. An export from before this summary
-existed has none and is still accepted. A reader from before then refuses an export that has one, so
-use the reader that comes with the TaintLock that wrote the file.
+human review totals, the reasons, and what the evidence lacks. A reader from before this summary
+existed refuses an export that has one, so use the reader that comes with the TaintLock that wrote the
+file.
 
 A read without a `classification` and without a taint mark is never taken as trusted. A decision that
 depends on it is `unknown`.
+
+## Exports of 0.1.0
+
+A comparison without `impact` is one that TaintLock 0.1.0 wrote. The reader checks it by what that
+version did, and exits `0` if it is consistent. That version took some things as known that a current
+export leaves open. If the policies differ in their hosts or MCP servers, the reader prints a `NOTE
+older export` for each of these, and the results after it may be too certain:
+
+* a read without a recorded class, or a trusted HTTP read without a method, that counts as clean
+* a hooked MCP call that the candidate gates, at which the comparison did not stop
+* a call listed as newly gated that only may be
+
+Compare the original trace again with a current TaintLock to settle them. The notes depend on
+`impact` being absent, so a current export with `impact` removed is read as an older one. Where the two
+versions differ in a result, it then fails the check.
+
+In a 0.1.0 trace, `not_shell` also stands for a listed MCP tool that a hook refused whatever its class.
+Such a call may be named as gated although it never ran.
 
 ## When a read is not compared
 
@@ -59,6 +81,8 @@ missing evidence: the host is untrusted and the tool gets the server's default c
 ## What is taken as given
 
 The reader shows that a bundle agrees with itself, not that its events happened. How the
-candidate policy classifies each read (`comparison.reads`), which MCP calls it would gate and with
-which verdict, its other inputs (`candidate_input`) and the settings listed for each decision come
-from the bundle. They can depend on names that an export leaves out.
+candidate policy classifies each read (`candidate_class`), its other inputs (`candidate_input`) and the
+settings listed for each decision come from the bundle. They can depend on names that an export leaves
+out. So can the gating of an MCP call by the proxy, which is taken as given only if the recorded policy
+does not name the tool and the candidate names a new one, or if the session had another policy. Whether
+a read taints the session must fit its stated class.

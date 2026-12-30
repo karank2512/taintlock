@@ -689,8 +689,15 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
   the first shell call or skill command a hook reported, also in a clean session. The rest of the
   session depended on that decision, so it is unknown. The comparison is not evidence of avoided
   incidents, saved time or better completion.
+* A hook announces an MCP call before it runs, so replay checks that call as the hook would: an
+  untrusted tool taints the session first, a tool the candidate does not list is refused, and `prompt`
+  refuses too, because a hook can ask nobody. The proxy decides first and marks the response.
+* If the trace does not settle whether the candidate would gate a call, the call is listed under
+  `undetermined_calls` and the rest of the session is unknown (`possibly_gated_call`). No divergence
+  is claimed.
 * For a hooked call, a trace says only whether it was a shell call (`shell`, `skill_shell`,
-  `refused_shell` if it was refused whatever the shell rule, or `not_shell`), never its command or
+  `refused_shell` if it was refused whatever the shell rule, `refused_mcp` for a listed MCP tool that
+  was refused whatever its class, or `not_shell`), never its command or
   whether it ran. If older or incomplete evidence lacks this and the candidate newly denies the shell,
   the call is listed under `undetermined_calls` and the rest of the session is unknown
   (`hook_call_not_recorded`).
@@ -703,15 +710,25 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
   (towards `deny`), `relaxed` (towards `allow`) and `uncertain` add up to all decisions, and
   `uncertain_by_cause` says why evidence ran out. Each changed decision has its recorded and
   candidate verdict, what a person did, the inputs that differ (`reasons`) and its evidence. If
-  several inputs differ, they are all listed and none is called the cause.
-* `human_review` counts verdicts that need a person, not time or people. `net_change` is the
-  difference between the known decisions plus `newly_gated`, the calls that left no decision and
-  would now need one. Uncertain decisions are left out, so the real difference can be larger or
-  smaller. `added_unconfirmed` counts shell calls whose record names no command. If a hook reported
-  the call, nobody would have been asked.
+  several inputs differ, they are all listed and none is called the cause, also if the candidate's rule
+  no longer reaches one of them.
+* `human_review` counts decisions, not time or people. `baseline`, `candidate` and `delta` count
+  `prompt` verdicts. Not each of them asks a person: under `prompt` a hook refuses an MCP call and lets
+  a shell call run. A decision does not say whether a hook made it, so these are unconfirmed:
+  an added `prompt` for an MCP call or for a shell call without a command name, and a removed one for an
+  MCP call that was neither approved nor held. `net_change` counts the confirmed ones and `newly_gated`,
+  the calls of the MCP proxy that left no decision and would now need a person. `net_change_min` and
+  `net_change_max` include the unconfirmed ones. Uncertain decisions are left out, so the real
+  difference can lie outside that range.
+* `newly_gated_calls` keeps `confirmed` calls apart from `possible` ones. `refused_without_review`
+  counts those that a hook refuses although the verdict is `prompt`.
 * `partial` evidence means that the verdict is the same whatever is missing, for example because a
   read without a usable origin counts as untrusted. If a missing value could change the verdict, the
-  decision is `unknown`. A read whose class was not recorded is never taken as trusted.
+  decision is `unknown`. A read whose class was not recorded is never taken as trusted. A trusted HTTP
+  read without a recorded method may or may not have been a `GET`, the only method that taints.
+* A decision does not say whether a hook made it. If the candidate makes a tool that writes or
+  executes untrusted, a hook would now mark the session before it decides that same call. Replay
+  evaluates the call as the MCP proxy would, without that mark.
 * Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and
   sink classes. Egress, secret and sandbox settings are not.
 * Exports replace names with aliases and omit paths, payloads, action hashes, session ids and

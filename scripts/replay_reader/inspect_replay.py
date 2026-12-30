@@ -113,7 +113,8 @@ def evaluate_partly_known(policy, kind, untrusted, llm_host):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, legacy=False):
+        self.legacy = legacy
         self.start = self.gap = None
         self.changes, self.conflict, self.events = {}, False, []
         self.marked, self.unraised = set(), []
@@ -129,8 +130,10 @@ class Session:
             self.conflict |= body["state_seq"] in self.changes
             self.changes[body["state_seq"]] = e
         elif body["type"] == "source" and body["classification"] != "untrusted":
-            # Also a read without a recorded class, which must not pass for a trusted one.
-            self.unraised.append(e["seq"])
+            # Also a read without a recorded class, which must not pass for a trusted one. TaintLock
+            # 0.1.0 left it out, and its exports are checked by what they claim.
+            if body["classification"] is not None or not self.legacy:
+                self.unraised.append(e["seq"])
         if body["type"] == "taint_mark" and body["label"] == "untrusted":
             self.marked.add(body["source_seq"])
 
@@ -360,14 +363,16 @@ def verify_summary(bundle, sessions, proposals, results):
     return problems
 
 
-def candidate_reads(session, raises, e, revision):
+def candidate_reads(session, raises, e, revision, unlinked=False):
+    """The candidate's label and the reads behind it. `unlinked` is what a mark without a read counts as."""
     cleared = max((n for n, c in session.changes.items() if n <= revision and c["event"]["type"] == "taint_clear"), default=0)
     cleared_seq = session.changes[cleared]["seq"] if cleared else -1
     found = {}
-    for n in range(cleared + 1, revision + 1):
+    for n in (n for n in session.changes if cleared < n <= revision):
         body = session.changes[n]["event"]
-        if body["type"] == "taint_mark" and body["label"] == "untrusted" and body["source_seq"] is not None:
-            found[body["source_seq"]] = raises[body["source_seq"]]
+        if body["type"] == "taint_mark" and body["label"] == "untrusted":
+            read = body["source_seq"]
+            found[session.changes[n]["seq"] if read is None else read] = unlinked if read is None else raises[read]
     for seq in session.unraised:
         if cleared_seq < seq < e["seq"] and seq not in session.marked:
             found[seq] = raises[seq]
@@ -390,6 +395,134 @@ def newly_refused_shell(bundle, session, body):
     return None if kind is None else kind in ("shell", "skill_shell")
 
 
+# What an export leaves open. The bundle's own answer is then taken as given.
+UNSAID = object()
+
+
+def mcp_sink(policy, body):
+    """The sink kind a policy gives an MCP tool, or None if it does not have the server."""
+    server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
+    if server is None:
+        return None
+    if tool in server["tools"]:
+        return SINK_CLASS[server["tools"][tool]["sink"]]
+    # A tool the recorded policy does not name may be one that only this policy names.
+    named = set(server["tools"]).union(*(r["tools"] for r in server["resource_rules"].values()))
+    if not tool.startswith("tool:p") and not all(name.startswith("tool:p") for name in named):
+        return UNSAID
+    return SINK_CLASS[server["default_sink"]]
+
+
+def newly_gates(bundle, session, raises, e):
+    """What the candidate makes of a call that the recorded policy let through without a decision.
+
+    False if it lets the call through too, else (verdict, whether a hook decides). The verdict is
+    None if the call may be gated or not. UNSAID if this depends on a name the export leaves out.
+    """
+    body, baseline, candidate = e["event"], bundle["baseline_policy"], bundle["candidate_policy"]
+    hook = body["channel"] == "vendor_hook"
+    if hook and (body["basis"] in NO_CALL or body.get("hook_call") == "refused_mcp"):
+        return False
+    if not hook and body["channel"] != "mcp_tool" or body["server"] is None or body["tool"] is None:
+        return False
+    if bundle["trace"]["header"]["alias_policy_sha256"] != baseline["policy_sha256"]:
+        return False
+    recorded = session.start["event"]["policy_sha256"] if session.start else None
+    if hook and recorded != baseline["policy_sha256"]:
+        return False
+    server, tool = baseline["mcp_servers"].get(body["server"]), body["tool"]
+    if server is None:
+        # In a session with another policy the names are not numbered by this one.
+        return UNSAID if recorded not in (None, baseline["policy_sha256"]) else False
+    if mcp_sink(baseline, body) != "local":
+        return False
+    if hook:
+        # A hook admits only tools that the policy lists.
+        if tool not in server["tools"]:
+            return False
+        if tool not in candidate["mcp_servers"].get(body["server"], {"tools": {}})["tools"]:
+            return "deny", True
+    kind = mcp_sink(candidate, body)
+    if kind in ("local", UNSAID):
+        return False if kind == "local" else UNSAID
+    # A hook marks an untrusted tool before it decides. The proxy marks the response.
+    own = classify(candidate, body, True) if hook else "trusted"
+    # The settings of the servers differ here, so a mark that names no read settles nothing.
+    revision = max((n for n, c in session.changes.items() if c["seq"] < e["seq"]), default=0)
+    label, _ = candidate_reads(session, raises, e, revision, unlinked=None)
+    if own == "untrusted" or label is True:
+        untrusted = True
+    elif own == "trusted" and label is False:
+        return False
+    else:
+        untrusted = None
+    verdict = evaluate_partly_known(candidate, kind, untrusted, False)
+    return verdict and verdict[0], hook
+
+
+def check_raises(bundle, sessions):
+    """Check whether each read taints under the candidate, given the class the bundle states for it."""
+    rows, legacy = bundle["comparison"]["reads"], "impact" not in bundle["comparison"]
+    reads = [e for e in bundle["events"] if e["event"]["type"] == "source"]
+    if [r["event_ref"] for r in rows] != refs(e["seq"] for e in reads):
+        return ["the comparison does not list every read exactly once"]
+    problems = []
+    for e, row in zip(reads, rows):
+        body, now, given = e["event"], row["candidate_class"], row["candidate_raises"]
+        was = body["classification"]
+        if was is None and e["seq"] not in sessions[e["session"]].marked:
+            # Whether it is unknown can depend on names that the export leaves out.
+            ok = legacy or given is False or (given is None and now != "trusted")
+        elif now is None:
+            ok = given is None
+        elif now == "trusted":
+            ok = given is False
+        elif was != "trusted":
+            ok = given is (body["raised_state"] is not False)
+        elif body["channel"] != "http":
+            ok = given is True
+        elif body["method"] is None:
+            # Only GET responses taint. TaintLock 0.1.0 took a missing method for another one.
+            ok = given is (False if legacy else None)
+        else:
+            ok = given is (body["method"] == "GET")
+        if not ok or row["baseline_class"] != was:
+            problems.append(f"evt:{e['seq']}: whether the read taints under the candidate differs")
+    return problems
+
+
+def legacy_notes(bundle, sessions):
+    """Where an export of TaintLock 0.1.0 states as known what a current one leaves open or finds."""
+    c, policies = bundle["comparison"], (bundle["baseline_policy"], bundle["candidate_policy"])
+    if c["status"] != "compared" or "impact" in c:
+        return []
+    if all(same(policies[0][key], policies[1][key]) for key in ("llm_hosts", "trusted_read_hosts", "mcp_servers")):
+        return []
+    raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
+    classes = {r["event_ref"]: r["candidate_class"] for r in c["reads"]}
+    stopped = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
+    notes = []
+    for e in bundle["events"]:
+        body, session, ref = e["event"], sessions[e["session"]], f"evt:{e['seq']}"
+        if body["type"] != "source":
+            continue
+        gate = newly_gates(bundle, session, raises, e)
+        if gate is UNSAID:
+            gate = False
+        if body["channel"] == "mcp_tool":
+            if gate and gate[0] is None and ref in stopped:
+                notes.append(f"{ref}: the comparison takes this call as newly gated, but it only may be")
+        elif gate:
+            notes.append(f"{ref}: the candidate {'gates' if gate[0] else 'may gate'} this hooked call, and the comparison does not stop there")
+        if classes[ref] == "trusted" or e["seq"] in session.marked:
+            continue
+        if body["classification"] is None:
+            notes.append(f"{ref}: the class of this read was not recorded, and the comparison takes it as clean")
+        elif body["classification"] == "trusted" and body["channel"] == "http" and body["method"] is None:
+            notes.append(f"{ref}: the method of this read was not recorded, and the comparison takes it as clean")
+    return notes
+
+
 # The kind of uncertainty. Every other reason is evidence that is missing or ambiguous.
 CAUSE = {
     "policy_hash_mismatch": "recorded_differently",
@@ -397,6 +530,7 @@ CAUSE = {
     "not_a_policy_decision": "no_policy_decision",
     "dependent_on_divergent_path": "after_changed_decision",
     "dependent_on_unknown_decision": "after_unknown_decision",
+    "possibly_gated_call": "after_possibly_gated_call",
 }
 STRICTNESS = ("allow", "prompt", "deny")
 
@@ -411,7 +545,8 @@ def evidence_gaps(events, given, reads, raises):
         if read["type"] != "source":
             gaps.add("read_not_linked")
             continue
-        if read["classification"] is None or read["basis"] is None:
+        no_method = read["channel"] == "http" and read["method"] is None
+        if read["classification"] is None or read["basis"] is None or (no_method and raises[seq] is None):
             gaps.add("read_metadata_missing")
         if read["origin_status"] in ("missing", "invalid"):
             gaps.add("origin_not_reported")
@@ -421,19 +556,20 @@ def evidence_gaps(events, given, reads, raises):
 
 
 def changed_inputs(bundle, body, given, was, now, reads_then):
-    """Every input of the rules that differs for one changed decision."""
+    """Every input of the rules that differs for one changed decision, whether the candidate uses it or not."""
     kind, then = given["sink_kind"], body["recorded"]["sink_kind"]
-    actions = [bundle[p]["on_untrusted_read"].get(SETTING.get(kind)) for p in ("baseline_policy", "candidate_policy")]
+    actions = [bundle[p]["on_untrusted_read"] for p in ("baseline_policy", "candidate_policy")]
+    used = [SETTING[k] for k in (then, kind) if k in SETTING]
     found = {
-        "sink_action_changed": now[1].startswith("untrusted_sink_") and actions[0] != actions[1],
-        "sink_class_changed": kind is not None and kind != then,
-        "llm_host_list_changed": (was[1] == "tier0_llm_host") != (now[1] == "tier0_llm_host"),
+        "sink_action_changed": any(actions[0][key] != actions[1][key] for key in used),
+        "sink_class_changed": kind != then,
+        "llm_host_list_changed": body["host"] is not None and given["llm_host"] != (was[1] == "tier0_llm_host"),
         "source_class_changed": given["untrusted_read"] is not None and given["untrusted_read"] != bool(reads_then),
     }
     return [reason for reason, applies in found.items() if applies]
 
 
-def verify_impact(bundle, known, reasons, shells):
+def verify_impact(bundle, known, reasons, gated):
     """Recompute the summary of what the candidate means for people from the checked decisions."""
     impact = bundle["comparison"].get("impact")
     # Exports from before the summary existed do not have one.
@@ -444,12 +580,15 @@ def verify_impact(bundle, known, reasons, shells):
         was, now, body = k["was"], k["now"], k["body"]
         step = STRICTNESS.index(now[0]) - STRICTNESS.index(was[0])
         direction = "tightened" if step > 0 else "relaxed" if step < 0 else "unchanged"
-        review = "same"
+        # Under `prompt` a hook asks nobody. An MCP decision does not say whether a hook made it, unless
+        # it was approved or held, and only the shims name a shell command.
+        review, mcp = "same", body["surface"] == "mcp"
         if step and was[0] == "prompt":
-            review = "removed"
+            reviewed = body["human"] in ("allowed_once", "cleared_and_allowed", "held")
+            review = "removed_unconfirmed" if mcp and not reviewed else "removed"
         elif step and now[0] == "prompt":
             unnamed = body["surface"] == "shell" and body["command"] is None
-            review = "added_unconfirmed" if unnamed else "added"
+            review = "added_unconfirmed" if mcp or unnamed else "added"
         directions.append(direction)
         reviews.append(review)
         if k["gaps"]:
@@ -467,15 +606,18 @@ def verify_impact(bundle, known, reasons, shells):
                 "reasons": k["reasons"],
                 "evidence": {"status": "partial" if k["gaps"] else "complete", "gaps": k["gaps"]},
             }))
-    # A refused shell call is found here. The verdict of an MCP call is taken as given.
-    given = {c["event_ref"]: c["verdict"] for c in impact["newly_gated_calls"]["calls"]}
     calls = [
-        {"event_ref": ref, "verdict": "deny" if ref in shells else given.get(ref)}
-        for ref in (c["event_ref"] for c in bundle["comparison"]["unrecorded_sink_calls"])
+        {
+            "event_ref": f"evt:{seq}", "verdict": verdict,
+            "result": "possible" if verdict is None else "review_required" if verdict == "prompt" and not hook else "refused",
+        }
+        for seq, verdict, hook in sorted(gated, key=lambda g: g[0])
     ]
-    would = tally(c["verdict"] for c in calls)
+    would = tally(c["result"] for c in calls)
+    asked = would.get("review_required", 0)
     was, now = (sum(k[side][0] == "prompt" for k in known) for side in ("was", "now"))
-    problems = [] if set(would) <= {"prompt", "deny", None} else ["a newly gated call has an impossible verdict"]
+    net_change = reviews.count("added") + asked - reviews.count("removed")
+    problems = [] if {c["verdict"] for c in calls} <= {"prompt", "deny", None} else ["a newly gated call has an impossible verdict"]
     return problems + differing(impact, {
         "unchanged": directions.count("unchanged"),
         "tightened": directions.count("tightened"),
@@ -489,14 +631,19 @@ def verify_impact(bundle, known, reasons, shells):
             "added": reviews.count("added"),
             "added_unconfirmed": reviews.count("added_unconfirmed"),
             "removed": reviews.count("removed"),
-            "newly_gated": would.get("prompt", 0),
-            "net_change": now - was + would.get("prompt", 0),
+            "removed_unconfirmed": reviews.count("removed_unconfirmed"),
+            "newly_gated": asked,
+            "net_change": net_change,
+            "net_change_min": net_change - reviews.count("removed_unconfirmed"),
+            "net_change_max": net_change + reviews.count("added_unconfirmed"),
         },
         "newly_gated_calls": {
             "total": len(calls),
-            "review_required": would.get("prompt", 0),
-            "refused": would.get("deny", 0),
-            "unknown": would.get(None, 0),
+            "confirmed": len(calls) - would.get("possible", 0),
+            "possible": would.get("possible", 0),
+            "review_required": asked,
+            "refused": would.get("refused", 0),
+            "refused_without_review": sum(c["verdict"] == "prompt" for c in calls) - asked,
             "calls": calls,
         },
         "evidence": {
@@ -517,33 +664,44 @@ def verify_comparison(bundle, sessions, baseline):
     if len(rows) != len(c["decisions"]) or list(rows) != list(baseline):
         problems.append("the comparison does not list every recorded decision exactly once")
         return problems
+    problems += check_raises(bundle, sessions)
+    if problems:
+        return problems
     raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
     unlinked = {
         e["seq"] for e in bundle["events"]
         if e["event"]["type"] == "taint_mark" and e["event"]["label"] == "untrusted" and e["event"]["source_seq"] is None
     }
+    legacy = "impact" not in c
     calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
+    stated = {} if legacy else {r["event_ref"]: r["verdict"] for r in c["impact"]["newly_gated_calls"]["calls"]}
     undetermined = []
     divergences, statuses, reasons, changes, firm = [], [], [], [], []
     bodies = {e["seq"]: e["event"] for e in bundle["events"]}
-    known, shells = [], set()
+    known, gated = [], []
     for name, session in sessions.items():
         # Why the recorded events stopped applying: a changed or an unknown decision.
         ended = None
         for e in session.events:
             ref, body = f"evt:{e['seq']}", e["event"]
             applies = body["type"] == "source" and not ended
-            # Shell calls are found here. Which MCP calls the candidate gates is taken as given.
             shell = applies and newly_refused_shell(bundle, session, body)
-            given = applies and ref in calls
-            if (ref in calls) != bool(shell or (given and body["channel"] == "mcp_tool")):
+            gate = ("deny", True) if shell else applies and shell is False and newly_gates(bundle, session, raises, e)
+            if gate is UNSAID:
+                gate = (stated.get(ref), False) if ref in calls or ref in stated else False
+            elif legacy and gate and gate[1] and not shell:
+                # TaintLock 0.1.0 did not look at these. `legacy_notes` names them.
+                gate = False
+            # It also counted a call that may be gated as one that is.
+            firmly = bool(gate) and (gate[0] is not None or legacy)
+            if (ref in calls) != firmly:
                 problems.append(f"{ref}: an unrecorded sink call is {'out of place' if ref in calls else 'missing'}")
-            if shell is None:
-                ended = "hook_call_not_recorded"
+            if gate:
+                gated.append((e["seq"], *gate))
+            if shell is None or (gate and not firmly):
+                ended = "hook_call_not_recorded" if shell is None else "possibly_gated_call"
                 undetermined.append((e["seq"], {"event_ref": ref, "session": name, "reason": ended}))
-            elif shell or given:
-                if shell:
-                    shells.add(ref)
+            elif gate:
                 divergences.append((e["seq"], {"event_ref": ref, "session": name, "kind": "unrecorded_sink_call"}))
                 ended = "dependent_on_divergent_path"
             if body["type"] != "sink_proposal":
@@ -556,6 +714,9 @@ def verify_comparison(bundle, sessions, baseline):
             if outcome == "mismatch":
                 reason = reason or "not reproduced"
             if not reason:
+                if "candidate_input" not in row:
+                    # The rest of the bundle follows from where it stopped, so nothing more is checked.
+                    return problems + [f"{ref}: the bundle gives up on a decision that this reader can check"]
                 given = row["candidate_input"]
                 now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
                 if not unlinked:
@@ -599,7 +760,7 @@ def verify_comparison(bundle, sessions, baseline):
                     ended = ended or "dependent_on_unknown_decision"
     ordered, unsettled = ([d for _, d in sorted(found, key=lambda d: d[0])] for found in (divergences, undetermined))
     if not same(c.get("undetermined_calls", []), unsettled):
-        problems.append("the calls that may have been shell calls differ")
+        problems.append("the calls that the candidate may gate differ")
     counts = tally(statuses)
     verdicts = {}
     for label, verdict in (("permitted", "allow"), ("review_required", "prompt"), ("refused", "deny")):
@@ -616,7 +777,7 @@ def verify_comparison(bundle, sessions, baseline):
         "first_divergence": ordered[0] if ordered else None,
         "first_divergence_by_session": ordered,
         "changed_settings": changed_settings(bundle["baseline_policy"], policy, c["decisions"]),
-    }, "comparison") + verify_impact(bundle, known, reasons, shells)
+    }, "comparison") + verify_impact(bundle, known, reasons, gated)
 
 
 def changed_settings(baseline, candidate, decisions):
@@ -657,7 +818,7 @@ def describe(source):
     return f"{where} read as {body['classification'] or 'unknown'} ({why})"
 
 
-def show(bundle, baseline):
+def show(bundle, baseline, notes):
     """Print a bundle whose every result and total has been confirmed."""
     events = {f"evt:{e['seq']}": e for e in bundle["events"]}
     f, c = bundle["faithfulness"], bundle["comparison"]
@@ -697,18 +858,29 @@ def show(bundle, baseline):
         n = c["counts"]
         print(f"First divergence: {first} ({HYPOTHETICAL})")
         for call in c.get("undetermined_calls", []):
-            print(f"UNKNOWN from {call['event_ref']} on in {call['session']}: it may have been a shell call that the candidate refuses")
+            why = "may gate it" if call["reason"] == "possibly_gated_call" else "refuses it if it was a shell call"
+            print(f"UNKNOWN from {call['event_ref']} on in {call['session']}: the candidate {why}, and the trace does not settle that")
         print(
             f"Of {c['decisions_total']} decisions: changed {n['changed']}, unchanged {n['unchanged']}, "
             f"hypothetical {n['hypothetical']}, unknown {n['unknown']}"
         )
         if "impact" in c:
-            i, h = c["impact"], c["impact"]["human_review"]
+            i, h, g = c["impact"], c["impact"]["human_review"], c["impact"]["newly_gated_calls"]
+            sure = h["net_change_min"] == h["net_change_max"]
+            within = "" if sure else f" confirmed ({h['net_change_min']:+d} to {h['net_change_max']:+d} with the unconfirmed ones)"
             print(
                 f"Impact: tightened {i['tightened']}, relaxed {i['relaxed']}, uncertain {i['uncertain']}; "
-                f"human review net change {h['net_change']:+d}; "
+                f"human review net change {h['net_change']:+d}{within}; "
                 f"known results with partial evidence {i['evidence']['partial']}"
             )
+            if g["total"]:
+                print(
+                    f"Calls without a decision: {g['confirmed']} newly gated (need a person {g['review_required']}, "
+                    f"refused {g['refused']}, of these by a hook under `prompt` {g['refused_without_review']}), "
+                    f"{g['possible']} possibly gated"
+                )
+        for note in notes:
+            print(f"NOTE older export, {note}")
     elif c["status"] == "refused":
         print(f"No comparison: {c['why']}")
     print("Independent check: agrees with the bundle")
@@ -728,9 +900,11 @@ def main():
         # Also keeps untrusted text off the terminal.
         need(not problems, "values that are not redacted; run --check-redaction")
         check_format(data)
+        # TaintLock 0.1.0 wrote no impact summary and knew less about what a trace leaves open.
+        legacy = data["comparison"]["status"] == "compared" and "impact" not in data["comparison"]
         sessions = {}
         for e in data["events"]:
-            sessions.setdefault(e["session"], Session()).add(e)
+            sessions.setdefault(e["session"], Session(legacy)).add(e)
         baseline, problems = verify_baseline(data, sessions)
         problems += verify_comparison(data, sessions, baseline)
         if problems:
@@ -738,7 +912,7 @@ def main():
             for p in problems[:50]:
                 print(f"DISAGREES: {p}", file=sys.stderr)
             return 3
-        show(data, baseline)
+        show(data, baseline, legacy_notes(data, sessions))
         return 0
     except OSError:
         print("cannot read the file", file=sys.stderr)

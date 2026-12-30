@@ -38,10 +38,13 @@ EVENTS = {
     "gap": "reason",
 }
 # Present only in some events or comparisons.
-HOOK_CALLS = "shell skill_shell refused_shell not_shell"
+HOOK_CALLS = "shell skill_shell refused_shell refused_mcp not_shell"
 OPTIONAL = "hook_call undetermined_calls impact"
 # Why decisions stay uncertain, why one changes, and what the evidence behind a known one lacks.
-CAUSES = "evidence_incomplete recorded_differently no_policy_decision after_changed_decision after_unknown_decision"
+CAUSES = (
+    "evidence_incomplete recorded_differently no_policy_decision after_changed_decision after_unknown_decision "
+    "after_possibly_gated_call"
+)
 REASONS = "sink_action_changed sink_class_changed llm_host_list_changed source_class_changed"
 GAPS = "candidate_input_unsettled read_not_linked read_metadata_missing origin_not_reported read_class_unsettled"
 BUNDLE = (
@@ -133,13 +136,14 @@ WORDS = set(
     pre_human_verdict_ambiguous missing_replay_fields incomplete_record not_a_policy_decision
     evaluation_record_missing session_start_missing state_unknown_after_gap policy_unknown
     policy_hash_mismatch evaluator_version_mismatch candidate_input_not_recorded
-    dependent_on_divergent_path dependent_on_unknown_decision hook_call_not_recorded
+    dependent_on_divergent_path dependent_on_unknown_decision hook_call_not_recorded possibly_gated_call
     {HOOK_CALLS}
     local_read external_write exec GET POST PUT PATCH DELETE HEAD OPTIONS git gh ssh
     match mismatch insufficient_evidence faithful not_requested refused compared
     recorded_prefix truncated unchanged changed
     decision unrecorded_sink_call
-    {CAUSES} {REASONS} {GAPS} tightened relaxed added added_unconfirmed removed same complete partial""".split()
+    {CAUSES} {REASONS} {GAPS} tightened relaxed added added_unconfirmed removed removed_unconfirmed same complete partial
+    possible review_required""".split()
 )
 KEYS = set(
     f"""{BUNDLE} {' '.join(EVENTS.values())} {OPTIONAL} type seq session task event verdict sink_kind state_seq
@@ -155,8 +159,8 @@ KEYS = set(
     permitted review_required refused baseline candidate delta unchanged changed hypothetical unknown change basis
     baseline_class candidate_class candidate_raises candidate_input llm_host settings setting
     supporting_events why
-    tightened relaxed uncertain uncertain_by_cause human_review added added_unconfirmed removed
-    newly_gated net_change newly_gated_calls calls complete partial partial_decisions gaps
+    tightened relaxed uncertain uncertain_by_cause human_review added added_unconfirmed removed removed_unconfirmed
+    newly_gated net_change net_change_min net_change_max newly_gated_calls confirmed possible refused_without_review calls result complete partial partial_decisions gaps
     changed_decisions direction review reasons""".split()
 )
 

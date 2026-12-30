@@ -77,6 +77,8 @@ closed_set!(
         SkillShell,
         /// A shell call the supervisor refused for a reason that no policy setting changes.
         RefusedShell,
+        /// A call of a configured MCP tool that the supervisor refused for such a reason.
+        RefusedMcp,
         NotShell,
     }
 );
@@ -137,6 +139,7 @@ closed_set!(
         DependentOnDivergentPath,
         DependentOnUnknownDecision,
         HookCallNotRecorded,
+        PossiblyGatedCall,
     }
 );
 
@@ -157,6 +160,7 @@ impl Reason {
             Self::NotAPolicyDecision => "no_policy_decision",
             Self::DependentOnDivergentPath => "after_changed_decision",
             Self::DependentOnUnknownDecision => "after_unknown_decision",
+            Self::PossiblyGatedCall => "after_possibly_gated_call",
         }
     }
 
@@ -187,6 +191,9 @@ impl Reason {
             Self::DependentOnUnknownDecision => "follows a decision whose result is unknown",
             Self::HookCallNotRecorded => {
                 "a hooked call may have been a shell call, which the candidate refuses; the trace does not say"
+            }
+            Self::PossiblyGatedCall => {
+                "the candidate might gate a call that left no decision; the trace does not settle it"
             }
         }
     }
@@ -303,6 +310,14 @@ impl Source {
                 self.basis,
                 Some(Basis::OrphanCompletion | Basis::ResumedContext)
             )
+    }
+
+    /// Whether a hook announced a call of a configured MCP tool that only a policy could refuse. In a
+    /// trace from before `refused_mcp` existed, a call refused for another reason looks the same.
+    pub fn is_open_mcp_announcement(&self) -> bool {
+        self.is_announced_call()
+            && self.server.is_some()
+            && self.hook_call != Some(HookCall::RefusedMcp)
     }
 
     /// Whether this is a shell call that nothing but the shell rule of a policy could refuse.

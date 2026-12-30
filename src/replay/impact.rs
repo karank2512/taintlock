@@ -24,11 +24,24 @@ fn direction(was: Verdict, now: Verdict) -> &'static str {
     }
 }
 
-/// Whether the decision newly needs a person, or no longer does.
+/// Whether the policy newly asks a person here, or no longer does. A `prompt` is not always a
+/// question: under it a hook refuses an MCP call and lets a shell call run, and asks nobody. A
+/// decision does not say whether a hook made it, so where one may have, the change is unconfirmed.
 fn review(p: &Proposal, was: Verdict, now: Verdict) -> &'static str {
     match (was == Verdict::Prompt, now == Verdict::Prompt) {
+        // An approval or a hold shows that the call was up for review.
+        (true, false)
+            if p.surface == AuditSurface::Mcp
+                && !matches!(
+                    p.human,
+                    Human::AllowedOnce | Human::ClearedAndAllowed | Human::Held
+                ) =>
+        {
+            "removed_unconfirmed"
+        }
         (true, false) => "removed",
-        // Under `prompt` a hook asks nobody about a shell call, and only the shims name a command.
+        (false, true) if p.surface == AuditSurface::Mcp => "added_unconfirmed",
+        // Only the shims name a command.
         (false, true) if p.surface == AuditSurface::Shell && p.command.is_none() => {
             "added_unconfirmed"
         }
@@ -37,8 +50,9 @@ fn review(p: &Proposal, was: Verdict, now: Verdict) -> &'static str {
     }
 }
 
-/// Every input of the evaluator that differs between the policies. If several do, nothing says
-/// which of them mattered more.
+/// Every input of the evaluator that differs between the policies, also one that the candidate's rule
+/// no longer reaches. If several do, nothing says which of them mattered more. These are the inputs
+/// for which `settings_behind` names settings.
 fn reasons(
     c: &Checked<'_>,
     s: &Settled<'_>,
@@ -48,20 +62,16 @@ fn reasons(
     const LLM_RULE: &str = "tier0_llm_host";
     let then = c.proposal.recorded.sink_kind;
     let untrusted_then = c.state.as_ref().is_some_and(|state| state.untrusted);
-    let gated = matches!(s.now.rule, "untrusted_sink_deny" | "untrusted_sink_prompt");
-    let action = |cfg: &Config| s.facts.kind.and_then(|k| sink_action(cfg, k));
+    let differs = |k| sink_action(baseline, k) != sink_action(candidate, k);
     [
         (
             "sink_action_changed",
-            gated && action(baseline) != action(candidate),
+            [then, s.facts.kind].into_iter().flatten().any(differs),
         ),
-        (
-            "sink_class_changed",
-            s.facts.kind.is_some() && s.facts.kind != then,
-        ),
+        ("sink_class_changed", s.facts.kind != then),
         (
             "llm_host_list_changed",
-            (s.was.rule == LLM_RULE) != (s.now.rule == LLM_RULE),
+            c.proposal.host.is_some() && s.facts.llm_host != Some(s.was.rule == LLM_RULE),
         ),
         (
             "source_class_changed",
@@ -100,7 +110,9 @@ fn evidence_gaps(session: &Session<'_>, c: &Checked<'_>, s: &Settled<'_>) -> Vec
             gaps.insert("read_not_linked");
             continue;
         };
-        if read.classification.is_none() || read.basis.is_none() {
+        let unsettled = s.raises.get(seq) == Some(&None);
+        let no_method = read.channel == Channel::Http && read.method.is_none();
+        if read.classification.is_none() || read.basis.is_none() || (unsettled && no_method) {
             gaps.insert("read_metadata_missing");
         }
         if matches!(
@@ -109,7 +121,7 @@ fn evidence_gaps(session: &Session<'_>, c: &Checked<'_>, s: &Settled<'_>) -> Vec
         ) {
             gaps.insert("origin_not_reported");
         }
-        if s.raises.get(seq) == Some(&None) {
+        if unsettled {
             gaps.insert("read_class_unsettled");
         }
     }
@@ -120,18 +132,22 @@ fn explain_gap(gap: &str) -> &'static str {
     match gap {
         "candidate_input_unsettled" => "an input of the candidate policy is not in the trace",
         "read_not_linked" => "a taint mark names no recorded read",
-        "read_metadata_missing" => "a read has no recorded class or basis",
+        "read_metadata_missing" => "a read has no recorded class, basis or method",
         "origin_not_reported" => "a read has no usable origin, so it counts as untrusted",
-        "read_class_unsettled" => "the trace does not say how the candidate classes a read",
+        "read_class_unsettled" => {
+            "the trace does not say whether a read taints under the candidate"
+        }
         _ => "",
     }
 }
 
 fn explain_reason(reason: &str) -> &'static str {
     match reason {
-        "sink_action_changed" => "the policy action for this kind of write differs",
-        "sink_class_changed" => "the tool has another sink class",
-        "llm_host_list_changed" => "the host is on only one of the LLM host lists",
+        "sink_action_changed" => {
+            "the policy action for a kind of write this call has or had differs"
+        }
+        "sink_class_changed" => "the tool has, or may have, another sink class",
+        "llm_host_list_changed" => "the host is, or may be, on only one of the LLM host lists",
         "source_class_changed" => "the reads before it are classed differently",
         _ => "",
     }
@@ -146,6 +162,9 @@ fn explain_cause(cause: &str) -> &'static str {
             "follows a changed decision, so it may not have happened that way"
         }
         "after_unknown_decision" => "follows a decision whose result is unknown",
+        "after_possibly_gated_call" => {
+            "follows a call that the candidate might gate; whether it would is not settled"
+        }
         _ => "",
     }
 }
@@ -154,7 +173,7 @@ fn explain_cause(cause: &str) -> &'static str {
 pub(super) struct Impact {
     directions: BTreeMap<&'static str, usize>,
     reviews: BTreeMap<&'static str, usize>,
-    /// Decisions that need a person: under the baseline and under the candidate.
+    /// Decisions with the verdict `prompt`: under the baseline and under the candidate.
     prompts: (i64, i64),
     complete: usize,
     partial: Vec<(u64, Value)>,
@@ -168,12 +187,16 @@ impl Impact {
         *self.causes.entry(why.cause()).or_default() += 1;
     }
 
-    /// A call without a decision record that the candidate gates. `None` if the trace does not
-    /// settle its verdict.
-    pub(super) fn gated_call(&mut self, seq: u64, verdict: Option<Verdict>) {
+    /// A call without a decision record that the candidate gates or may gate.
+    pub(super) fn gated_call(&mut self, seq: u64, call: &NewlyGated) {
+        let result = match (call.verdict, call.by_hook) {
+            (None, _) => "possible",
+            (Some(Verdict::Prompt), false) => "review_required",
+            _ => "refused",
+        };
         self.gated.push((
             seq,
-            json!({"event_ref": event_ref(seq), "verdict": verdict}),
+            json!({"event_ref": event_ref(seq), "verdict": call.verdict, "result": result}),
         ));
     }
 
@@ -228,9 +251,13 @@ impl Impact {
             rows.into_iter().map(|(_, row)| row).collect()
         };
         let gated = sorted(self.gated);
-        let would = |verdict: Value| gated.iter().filter(|g| g["verdict"] == verdict).count();
+        let would = |result: &str| gated.iter().filter(|g| g["result"] == result).count();
         let (was, now) = self.prompts;
-        let newly_gated = would(json!(Verdict::Prompt));
+        let (asked, possible) = (would("review_required"), would("possible"));
+        let policy_asks = json!(Verdict::Prompt);
+        let prompts = gated.iter().filter(|g| g["verdict"] == policy_asks).count();
+        let review = |key| of(&self.reviews, key) as i64;
+        let net_change = review("added") + asked as i64 - review("removed");
         json!({
             "unchanged": of(&self.directions, "unchanged"),
             "tightened": of(&self.directions, "tightened"),
@@ -241,17 +268,22 @@ impl Impact {
                 "baseline": was,
                 "candidate": now,
                 "delta": now - was,
-                "added": of(&self.reviews, "added"),
-                "added_unconfirmed": of(&self.reviews, "added_unconfirmed"),
-                "removed": of(&self.reviews, "removed"),
-                "newly_gated": newly_gated,
-                "net_change": now - was + newly_gated as i64,
+                "added": review("added"),
+                "added_unconfirmed": review("added_unconfirmed"),
+                "removed": review("removed"),
+                "removed_unconfirmed": review("removed_unconfirmed"),
+                "newly_gated": asked,
+                "net_change": net_change,
+                "net_change_min": net_change - review("removed_unconfirmed"),
+                "net_change_max": net_change + review("added_unconfirmed"),
             },
             "newly_gated_calls": {
                 "total": gated.len(),
-                "review_required": newly_gated,
-                "refused": would(json!(Verdict::Deny)),
-                "unknown": would(Value::Null),
+                "confirmed": gated.len() - possible,
+                "possible": possible,
+                "review_required": asked,
+                "refused": would("refused"),
+                "refused_without_review": prompts - asked,
                 "calls": gated,
             },
             "evidence": {
@@ -299,31 +331,45 @@ pub(super) fn render_summary(out: &mut String, c: &Value) -> std::fmt::Result {
     }
 
     let h = &i["human_review"];
+    let n = |key: &str| h[key].as_i64().unwrap_or(0);
+    let (added, removed) = (n("added_unconfirmed"), n("removed_unconfirmed"));
+    let range = if added + removed == 0 {
+        String::new()
+    } else {
+        let (min, max) = (n("net_change_min"), n("net_change_max"));
+        format!(" confirmed, {min:+} to {max:+} with the unconfirmed ones")
+    };
     writeln!(
         out,
-        "   Human review: net change {:+}. Verdicts that need a person: {} -> {} ({} added, {} removed)",
-        h["net_change"].as_i64().unwrap_or(0),
+        "   Human review: net change {:+}{range}. `prompt` verdicts: {} -> {} ({} added, {} removed)",
+        n("net_change"),
         h["baseline"],
         h["candidate"],
-        h["added"].as_u64().unwrap_or(0) + h["added_unconfirmed"].as_u64().unwrap_or(0),
-        h["removed"]
+        n("added") + added,
+        n("removed") + removed
     )?;
-    if h["added_unconfirmed"] != 0 {
+    if added + removed != 0 {
         writeln!(
             out,
-            "     {} of the added ones may ask nobody: the record names no command, and a hook lets a shell call run under `prompt`",
-            h["added_unconfirmed"]
+            "     unconfirmed: {added} of the added ones may ask nobody, {removed} of the removed ones may have asked nobody. The record does not say whether a hook decided, and under `prompt` a hook refuses an MCP call and lets a shell call run"
         )?;
     }
     let g = &i["newly_gated_calls"];
-    if g["total"] != 0 {
+    if g["confirmed"] != 0 {
         writeln!(
             out,
-            "     {} call(s) left no decision and would now be gated: {} need a person, {} refused, {} unknown",
-            g["total"], g["review_required"], g["refused"], g["unknown"]
+            "     {} call(s) left no decision and would now be gated: {} need a person, {} refused ({} of them by a hook although the verdict is `prompt`)",
+            g["confirmed"], g["review_required"], g["refused"], g["refused_without_review"]
         )?;
     }
-    if i["uncertain"] != 0 || g["unknown"] != 0 || rows(&c["undetermined_calls"]).next().is_some() {
+    if g["possible"] != 0 {
+        writeln!(
+            out,
+            "     {} call(s) left no decision and might be gated; the trace does not settle it",
+            g["possible"]
+        )?;
+    }
+    if i["uncertain"] != 0 || rows(&c["undetermined_calls"]).next().is_some() {
         writeln!(
             out,
             "     Uncertain results are left out and could move this either way"
