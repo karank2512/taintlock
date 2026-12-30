@@ -22,10 +22,12 @@ Because only one of the two runs read it from a trusted source. An agent that ha
 stranger's issue should not act outside your machine as freely as one that has read your own
 notes.
 
-> **The block applies inside `taintlock run`.** Start your agent under `run` so that the MCP
-> proxy, HTTP proxy, hooks and shims can reach the supervisor. `taintlock mcp-wrap` or
-> `mcp-proxy` on their own pin tool schemas and log calls, but **do not block a write after an
-> untrusted read**.
+> **Start your agent under `taintlock run`.** Inside `run`, the MCP proxy, HTTP proxy, hooks and
+> shims reach the supervisor so clean-session writes can proceed and writes after an untrusted
+> read follow your policy. Outside `run`, `taintlock mcp-proxy` (including configs created by
+> `mcp-wrap`) still pins tool schemas and logs reads, and **refuses `external_write` and `exec`
+> tools** (`-32002`) unless you pass `--allow-unsupervised-no-protection` (which disables write
+> protection).
 
 > **Experimental scope**
 >
@@ -124,7 +126,9 @@ read, review it, decide, then remove everything.
 
 TaintLock classifies only the reads that pass through it. The `mcp_*` channels mark a session
 only when the proxy runs inside `taintlock run` and inherits its environment. A client that starts
-MCP servers with a filtered environment leaves the proxy on its own, and nothing is gated.
+MCP servers with a filtered environment leaves the proxy without a supervisor: reads cannot mark a
+session, and `external_write` and `exec` tools are refused fail-closed (`-32002`) unless
+`--allow-unsupervised-no-protection` is passed.
 
 | Channel | Observed when | Default class |
 | :--- | :--- | :--- |
@@ -227,8 +231,10 @@ that is unknown, and the report says so. The Python
 ## Limits to know before you rely on it
 
 * **It is not a complete sandbox.** For hostile code, use a microVM or a hardened container.
-* **The MCP proxy alone blocks nothing.** Outside `taintlock run` there is no session to mark, so
-  a publish after an untrusted read goes through. See
+* **The MCP proxy needs `taintlock run` for session tracking.** Outside `taintlock run` there is
+  no session to mark, so `mcp-proxy` refuses `external_write` and `exec` tools (`-32002`) instead
+  of letting them through. Passing `--allow-unsupervised-no-protection` turns off write gating
+  completely (with a startup warning and audit record). See
   [MCP proxy](docs/ARCHITECTURE.md#mcp-proxy-pinning-and-resource-rules).
 * **The schema pin is checked on `tools/list`.** A client that calls a tool without listing first
   gets no pin check. The taint rule still applies inside `run`.
@@ -272,7 +278,7 @@ never in a public issue.
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client (unverified live) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
-| `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; blocks writes only inside `run` |
+| `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; refuses `external_write` and `exec` outside `run` |
 | `read-file` | Read one workspace file and record that it was supplied |
 | `pending`, `review` | Decide simulated holds; read-only review and handoff |
 | `replay` | Experimental offline policy comparison |

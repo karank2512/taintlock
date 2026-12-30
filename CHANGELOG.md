@@ -5,8 +5,27 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
-Documentation only: the README now says up front that the MCP proxy blocks writes only inside
-`taintlock run`, lists two related limits, adds the one-line install and a short summary.
+### Changed
+
+* `taintlock mcp-proxy` started outside `taintlock run` (with no supervisor IPC attached) now
+  fails closed for MCP tools classified as `external_write` or `exec`: it refuses those calls with
+  JSON-RPC error `-32002` and a message directing the user to start the client under
+  `taintlock run`, and records `mcp_sink_denied`. Previously, unsupervised `mcp-proxy` runs let
+  `external_write` and `exec` tools through without gating. Schema pinning (`tools/list`) and
+  read-only tools (`sink: none`, `sink: local_read`) still run standalone.
+* `taintlock mcp-wrap` now prints a note reminding users to start their MCP client under
+  `taintlock run` for taint tracking and write gating, and that `external_write` and `exec` tools
+  are refused outside `taintlock run`.
+
+### Added
+
+* `taintlock mcp-proxy --allow-unsupervised-no-protection`: explicit opt-out for running
+  `external_write` and `exec` MCP tools without a supervisor session (no write protection). Prints
+  a startup warning to standard error and records `mcp_unsupervised_no_protection` in the audit
+  log.
+
+Documentation only: the README updates the MCP proxy section for fail-closed unsupervised
+behaviour, lists related limits, and adds the one-line install and a short summary.
 
 Documentation only: recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with
 `gpt-6.2-sol`, Linux, mock tracker, no injected instructions). See the README for its limits.

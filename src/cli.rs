@@ -435,6 +435,10 @@ pub struct McpProxyArgs {
     #[arg(long)]
     pub audit: Option<PathBuf>,
 
+    /// Allow external_write and exec tools without a supervisor session (NO write protection).
+    #[arg(long, default_value_t = false)]
+    pub allow_unsupervised_no_protection: bool,
+
     /// Child MCP server command and arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -1077,6 +1081,9 @@ fn handle_mcp_wrap(args: McpWrapArgs) -> Result<()> {
         result.skipped_already_wrapped.len(),
         result.backup_file.display()
     );
+    println!(
+        "note: taint tracking and write blocking require starting your client under `taintlock run`; outside `taintlock run`, mcp-proxy refuses external_write and exec tools."
+    );
     Ok(())
 }
 
@@ -1157,6 +1164,7 @@ fn handle_mcp_proxy(args: McpProxyArgs) -> Result<()> {
         audit,
         pin_gate,
         scrubber: None,
+        allow_unsupervised_no_protection: args.allow_unsupervised_no_protection,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
