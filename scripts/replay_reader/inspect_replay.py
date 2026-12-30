@@ -460,6 +460,26 @@ def newly_gates(bundle, session, raises, e):
     return verdict and verdict[0], hook
 
 
+def same_sources(bundle):
+    """Whether both policies are exported with the same hosts and MCP servers."""
+    baseline, candidate = bundle["baseline_policy"], bundle["candidate_policy"]
+    return all(same(baseline[key], candidate[key]) for key in ("llm_hosts", "trusted_read_hosts", "mcp_servers"))
+
+
+def unclassified_raises(bundle, body, now):
+    """Whether a read without a recorded class or mark taints under the candidate: False, or None if unknown.
+
+    The recorded policy did not mark it, and why is not recorded. That carries over only if the
+    candidate trusts the read or gives it the class that the recorded policy gives it.
+    """
+    if body["channel"] == "http" and body["method"] not in (None, "GET"):
+        return False
+    baseline = bundle["baseline_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
+    alike = now is not None and now == classify(baseline, body, usable)
+    return False if now == "trusted" or alike else None
+
+
 def check_raises(bundle, sessions):
     """Check whether each read taints under the candidate, given the class the bundle states for it."""
     rows, legacy = bundle["comparison"]["reads"], "impact" not in bundle["comparison"]
@@ -471,8 +491,8 @@ def check_raises(bundle, sessions):
         body, now, given = e["event"], row["candidate_class"], row["candidate_raises"]
         was = body["classification"]
         if was is None and e["seq"] not in sessions[e["session"]].marked:
-            # Whether it is unknown can depend on names that the export leaves out.
-            ok = legacy or given is False or (given is None and now != "trusted")
+            # Policies that are exported alike can still differ in a setting that an export leaves out.
+            ok = legacy or given is unclassified_raises(bundle, body, now) or (given is False and same_sources(bundle))
         elif now is None:
             ok = given is None
         elif now == "trusted":
@@ -493,10 +513,10 @@ def check_raises(bundle, sessions):
 
 def legacy_notes(bundle, sessions):
     """Where an export of TaintLock 0.1.0 states as known what a current one leaves open or finds."""
-    c, policies = bundle["comparison"], (bundle["baseline_policy"], bundle["candidate_policy"])
+    c = bundle["comparison"]
     if c["status"] != "compared" or "impact" in c:
         return []
-    if all(same(policies[0][key], policies[1][key]) for key in ("llm_hosts", "trusted_read_hosts", "mcp_servers")):
+    if same_sources(bundle):
         return []
     raises = {int(r["event_ref"][4:]): r["candidate_raises"] for r in c["reads"]}
     classes = {r["event_ref"]: r["candidate_class"] for r in c["reads"]}

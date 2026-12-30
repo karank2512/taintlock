@@ -36,7 +36,9 @@ existed refuses an export that has one, so use the reader that comes with the Ta
 file.
 
 A read without a `classification` and without a taint mark is never taken as trusted. A decision that
-depends on it is `unknown`.
+depends on it is `unknown`. The reader accepts `candidate_raises: false` for it only if the policies have
+the same hosts and MCP servers, the read was an HTTP request other than GET, the candidate trusts it, or
+the recorded policy gives it the same class. It works out that last class itself.
 
 ## Exports of 0.1.0
 

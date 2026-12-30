@@ -2699,11 +2699,80 @@ fn the_reader_accepts_exports_of_the_released_version_and_says_what_they_assume(
                 assert_eq!(inspect(&forged).status.code(), Some(3), "{name} {at}");
             }
         }
-        // The same claims are refused in an export that has the current summary.
-        if note.is_some() {
-            let mut current = bundle.clone();
-            current["comparison"]["impact"] = json!({"newly_gated_calls": {"calls": []}});
-            assert_eq!(inspect(&current).status.code(), Some(3), "{name}");
+        // The same claims are refused in an export that has the current summary. It is a complete one, of
+        // the same events under the recorded policy, so the claim itself has to be what fails.
+        let claim = match name {
+            "unclassified-read-same-policy" => continue,
+            "hooked-mcp-call" => "evt:4: an unrecorded sink call is missing",
+            "possibly-gated-call" => "evt:3: an unrecorded sink call is out of place",
+            _ => "evt:1: whether the read taints under the candidate differs",
+        };
+        let mut current = bundle.clone();
+        current["comparison"]["impact"] = impact_under_the_recorded_policy(&bundle);
+        let out = inspect(&current);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{name}: {error}");
+        assert!(error.contains(claim), "{name}: {error}");
+    }
+}
+
+/// The summary that this version writes for the events of an export if no setting changes.
+fn impact_under_the_recorded_policy(bundle: &Value) -> Value {
+    let mut lines = vec![bundle["trace"]["header"].clone()];
+    lines.extend(bundle["events"].as_array().unwrap().iter().cloned());
+    let dir = tempdir().unwrap();
+    let (same, _) = compare_edited(&write_trace(&dir, &lines), &policy(RECORDED));
+    same["comparison"]["impact"].clone()
+}
+
+#[test]
+fn an_unclassified_read_is_clean_only_where_both_policies_class_it_alike() {
+    // The released version took this read as clean. With a summary that agrees with every other result
+    // in the export, that claim is the only thing left to refuse.
+    let mut forged = released_export("unclassified-read");
+    let impact = impact_under_the_recorded_policy(&forged);
+    assert_eq!(impact["unchanged"], 3);
+    assert_eq!(impact["evidence"]["complete"], 3);
+    forged["comparison"]["impact"] = impact;
+    let read = &forged["comparison"]["reads"][0];
+    assert_eq!(read["candidate_class"], "untrusted");
+    assert_eq!(read["candidate_raises"], false);
+    let out = inspect(&forged);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{error}");
+    assert!(out.stdout.is_empty());
+    let found: Vec<&str> = error.lines().skip(1).collect();
+    assert_eq!(
+        found,
+        ["DISAGREES: evt:1: whether the read taints under the candidate differs"]
+    );
+
+    // `compare_edited` has the reader check each of these. Both policies class `host:x0` as untrusted,
+    // because neither lists it. The recorded policy trusts `host:p0`.
+    for (host, method, cfg, raises) in [
+        ("host:x0", Some("GET"), no_trusted_hosts(), json!(false)),
+        ("host:p0", Some("GET"), no_trusted_hosts(), Value::Null),
+        ("host:p0", None, no_trusted_hosts(), Value::Null),
+        ("host:p0", Some("POST"), no_trusted_hosts(), json!(false)),
+        ("host:p0", Some("GET"), trusted_issues(), json!(false)),
+        ("host:p0", Some("GET"), policy("shell-deny"), json!(false)),
+    ] {
+        let mut lines = trusted_page(method);
+        lines[2]["event"]["classification"] = Value::Null;
+        if host != "host:p0" {
+            lines[2]["event"]["host"] = json!(host);
         }
+        let dir = tempdir().unwrap();
+        let (mut bundle, _) = compare_edited(&write_trace(&dir, &lines), &cfg);
+        let given = &mut bundle["comparison"]["reads"][0]["candidate_raises"];
+        assert_eq!(*given, raises, "{host} {method:?}");
+        // Neither more nor less certainty than the export supports.
+        *given = if raises.is_null() {
+            json!(false)
+        } else {
+            Value::Null
+        };
+        let error = String::from_utf8(inspect(&bundle).stderr).unwrap();
+        assert!(error.contains("evt:1: whether the read taints"), "{error}");
     }
 }
