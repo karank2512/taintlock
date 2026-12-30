@@ -39,6 +39,10 @@ COMPARISON = (
     "status estimate_label first_divergence first_divergence_by_session decisions_total counts changes "
     "unknown_by_reason verdicts unrecorded_sink_calls reads decisions changed_settings"
 )
+IMPACT = (
+    "unchanged tightened relaxed uncertain uncertain_by_cause human_review newly_gated_calls evidence "
+    "changed_decisions"
+)
 MISMATCHED = "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first"
 NO_EVIDENCE = "no recorded decision has enough evidence to compare"
 
@@ -63,7 +67,7 @@ def check_format(bundle):
     status = bundle["comparison"].get("status")
     need(status in ("not_requested", "refused", "compared"), "an unknown comparison status")
     keys = {"not_requested": "status", "refused": "status why", "compared": COMPARISON}[status]
-    check_keys(bundle["comparison"], keys, "the comparison", optional=("undetermined_calls",) if status == "compared" else ())
+    check_keys(bundle["comparison"], keys, "the comparison", optional=("undetermined_calls", "impact") if status == "compared" else ())
     need((status == "compared") == (bundle["candidate_policy"] is not None), "a candidate policy that was not compared")
     events = bundle["events"]
     need(isinstance(events, list), "no event list")
@@ -386,6 +390,124 @@ def newly_refused_shell(bundle, session, body):
     return None if kind is None else kind in ("shell", "skill_shell")
 
 
+# The kind of uncertainty. Every other reason is evidence that is missing or ambiguous.
+CAUSE = {
+    "policy_hash_mismatch": "recorded_differently",
+    "evaluator_version_mismatch": "recorded_differently",
+    "not_a_policy_decision": "no_policy_decision",
+    "dependent_on_divergent_path": "after_changed_decision",
+    "dependent_on_unknown_decision": "after_unknown_decision",
+}
+STRICTNESS = ("allow", "prompt", "deny")
+
+
+def evidence_gaps(events, given, reads, raises):
+    """What the export leaves out about a decision with a known result."""
+    gaps = set()
+    if None in (given["sink_kind"], given["untrusted_read"], given["llm_host"]):
+        gaps.add("candidate_input_unsettled")
+    for seq in reads:
+        read = events[seq]
+        if read["type"] != "source":
+            gaps.add("read_not_linked")
+            continue
+        if read["classification"] is None or read["basis"] is None:
+            gaps.add("read_metadata_missing")
+        if read["origin_status"] in ("missing", "invalid"):
+            gaps.add("origin_not_reported")
+        if raises[seq] is None:
+            gaps.add("read_class_unsettled")
+    return sorted(gaps)
+
+
+def changed_inputs(bundle, body, given, was, now, reads_then):
+    """Every input of the rules that differs for one changed decision."""
+    kind, then = given["sink_kind"], body["recorded"]["sink_kind"]
+    actions = [bundle[p]["on_untrusted_read"].get(SETTING.get(kind)) for p in ("baseline_policy", "candidate_policy")]
+    found = {
+        "sink_action_changed": now[1].startswith("untrusted_sink_") and actions[0] != actions[1],
+        "sink_class_changed": kind is not None and kind != then,
+        "llm_host_list_changed": (was[1] == "tier0_llm_host") != (now[1] == "tier0_llm_host"),
+        "source_class_changed": given["untrusted_read"] is not None and given["untrusted_read"] != bool(reads_then),
+    }
+    return [reason for reason, applies in found.items() if applies]
+
+
+def verify_impact(bundle, known, reasons, shells):
+    """Recompute the summary of what the candidate means for people from the checked decisions."""
+    impact = bundle["comparison"].get("impact")
+    # Exports from before the summary existed do not have one.
+    if impact is None:
+        return []
+    directions, reviews, partial, changed = [], [], [], []
+    for k in known:
+        was, now, body = k["was"], k["now"], k["body"]
+        step = STRICTNESS.index(now[0]) - STRICTNESS.index(was[0])
+        direction = "tightened" if step > 0 else "relaxed" if step < 0 else "unchanged"
+        review = "same"
+        if step and was[0] == "prompt":
+            review = "removed"
+        elif step and now[0] == "prompt":
+            unnamed = body["surface"] == "shell" and body["command"] is None
+            review = "added_unconfirmed" if unnamed else "added"
+        directions.append(direction)
+        reviews.append(review)
+        if k["gaps"]:
+            partial.append((k["seq"], {"event_ref": f"evt:{k['seq']}", "gaps": k["gaps"]}))
+        if step:
+            changed.append((k["seq"], {
+                "event_ref": f"evt:{k['seq']}",
+                "session": k["session"],
+                "direction": direction,
+                "change": f"{was[0]}->{now[0]}",
+                "review": review,
+                "baseline": {"verdict": was[0], "rule": was[1]},
+                "candidate": {"verdict": now[0], "rule": now[1]},
+                "human": body["human"],
+                "reasons": k["reasons"],
+                "evidence": {"status": "partial" if k["gaps"] else "complete", "gaps": k["gaps"]},
+            }))
+    # A refused shell call is found here. The verdict of an MCP call is taken as given.
+    given = {c["event_ref"]: c["verdict"] for c in impact["newly_gated_calls"]["calls"]}
+    calls = [
+        {"event_ref": ref, "verdict": "deny" if ref in shells else given.get(ref)}
+        for ref in (c["event_ref"] for c in bundle["comparison"]["unrecorded_sink_calls"])
+    ]
+    would = tally(c["verdict"] for c in calls)
+    was, now = (sum(k[side][0] == "prompt" for k in known) for side in ("was", "now"))
+    problems = [] if set(would) <= {"prompt", "deny", None} else ["a newly gated call has an impossible verdict"]
+    return problems + differing(impact, {
+        "unchanged": directions.count("unchanged"),
+        "tightened": directions.count("tightened"),
+        "relaxed": directions.count("relaxed"),
+        "uncertain": len(reasons),
+        "uncertain_by_cause": tally(CAUSE.get(r, "evidence_incomplete") for r in reasons),
+        "human_review": {
+            "baseline": was,
+            "candidate": now,
+            "delta": now - was,
+            "added": reviews.count("added"),
+            "added_unconfirmed": reviews.count("added_unconfirmed"),
+            "removed": reviews.count("removed"),
+            "newly_gated": would.get("prompt", 0),
+            "net_change": now - was + would.get("prompt", 0),
+        },
+        "newly_gated_calls": {
+            "total": len(calls),
+            "review_required": would.get("prompt", 0),
+            "refused": would.get("deny", 0),
+            "unknown": would.get(None, 0),
+            "calls": calls,
+        },
+        "evidence": {
+            "complete": len(known) - len(partial),
+            "partial": len(partial),
+            "partial_decisions": [row for _, row in sorted(partial, key=lambda p: p[0])],
+        },
+        "changed_decisions": [row for _, row in sorted(changed, key=lambda c: c[0])],
+    }, "comparison.impact") + (["comparison.impact has unknown fields"] if set(impact) != set(IMPACT.split()) else [])
+
+
 def verify_comparison(bundle, sessions, baseline):
     """Recompute candidate verdicts, where evidence ends, and every total."""
     c, policy, problems = bundle["comparison"], bundle["candidate_policy"], []
@@ -403,6 +525,8 @@ def verify_comparison(bundle, sessions, baseline):
     calls = {r["event_ref"] for r in c["unrecorded_sink_calls"]}
     undetermined = []
     divergences, statuses, reasons, changes, firm = [], [], [], [], []
+    bodies = {e["seq"]: e["event"] for e in bundle["events"]}
+    known, shells = [], set()
     for name, session in sessions.items():
         # Why the recorded events stopped applying: a changed or an unknown decision.
         ended = None
@@ -418,6 +542,8 @@ def verify_comparison(bundle, sessions, baseline):
                 ended = "hook_call_not_recorded"
                 undetermined.append((e["seq"], {"event_ref": ref, "session": name, "reason": ended}))
             elif shell or given:
+                if shell:
+                    shells.add(ref)
                 divergences.append((e["seq"], {"event_ref": ref, "session": name, "kind": "unrecorded_sink_call"}))
                 ended = "dependent_on_divergent_path"
             if body["type"] != "sink_proposal":
@@ -438,6 +564,15 @@ def verify_comparison(bundle, sessions, baseline):
                         problems.append(f"{ref}: candidate source evidence differs")
                 if now:
                     status = "unchanged" if now[0] == was[0] else "changed"
+                    revision = body["recorded"]["state_seq"]
+                    reads_then = session.reads_at(revision)
+                    # The marks without a read are in the first list under any policy.
+                    reads = set(reads_then) | set(candidate_reads(session, raises, e, revision)[1])
+                    known.append({
+                        "seq": e["seq"], "session": name, "body": body, "was": was, "now": now,
+                        "gaps": evidence_gaps(bodies, given, reads, raises),
+                        "reasons": changed_inputs(bundle, body, given, was, now, reads_then),
+                    })
                     firm.append((was[0], now[0]))
                 else:
                     reason = "candidate_input_not_recorded"
@@ -481,7 +616,7 @@ def verify_comparison(bundle, sessions, baseline):
         "first_divergence": ordered[0] if ordered else None,
         "first_divergence_by_session": ordered,
         "changed_settings": changed_settings(bundle["baseline_policy"], policy, c["decisions"]),
-    }, "comparison")
+    }, "comparison") + verify_impact(bundle, known, reasons, shells)
 
 
 def changed_settings(baseline, candidate, decisions):
@@ -567,6 +702,13 @@ def show(bundle, baseline):
             f"Of {c['decisions_total']} decisions: changed {n['changed']}, unchanged {n['unchanged']}, "
             f"hypothetical {n['hypothetical']}, unknown {n['unknown']}"
         )
+        if "impact" in c:
+            i, h = c["impact"], c["impact"]["human_review"]
+            print(
+                f"Impact: tightened {i['tightened']}, relaxed {i['relaxed']}, uncertain {i['uncertain']}; "
+                f"human review net change {h['net_change']:+d}; "
+                f"known results with partial evidence {i['evidence']['partial']}"
+            )
     elif c["status"] == "refused":
         print(f"No comparison: {c['why']}")
     print("Independent check: agrees with the bundle")

@@ -141,6 +141,25 @@ closed_set!(
 );
 
 impl Reason {
+    /// The kind of uncertainty, for a summary.
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::PreHumanVerdictAmbiguous
+            | Self::MissingReplayFields
+            | Self::IncompleteRecord
+            | Self::EvaluationRecordMissing
+            | Self::SessionStartMissing
+            | Self::StateUnknownAfterGap
+            | Self::PolicyUnknown
+            | Self::CandidateInputNotRecorded
+            | Self::HookCallNotRecorded => "evidence_incomplete",
+            Self::PolicyHashMismatch | Self::EvaluatorVersionMismatch => "recorded_differently",
+            Self::NotAPolicyDecision => "no_policy_decision",
+            Self::DependentOnDivergentPath => "after_changed_decision",
+            Self::DependentOnUnknownDecision => "after_unknown_decision",
+        }
+    }
+
     pub fn explain(self) -> &'static str {
         match self {
             Self::PreHumanVerdictAmbiguous => {

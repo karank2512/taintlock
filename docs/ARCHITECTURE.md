@@ -699,6 +699,19 @@ python3 -I -S scripts/replay_reader/check_redaction.py ../replay.json
 * Four counts add up to all decisions: `changed` and `unchanged` (up to and including the first
   change), `hypothetical` (estimates past it; this version makes none, so always `0`) and
   `unknown`.
+* The comparison starts with its impact, `comparison.impact` in the JSON. `unchanged`, `tightened`
+  (towards `deny`), `relaxed` (towards `allow`) and `uncertain` add up to all decisions, and
+  `uncertain_by_cause` says why evidence ran out. Each changed decision has its recorded and
+  candidate verdict, what a person did, the inputs that differ (`reasons`) and its evidence. If
+  several inputs differ, they are all listed and none is called the cause.
+* `human_review` counts verdicts that need a person, not time or people. `net_change` is the
+  difference between the known decisions plus `newly_gated`, the calls that left no decision and
+  would now need one. Uncertain decisions are left out, so the real difference can be larger or
+  smaller. `added_unconfirmed` counts shell calls whose record names no command. If a hook reported
+  the call, nobody would have been asked.
+* `partial` evidence means that the verdict is the same whatever is missing, for example because a
+  read without a usable origin counts as untrusted. If a missing value could change the verdict, the
+  decision is `unknown`. A read whose class was not recorded is never taken as trusted.
 * Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and
   sink classes. Egress, secret and sandbox settings are not.
 * Exports replace names with aliases and omit paths, payloads, action hashes, session ids and

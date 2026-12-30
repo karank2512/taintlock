@@ -16,6 +16,7 @@ use clap::Args;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::audit::AuditSurface;
 use crate::config::{
     Config, McpResourceRule, McpServerConfig, TaintSinkAction, TaintSinkClass, TaintSourceClass,
 };
@@ -25,9 +26,11 @@ use crate::lockfile::canonical_json_string;
 use crate::provenance::{classify_resource_read, classify_tool_read, READ_INTENT_LABEL};
 use crate::taint::{evaluate_sink_policy, SinkKind, SinkPolicyView, TaintFlags, EVALUATOR_VERSION};
 
+mod impact;
 mod import;
 pub mod schema;
 
+use impact::{Impact, Settled};
 use schema::*;
 
 pub const LABEL: &str =
@@ -472,7 +475,7 @@ impl Policy<'_> {
     }
 
     fn llm_host(&self, p: &Proposal) -> Option<bool> {
-        if p.surface != crate::audit::AuditSurface::Http {
+        if p.surface != AuditSurface::Http {
             return Some(false);
         }
         self.lists(p.host.as_ref(), &[&self.cfg.egress.llm_hosts])
@@ -693,8 +696,8 @@ fn check<'a>(
         .sink_kind
         .or(configured)
         .or(match proposal.surface {
-            crate::audit::AuditSurface::Http => Some(SinkKind::ExternalHttpWrite),
-            crate::audit::AuditSurface::Shell => Some(SinkKind::ShellNetworkWrite),
+            AuditSurface::Http => Some(SinkKind::ExternalHttpWrite),
+            AuditSurface::Shell => Some(SinkKind::ShellNetworkWrite),
             _ => None,
         });
     let guess = excluded.is_some();
@@ -1021,6 +1024,7 @@ fn compare(
     let mut unknown_reasons: BTreeMap<String, usize> = BTreeMap::new();
     // Per verdict: (baseline, candidate), firm decisions only.
     let mut verdicts = [(0i64, 0i64); 3];
+    let mut impact = Impact::default();
     // A mark with no linked read cannot be reclassified by a changed source setting.
     let sources_same = baseline.cfg.taint.trusted_read_hosts
         == candidate.cfg.taint.trusted_read_hosts
@@ -1064,15 +1068,14 @@ fn compare(
             if let Body::Source(s) = &e.event {
                 // A tool the baseline did not gate leaves no decision record. If the candidate
                 // gates it, the recorded response shows a call it would have stopped.
+                let kind = candidate.sink_kind(s.server.as_ref(), s.tool.as_ref());
                 let gated = s.channel == Channel::McpTool
                     && baseline.sink_kind(s.server.as_ref(), s.tool.as_ref())
                         == Some(SinkKind::Local)
-                    && candidate.sink_kind(s.server.as_ref(), s.tool.as_ref())
-                        != Some(SinkKind::Local);
-                let may_be_tainted = || {
+                    && kind != Some(SinkKind::Local);
+                let untrusted = || {
                     let revision = session.revision_before(e.seq);
-                    let state = candidate_state(session, &raises, unlinked_mark, revision, e.seq);
-                    state.0 != Some(false)
+                    candidate_state(session, &raises, unlinked_mark, revision, e.seq).0
                 };
                 let shell = if shell_newly_denied {
                     s.is_open_shell_call()
@@ -1089,11 +1092,22 @@ fn compare(
                         json!({"event_ref": event_ref(e.seq), "session": id, "reason": why}),
                     ));
                     truncated = Some(why);
-                } else if shell == Some(true) || (gated && may_be_tainted()) {
+                } else if shell == Some(true) || (gated && untrusted() != Some(false)) {
                     let row = json!({
                         "event_ref": event_ref(e.seq), "session": id,
                         "kind": "unrecorded_sink_call",
                     });
+                    let verdict = if shell == Some(true) {
+                        Some(Verdict::Deny)
+                    } else {
+                        let facts = Facts {
+                            kind,
+                            untrusted: untrusted(),
+                            llm_host: Some(false),
+                        };
+                        candidate.decide(facts).map(|d| d.verdict)
+                    };
+                    impact.gated_call(e.seq, verdict);
                     unrecorded.push((e.seq, row.clone()));
                     divergences.push((e.seq, row));
                     truncated = Some(Reason::DependentOnDivergentPath);
@@ -1151,6 +1165,7 @@ fn compare(
                 Err(why) => {
                     row["reason"] = json!(why);
                     *unknown_reasons.entry(name(&why)).or_default() += 1;
+                    impact.unknown(why);
                     // A call the supervisor never answered is refused under any policy.
                     if why != Reason::NotAPolicyDecision {
                         truncated = truncated.or(Some(Reason::DependentOnUnknownDecision));
@@ -1160,12 +1175,24 @@ fn compare(
                 Ok((was, now, facts, evidence)) => {
                     verdicts[was.verdict as usize].0 += 1;
                     verdicts[now.verdict as usize].1 += 1;
-                    if was.verdict == now.verdict {
+                    let changed = was.verdict != now.verdict;
+                    if changed {
+                        row["settings"] = json!(settings_behind(session, c, facts, &evidence));
+                    }
+                    let settled = Settled {
+                        was,
+                        now,
+                        facts,
+                        reads: &evidence,
+                        raises: &raises,
+                    };
+                    let policies = (baseline.cfg, candidate.cfg);
+                    impact.settled(session, c, &settled, policies);
+                    if !changed {
                         "unchanged"
                     } else {
                         let change = format!("{}->{}", name(&was.verdict), name(&now.verdict));
                         *transitions.entry(change.clone()).or_default() += 1;
-                        row["settings"] = json!(settings_behind(session, c, facts, &evidence));
                         divergences.push((
                             e.seq,
                             json!({
@@ -1210,6 +1237,7 @@ fn compare(
         "changes": transitions,
         "unknown_by_reason": unknown_reasons,
         "verdicts": {"recorded_prefix": firm},
+        "impact": impact.json(),
         "unrecorded_sink_calls": sorted(unrecorded),
         "reads": sorted(read_rows),
         "decisions": sorted(rows),
@@ -1553,8 +1581,9 @@ fn render_into(out: &mut String, r: &Value) -> std::fmt::Result {
         Some("not_requested") => {}
         Some("refused") => writeln!(
             out,
-            "\n2. Candidate policy: NOT COMPARED\n   {}",
-            show(&c["why"])
+            "\n2. Candidate policy: NOT COMPARED\n   {}\n   All {} decisions stay uncertain, and so does the change in human review.",
+            show(&c["why"]),
+            f["decisions_total"]
         )?,
         _ => render_comparison(out, r)?,
     }
@@ -1572,6 +1601,7 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         "\n2. What would the candidate policy change?  {HYPOTHETICAL}\n   Candidate policy: {}",
         show(&r["candidate_policy"]["policy_sha256"])
     )?;
+    impact::render_summary(out, c)?;
     if rows(&c["changed_settings"]).next().is_none() {
         writeln!(out, "   The decision settings are identical.")?;
     }
@@ -1632,6 +1662,7 @@ fn render_comparison(out: &mut String, r: &Value) -> std::fmt::Result {
         }
         writeln!(out, "  sources: {}", sources(&d["candidate_input"]))?;
     }
+    impact::render_changes(out, r)?;
     let n = &c["counts"];
     writeln!(
         out,

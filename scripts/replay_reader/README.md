@@ -26,6 +26,11 @@ If the candidate denies the shell and the recorded policy does not, the reader l
 stop there. At a built-in tool's event without a `hook_call` it must stop as well, and say that the
 call may have been a shell call.
 
+`comparison.impact` is recomputed from the checked decisions: the direction of each change, the
+human review totals, the reasons, and what the evidence lacks. An export from before this summary
+existed has none and is still accepted. A reader from before then refuses an export that has one, so
+use the reader that comes with the TaintLock that wrote the file.
+
 A read without a `classification` and without a taint mark is never taken as trusted. A decision that
 depends on it is `unknown`.
 
@@ -54,6 +59,6 @@ missing evidence: the host is untrusted and the tool gets the server's default c
 ## What is taken as given
 
 The reader shows that a bundle agrees with itself, not that its events happened. How the
-candidate policy classifies each read (`comparison.reads`), which MCP calls it would gate, its other
-inputs (`candidate_input`) and the settings listed for each decision come from the bundle. They can
-depend on names that an export leaves out.
+candidate policy classifies each read (`comparison.reads`), which MCP calls it would gate and with
+which verdict, its other inputs (`candidate_input`) and the settings listed for each decision come
+from the bundle. They can depend on names that an export leaves out.

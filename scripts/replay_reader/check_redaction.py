@@ -39,7 +39,11 @@ EVENTS = {
 }
 # Present only in some events or comparisons.
 HOOK_CALLS = "shell skill_shell refused_shell not_shell"
-OPTIONAL = "hook_call undetermined_calls"
+OPTIONAL = "hook_call undetermined_calls impact"
+# Why decisions stay uncertain, why one changes, and what the evidence behind a known one lacks.
+CAUSES = "evidence_incomplete recorded_differently no_policy_decision after_changed_decision after_unknown_decision"
+REASONS = "sink_action_changed sink_class_changed llm_host_list_changed source_class_changed"
+GAPS = "candidate_input_unsettled read_not_linked read_metadata_missing origin_not_reported read_class_unsettled"
 BUNDLE = (
     "report replay_schema_version label authority evaluator_version trace baseline_policy "
     "candidate_policy faithfulness comparison limitations events"
@@ -134,7 +138,8 @@ WORDS = set(
     local_read external_write exec GET POST PUT PATCH DELETE HEAD OPTIONS git gh ssh
     match mismatch insufficient_evidence faithful not_requested refused compared
     recorded_prefix truncated unchanged changed
-    decision unrecorded_sink_call""".split()
+    decision unrecorded_sink_call
+    {CAUSES} {REASONS} {GAPS} tightened relaxed added added_unconfirmed removed same complete partial""".split()
 )
 KEYS = set(
     f"""{BUNDLE} {' '.join(EVENTS.values())} {OPTIONAL} type seq session task event verdict sink_kind state_seq
@@ -149,7 +154,10 @@ KEYS = set(
     unknown_by_reason verdicts recorded_prefix unrecorded_sink_calls changed_settings
     permitted review_required refused baseline candidate delta unchanged changed hypothetical unknown change basis
     baseline_class candidate_class candidate_raises candidate_input llm_host settings setting
-    supporting_events why""".split()
+    supporting_events why
+    tightened relaxed uncertain uncertain_by_cause human_review added added_unconfirmed removed
+    newly_gated net_change newly_gated_calls calls complete partial partial_decisions gaps
+    changed_decisions direction review reasons""".split()
 )
 
 
