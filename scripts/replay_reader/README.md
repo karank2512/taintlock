@@ -9,14 +9,20 @@ python3 -I -S check_redaction.py replay.json    # look for values that are not r
 ```
 
 `inspect_replay.py` needs `check_redaction.py` next to it. Exit codes: `0` consistent, `2` not a
-version 1 export (or, for `inspect_replay.py`, one with a value that is not redacted), `3` the
-results disagree with the events, `5` the redaction check failed.
+version 1 export (or, for `inspect_replay.py`, one with a value that is not redacted or that the format
+does not allow in its place), `3` the results disagree with the events, `5` the redaction check failed.
 
 ## What is recomputed
 
 Every total, every recorded decision's verdict and every candidate verdict is recomputed before
 anything is shown. On a difference standard output stays empty and the disagreement goes to
 standard error.
+
+Each row about a decision or a read is compared as a whole. A field that is null, a field that is
+missing and a field that does not belong there are three different things, and `true` is not the number 1.
+So a decision has a `reason` in the comparison only if its result is `unknown`, and evidence
+only if the candidate was applied to it. The header, the events and the policies are the input. In them
+the reader checks the fields, their types and the allowed values.
 
 Each `source` event is classified again under `baseline_policy`. `faithfulness.reads` must state
 exactly the resulting `total`, `matches`, `not_compared` and `mismatches`.
@@ -61,8 +67,14 @@ older export` for each of these, and the results after it may be too certain:
 * a hooked MCP call that the candidate gates, at which the comparison did not stop
 * a call listed as newly gated that only may be
 
+`candidate_raises` must be what that version wrote. For a read without a recorded class and
+without a taint mark this is null if `candidate_class` is null, `false` if it is `trusted`, and otherwise
+`true` unless `raised_state` is `false`. That version never used this value, so it did not show in the results
+that the read may have mattered. The note above does.
+
 That version did not say whether a server command differs, so for a difference only there the reader
-cannot print a note. Compare the original trace again with a current TaintLock to settle all of these.
+cannot print a note. It then accepts a taint mark that names no read as untrusted or as unknown, but only one of
+the two throughout the export. Compare the original trace again with a current TaintLock to settle all of these.
 The notes depend on `impact` being absent, so a current export with `impact` removed is read as an older
 one. Where the two versions differ in a result, it then fails the check.
 
@@ -94,14 +106,23 @@ missing evidence: the host is untrusted and the tool gets the server's default c
 
 ## What is taken as given
 
-The reader shows that a bundle agrees with itself, not that its events happened. How the
-candidate policy classifies each read (`candidate_class`, unless both policies are exported with the
-same hosts and MCP servers), the sink kind and LLM host in `candidate_input`, the settings listed for each
-decision and `changed_server_commands` come from the bundle. The first four can depend on names that an export leaves
-out. So can the gating of an MCP call by the proxy, which is taken as given only if the recorded policy
-does not name the tool and the candidate names a new one, or if the session had another policy. Whether
-a read taints the session must fit its stated class.
+The reader shows that a bundle agrees with itself, not that its events happened. The events, both
+policies and the header are taken as they are. No policy hash can be recomputed, because an export contains no
+names.
 
-The rows in `faithfulness.decisions` and `comparison.decisions` also repeat fields of the recorded event,
-such as the session, the task, what a person did and the expected verdict, and the labels behind the first
-check. The reader does not compare these copies and does not show them.
+`changed_server_commands` comes from the bundle too. The reader only checks that it lists servers of both
+policies, each once.
+
+Some results depend on a name that an export leaves out. For these the reader accepts more than one
+answer:
+
+* The recorded policy does not name a host or tool, and the candidate names a new one. It may be the
+  same. Then the class of the read under the candidate, the sink kind and the LLM host in
+  `candidate_input` may be null or the answer for a name that is in neither policy. Whether the
+  proxy gates such a call, and with which verdict, is taken from the bundle.
+* The session had another policy, so its names are not numbered by the recorded one. Then
+  `candidate_class` may be any class or null for a read that depends on a name, and the gating of an MCP call by the proxy is taken from the
+  bundle. So is what replay would give a decision on an unnumbered host or server, if some value of the
+  missing name leads to it. No such decision is compared.
+
+Whether a read taints the session must fit its stated class in every case.

@@ -109,20 +109,25 @@ SERVER_SETTING = (
 TOKEN = re.compile(
     rf"(?:{ALIAS}|evt:\d{{1,18}}|(?:allow|prompt|deny)->(?:allow|prompt|deny)|\d+/\d+(?: \(\d+\.\d%\))?"
     rf"|taint\.on_untrusted_read\.(?:{'|'.join(SETTING.values())})"
-    rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})"
+    rf"|taint\.trusted_read_hosts|egress\.llm_hosts|{SERVER_SETTING})",
+    re.ASCII,
 )
 HASH = re.compile(r"[0-9a-f]{64}")
 # A server of the recorded policy. Only these can be listed as having another command.
 POLICY_SERVER = re.compile(r"srv:p[0-9]{1,9}")
-# The only sentences an export contains, word for word.
-PROSE = {
-    "EXPERIMENTAL OFFLINE ANALYSIS (read-only; nothing was executed, sent or approved)",
-    "no recorded decision has enough evidence to compare",
-    "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first",
+LABEL = "EXPERIMENTAL OFFLINE ANALYSIS (read-only; nothing was executed, sent or approved)"
+LIMITATIONS = [
     "Only recorded decisions are covered. Direct file reads and traffic outside TaintLock are not in the trace.",
     "Only the decision policy is compared: sink actions, trusted and LLM hosts, and MCP source and sink classes. Egress, secret and sandbox settings are not.",
     "Approvals and effects are shown as recorded. They are never predicted.",
     "The counts say which policy verdicts change on these recorded events, not what people or agents would have done next.",
+]
+# The only sentences an export contains, word for word.
+PROSE = {
+    LABEL,
+    *LIMITATIONS,
+    "no recorded decision has enough evidence to compare",
+    "the recorded policy did not reproduce every recorded verdict; inspect the mismatches first",
 }
 HASH_KEYS = {"policy_sha256", "alias_policy_sha256"}
 WORDS = set(

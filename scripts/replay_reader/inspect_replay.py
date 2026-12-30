@@ -13,8 +13,11 @@ summary is recomputed from the events first. If any differs, only the disagreeme
 Exit codes: 0 consistent, 2 not a version 1 export, 3 results disagree, 5 redaction failed.
 """
 import argparse
+import contextlib
+import io
 import json
 import os
+import re
 import sys
 
 # Isolated mode (-I) leaves this directory out. It goes last, so nothing here can replace a
@@ -22,7 +25,8 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from check_redaction import (  # noqa: E402
-    BUNDLE, EVALUATOR, EVENTS, HOOK_CALLS, HYPOTHETICAL, SETTING, FormatError, load, need, redaction_problems, report,
+    BUNDLE, EVALUATOR, HOOK_CALLS, HYPOTHETICAL, LABEL, LIMITATIONS, RULES, SETTING, FormatError, load, need,
+    redaction_problems, report,
 )
 
 SCHEMA = 1
@@ -50,41 +54,179 @@ NO_EVIDENCE = "no recorded decision has enough evidence to compare"
 # --- the format --------------------------------------------------------------------------------
 
 
+# Python takes `True` for 1, so the types are compared too, everywhere in this file.
+
+
+def is_bool(v):
+    return type(v) is bool
+
+
+def is_count(v):
+    return type(v) is int and 0 <= v < 1 << 64
+
+
+def word(words):
+    known = words.split()
+    return lambda v: type(v) is str and v in known
+
+
+def alias(pattern):
+    return lambda v: type(v) is str and re.fullmatch(pattern, v) is not None
+
+
+def maybe(check):
+    return lambda v: v is None or check(v)
+
+
+def names(kind, origins="px"):
+    """An alias of this kind. `p` numbers the recorded policy, `x` the trace and `c` the candidate."""
+    if kind in ("tool", "rule"):
+        others = "".join(o for o in origins if o != "p")
+        fresh = f"|[{others}][0-9]{{1,9}}" if others else ""
+        return alias(rf"{kind}:(?:p[0-9]{{1,9}}\.[0-9]{{1,9}}{fresh})")
+    return alias(rf"{kind}:[{origins}][0-9]{{1,9}}")
+
+
+SHA256, SESSION, TASK, ACTION = alias("[0-9a-f]{64}"), alias("session:[0-9]{1,9}"), alias("task:[0-9]{1,9}"), alias("act:[0-9]{1,9}")
+CLASS, VERDICT = word("trusted untrusted"), word("allow prompt deny")
+METHOD = word("GET POST PUT PATCH DELETE HEAD OPTIONS")
+REASON = word(
+    "pre_human_verdict_ambiguous missing_replay_fields incomplete_record not_a_policy_decision "
+    "evaluation_record_missing session_start_missing state_unknown_after_gap policy_unknown policy_hash_mismatch "
+    "evaluator_version_mismatch candidate_input_not_recorded dependent_on_divergent_path "
+    "dependent_on_unknown_decision hook_call_not_recorded possibly_gated_call"
+)
+HEADER = {
+    "type": word("header"), "replay_schema_version": lambda v: type(v) is int and v == SCHEMA,
+    "source_format": word("audit_jsonl fixture"), "chain_verified": is_bool, "records": is_count,
+    "alias_policy_sha256": maybe(SHA256), "fixture": lambda v: check_fields(v, FIXTURE, "the fixture"),
+}
+FIXTURE = {"family": word("F1 F2 F3 F4 F5 F6 F7 F8"), "seed": is_count, "split": word("dev holdout")}
+RECORDED = {
+    "verdict": maybe(VERDICT), "rule": maybe(word(" ".join(RULES) + " unrecognized")),
+    "sink_kind": maybe(word(" ".join(SETTING) + " local")), "state_seq": maybe(is_count),
+}
+# The fields of each event type and what each may hold.
+EVENT_FIELDS = {
+    "session_start": {"policy_sha256": maybe(SHA256), "evaluator_version": maybe(word(f"{EVALUATOR} unrecognized"))},
+    "session_end": {},
+    "session_interrupted": {},
+    "source": {
+        "channel": word("local_file http mcp_tool mcp_resource vendor_hook"),
+        "host": maybe(names("host")), "server": maybe(names("srv")), "tool": maybe(names("tool")),
+        "method": maybe(METHOD), "classification": maybe(CLASS),
+        "basis": maybe(word(
+            "tool_policy server_default resource_rule missing_metadata_default host_allowlist host_default "
+            "conservative_pretool orphan_completion resumed_context"
+        )),
+        "rule": maybe(names("rule")), "origin_status": maybe(word("matched missing invalid unmatched")),
+        "raised_state": maybe(is_bool), "session_policy": maybe(is_bool), "hook_call": word(HOOK_CALLS),
+    },
+    "taint_mark": {"label": word("untrusted sensitive"), "state_seq": maybe(is_count), "source_seq": maybe(is_count)},
+    "taint_clear": {"by": word("human admin"), "state_seq": maybe(is_count), "action": maybe(ACTION)},
+    "sink_proposal": {
+        "surface": word("http mcp shell sandbox supervisor"), "action": maybe(ACTION),
+        "host": maybe(names("host")), "server": maybe(names("srv")), "tool": maybe(names("tool")),
+        "command": maybe(word("git gh ssh")), "method": maybe(METHOD),
+        "recorded": lambda v: check_fields(v, RECORDED, "a recorded verdict"),
+        "inferred_verdict": maybe(VERDICT), "evidence_gap": maybe(REASON), "duplicate_hold": is_bool,
+        "human": word("not_consulted allowed_once cleared_and_allowed not_approved held unknown"),
+        "effect": word("not_recorded pending_record local_receipt_verified"),
+    },
+    "duplicate": {"of": is_count, "kind": word("mcp_proxy_read_copy mcp_proxy_denial_copy")},
+    "non_decision": {},
+    "gap": {"reason": word("unrecognized_event records_missing")},
+}
+
+
 def check_keys(value, keys, what, optional=()):
     need(isinstance(value, dict), f"{what} is not an object")
-    need(set(value) - set(optional) == set(keys.split()), f"{what} has missing or unknown fields")
+    keys = keys.split() if isinstance(keys, str) else keys
+    need(set(value) - set(optional) == set(keys) - set(optional), f"{what} has missing or unknown fields")
+
+
+def check_fields(value, checks, what, optional=()):
+    check_keys(value, checks, what, optional)
+    for key, v in value.items():
+        need(checks[key](v), f"{what} has an unexpected value in {key}")
+    return True
+
+
+def check_policy(policy, origins, what):
+    def aliases(kind):
+        return lambda v: type(v) is list and all(map(names(kind, origins), v)) and v == sorted(v)
+
+    def table(kind, checks):
+        named = names(kind, origins)
+        return lambda v: type(v) is dict and all(named(k) and check_fields(entry, checks, what) for k, entry in v.items())
+
+    sink = word(" ".join(SINK_CLASS))
+    server = {
+        "default_source": CLASS, "default_sink": sink, "tools": table("tool", {"source": CLASS, "sink": sink}),
+        "resource_rules": table("rule", {
+            "order": is_count, "source": CLASS, "origin": names("origin", "xc"), "tools": aliases("tool"), "resources_read": is_bool,
+        }),
+    }
+    check_fields(policy, {
+        "policy_sha256": SHA256,
+        "on_untrusted_read": lambda v: check_fields(v, dict.fromkeys(SETTING.values(), word("prompt deny")), what),
+        "llm_hosts": aliases("host"), "trusted_read_hosts": aliases("host"), "mcp_servers": table("srv", server),
+    }, what)
+    for s in policy["mcp_servers"].values():
+        orders = sorted(r["order"] for r in s["resource_rules"].values())
+        need(orders == list(range(len(orders))), f"{what} has resource rules out of order")
+
+
+def check_event(e, seen, started):
+    """An event may refer only to an earlier one of the right type in its session."""
+    body = e["event"]
+    kind = body.get("type") if isinstance(body, dict) else None
+    need(type(kind) is str and kind in EVENT_FIELDS, "an unknown event type")
+    checks = {"type": word(kind), **EVENT_FIELDS[kind]}
+    check_fields(body, checks, f"a {kind} event", optional=("hook_call",) if kind == "source" else ())
+    need("hook_call" not in body or body["channel"] == "vendor_hook", "a kind of hooked call on another channel")
+    if kind == "session_start":
+        need(e["session"] not in started, "a second start of a session")
+        started.add(e["session"])
+    if kind == "taint_mark" and body["source_seq"] is not None:
+        need(seen.get(body["source_seq"]) == (e["session"], "source"), "a mark of a read that is not there")
+    if kind == "duplicate":
+        need(seen.get(body["of"]) in ((e["session"], "source"), (e["session"], "sink_proposal")), "a copy of a record that is not there")
+    seen[e["seq"]] = (e["session"], kind)
 
 
 def check_format(bundle):
-    need(bundle.get("replay_schema_version") == SCHEMA, "an unsupported replay_schema_version")
+    version = bundle.get("replay_schema_version")
+    need(type(version) is int and version == SCHEMA, "an unsupported replay_schema_version")
     check_keys(bundle, BUNDLE, "the bundle")
     need(bundle["report"] == "taintlock.replay", "another report type")
     need(bundle["authority"] == "none", "a claim of authority")
     need(bundle["evaluator_version"] == EVALUATOR, "an unknown evaluator version")
+    need(bundle["label"] == LABEL and bundle["limitations"] == LIMITATIONS, "another label or other limitations")
     check_keys(bundle["trace"], TRACE, "the trace summary")
+    check_fields(bundle["trace"]["header"], HEADER, "the trace header", optional=("fixture",))
     check_keys(bundle["faithfulness"], FAITHFULNESS, "the faithfulness result")
     check_keys(bundle["faithfulness"]["reads"], "total matches not_compared mismatches", "the read summary", optional=("attempted_via_vendor_hook",))
+    need(isinstance(bundle["comparison"], dict), "the comparison is not an object")
     status = bundle["comparison"].get("status")
     need(status in ("not_requested", "refused", "compared"), "an unknown comparison status")
     keys = {"not_requested": "status", "refused": "status why", "compared": COMPARISON}[status]
     check_keys(bundle["comparison"], keys, "the comparison", optional=("undetermined_calls", "impact") if status == "compared" else ())
+    # An export without a summary is an older one. An empty summary is neither.
+    need(isinstance(bundle["comparison"].get("impact", {}), dict), "an impact summary that is not an object")
     need((status == "compared") == (bundle["candidate_policy"] is not None), "a candidate policy that was not compared")
+    check_policy(bundle["baseline_policy"], "p", "the recorded policy")
+    if status == "compared":
+        check_policy(bundle["candidate_policy"], "pxc", "the candidate policy")
     events = bundle["events"]
     need(isinstance(events, list), "no event list")
     need(bundle["trace"]["header"]["records"] == len(events), "a wrong event count")
-    last = -1
+    last, seen, started = -1, {}, set()
     for e in events:
-        check_keys(e, "seq session event", "an event", optional=("task",))
-        need(type(e["seq"]) is int and e["seq"] > last, "events out of order")
+        check_fields(e, {"seq": is_count, "session": SESSION, "event": lambda v: True, "task": TASK}, "an event", optional=("task",))
+        need(e["seq"] > last, "events out of order")
         last = e["seq"]
-        body = e["event"]
-        kind = body.get("type") if isinstance(body, dict) else None
-        need(kind in EVENTS, "an unknown event type")
-        check_keys(body, f"type {EVENTS[kind]}", f"a {kind} event", optional=("hook_call",) if kind == "source" else ())
-        if "hook_call" in body:
-            need(body["channel"] == "vendor_hook" and body["hook_call"] in HOOK_CALLS.split(), "an unknown kind of hooked call")
-        if kind == "sink_proposal":
-            check_keys(body["recorded"], "verdict rule sink_kind state_seq", "a recorded verdict")
+        check_event(e, seen, started)
 
 
 # --- the rules, implemented independently --------------------------------------------------------
@@ -137,35 +279,35 @@ class Session:
         if body["type"] == "taint_mark" and body["label"] == "untrusted":
             self.marked.add(body["source_seq"])
 
-    def reads_at(self, revision):
-        """Untrusted reads since the last clear, or None if a state change is missing."""
-        if self.conflict or any(n not in self.changes for n in range(1, revision + 1)) or 0 in self.changes:
-            return None
-        reads = []
-        for n in range(1, revision + 1):
-            body = self.changes[n]["event"]
-            if body["type"] == "taint_clear":
-                reads = []
-            elif body["label"] == "untrusted":
-                reads.append(self.changes[n]["seq"] if body["source_seq"] is None else body["source_seq"])
-        return reads
-
-    def reads_before(self, e):
-        """The same at a decision. Without usable revisions TaintLock goes by the order of the records."""
-        revision = e["event"]["recorded"]["state_seq"]
-        reads = None if revision is None else self.reads_at(revision)
-        if reads is not None:
-            return reads
-        reads = []
-        for change in self.events:
+    @staticmethod
+    def labels(changes):
+        """The untrusted reads since the last clear, and whether a sensitive one was marked since then."""
+        reads, sensitive = [], False
+        for change in changes:
             body = change["event"]
-            if change["seq"] >= e["seq"]:
-                break
             if body["type"] == "taint_clear":
-                reads = []
+                reads, sensitive = [], False
             elif body["type"] == "taint_mark" and body["label"] == "untrusted":
                 reads.append(change["seq"] if body["source_seq"] is None else body["source_seq"])
-        return reads
+            elif body["type"] == "taint_mark":
+                sensitive = True
+        return reads, sensitive
+
+    def labels_at(self, revision):
+        """The labels at a revision, or None if a state change is missing."""
+        if self.conflict or any(n not in self.changes for n in range(1, revision + 1)) or 0 in self.changes:
+            return None
+        return self.labels(self.changes[n] for n in range(1, revision + 1))
+
+    def labels_before(self, e):
+        """The same at a decision. Without usable revisions TaintLock goes by the order of the records."""
+        revision = e["event"]["recorded"]["state_seq"]
+        exact = None if revision is None else self.labels_at(revision)
+        return exact or self.labels(change for change in self.events if change["seq"] < e["seq"])
+
+    def foreign(self, policy_sha256):
+        """Whether it was recorded with another policy, so that its names are not numbered by this one."""
+        return self.start is not None and self.start["event"]["policy_sha256"] not in (None, policy_sha256)
 
     def excluded(self, e, policy_sha256):
         body, start = e["event"], self.start
@@ -184,40 +326,58 @@ class Session:
             return "evaluator_version_mismatch"
         if None in recorded.values() or recorded["rule"] == "unrecognized":
             return "incomplete_record"
-        if self.reads_at(recorded["state_seq"]) is None:
+        if self.labels_at(recorded["state_seq"]) is None:
             return "state_unknown_after_gap"
         return None
 
 
-def by_origin(rules, covering, body):
-    """The class the resource rules give. A record names the rule that matched, not the origin itself."""
-    if body["origin_status"] in ("missing", "invalid", "unmatched"):
+def by_origin(before, rules, covers, body):
+    """The class the resource rules give. A record names the rule that matched, not the origin itself.
+
+    `before` are the rules of the recorded policy, in order. The answer is known only while `rules` cover
+    the same origins.
+    """
+    if body["origin_status"] is None or before is None:
+        return None
+    if body["origin_status"] in ("missing", "invalid"):
+        return "untrusted"
+    if {r["origin"] for r in rules if covers(r)} != {r["origin"] for r in before if covers(r)}:
+        return None
+    if body["origin_status"] == "unmatched":
         return "untrusted"
     rule = body["rule"]
-    if body["origin_status"] != "matched" or rule is None or not rule.startswith("rule:p"):
+    if rule is None or not rule.startswith("rule:p"):
         return None
     order = int(rule.partition(".")[2])
-    if order >= len(rules):
+    if order >= len(before):
         return None
-    matched = rules[order]
+    matched = before[order]
 
     def class_of(origin):
-        return next(r["source"] for r in rules if r["origin"] == origin)
+        return next((r["source"] for r in rules if r["origin"] == origin), None)
 
-    if class_of(matched["origin"]) == "untrusted":
-        return "untrusted"
+    if class_of(matched["origin"]) != "trusted":
+        return class_of(matched["origin"])
     # A response can combine origins and only the deciding one is recorded. A read recorded as
     # trusted had only trusted origins. Any other needs every covering rule to be trusted.
-    others = [r for r in covering if r["origin"] != matched["origin"]]
+    others = [r for r in before if covers(r) and r["origin"] != matched["origin"]]
     if body["classification"] == "trusted":
         others = [r for r in others if r["source"] == "trusted"]
     return "trusted" if all(class_of(r["origin"]) == "trusted" for r in others) else None
 
 
-def classify(policy, body, aliases_usable):
-    """The class the recorded policy gives a read, or None if the export does not settle it."""
+def rules_of(server):
+    return sorted(server["resource_rules"].values(), key=lambda r: r["order"])
+
+
+def tools_of(server):
+    """Every tool that a policy names for a server."""
+    return set(server["tools"]).union(*(r["tools"] for r in server["resource_rules"].values()))
+
+
+def classify(policy, body, aliases_usable, baseline):
+    """The class a policy gives a read, or None if the export does not settle it."""
     channel = body["channel"]
-    need(channel in ("local_file", "http", "mcp_tool", "mcp_resource", "vendor_hook"), "an unknown source channel")
     if body["session_policy"] is False:
         return None
     if channel == "local_file" or (channel == "vendor_hook" and body["server"] is None):
@@ -232,16 +392,53 @@ def classify(policy, body, aliases_usable):
     server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
     if server is None or (channel != "mcp_resource" and tool is None):
         return None
-    rules = sorted(server["resource_rules"].values(), key=lambda r: r["order"])
-    covering = [r for r in rules if (tool in r["tools"] if channel != "mcp_resource" else r["resources_read"])]
-    if covering:
+
+    def covers(rule):
+        return rule["resources_read"] if channel == "mcp_resource" else tool in rule["tools"]
+
+    rules = rules_of(server)
+    if any(covers(r) for r in rules):
         # A hook runs before the tool, so no origin is known yet.
-        return "untrusted" if channel == "vendor_hook" else by_origin(rules, covering, body)
+        if channel == "vendor_hook":
+            return "untrusted"
+        before = baseline["mcp_servers"].get(body["server"])
+        return by_origin(before and rules_of(before), rules, covers, body)
     if channel != "mcp_resource" and tool in server["tools"]:
         return server["tools"][tool]["source"]
     if channel == "vendor_hook" and server["default_sink"] in ("external_write", "exec"):
         return "untrusted"
     return server["default_source"]
+
+
+def candidate_classes(bundle, session, body):
+    """Every class the candidate may give a read. More than one only if a name it depends on is left out."""
+    baseline, candidate = bundle["baseline_policy"], bundle["candidate_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
+    now = classify(candidate, body, usable, baseline)
+    channel = body["channel"]
+    named = channel != "local_file" and (channel == "http" or body["server"] is not None)
+    if not usable or not named or body["session_policy"] is False:
+        return [now]
+    if session.foreign(baseline["policy_sha256"]):
+        return [None, "trusted", "untrusted"]
+    if channel == "http":
+        known = baseline["llm_hosts"] + baseline["trusted_read_hosts"]
+        listed = candidate["llm_hosts"] + candidate["trusted_read_hosts"]
+        # A host that only the candidate lists may be the unnamed one of the trace.
+        open_ = body["host"] not in known + listed and not set(listed) <= set(known)
+    else:
+        open_ = channel != "mcp_resource" and tool_unnamed(bundle, body)
+    return [now, None] if open_ else [now]
+
+
+def tool_unnamed(bundle, body):
+    """Whether a tool may be one that only the candidate names, for a server of the candidate."""
+    server = bundle["candidate_policy"]["mcp_servers"].get(body["server"])
+    if server is None or body["tool"] is None:
+        return False
+    before = bundle["baseline_policy"]["mcp_servers"].get(body["server"])
+    known = tools_of(before) if before else set()
+    return body["tool"] not in known and not tools_of(server) <= known
 
 
 def check_reads(bundle, sessions):
@@ -256,7 +453,7 @@ def check_reads(bundle, sessions):
         out["total"] += 1
         if body["channel"] == "vendor_hook" and body["basis"] not in NO_CALL:
             out["attempted_via_vendor_hook"] = out.get("attempted_via_vendor_hook", 0) + 1
-        was, now = body["classification"], classify(policy, body, usable)
+        was, now = body["classification"], classify(policy, body, usable, policy)
         same_policy = start is not None and start["event"]["policy_sha256"] == policy["policy_sha256"]
         if not same_policy or was is None or now is None:
             out["not_compared"] += 1
@@ -271,9 +468,9 @@ def refs(seqs):
     return [f"evt:{n}" for n in seqs]
 
 
-def same_evidence(row, reads):
+def latest(reads):
     """A bundle lists the latest reads and how many there were. A read counts once for each of its marks."""
-    return row.get("evidence") == refs(reads[-MAX_EVIDENCE:]) and row.get("evidence_total") == len(reads)
+    return {"evidence": refs(reads[-MAX_EVIDENCE:]), "evidence_total": len(reads)}
 
 
 def same(a, b):
@@ -281,9 +478,24 @@ def same(a, b):
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+def one_of(value, options):
+    return any(same(value, o) for o in options)
+
+
+def result(verdict):
+    return verdict and {"verdict": verdict[0], "rule": verdict[1]}
+
+
 def differing(shipped, own, where):
     """Name each recomputed field that the bundle states differently."""
-    return [f"{where}.{key} differs from the value recomputed from the decisions" for key in own if not same(shipped.get(key), own[key])]
+    return [f"{where}.{key} differs from the value recomputed from the decisions" for key in own if key not in shipped or not same(shipped[key], own[key])]
+
+
+def check_row(ref, row, own, says):
+    """Compare a whole row. A field that is null is not the same as one that is missing."""
+    keys = [*own, *(key for key in row if key not in own)]
+    wrong = [key for key in keys if key not in row or key not in own or not same(row[key], own[key])]
+    return list(dict.fromkeys(f"{ref}: {says.get(key, f'{key} differs')}" for key in wrong))
 
 
 def tally(values):
@@ -295,6 +507,28 @@ def tally(values):
 
 def fraction(part, whole):
     return f"{part}/{whole} ({part * 100.0 / whole:.1f}%)" if whole else "0/0"
+
+
+def replayed(policy, session, body, usable, untrusted):
+    """Every verdict the recorded policy may give a decision, and the sink kind it gives the tool.
+
+    More than one verdict only for a session with another policy, whose names the export leaves out.
+    """
+    kind, configured = body["recorded"]["sink_kind"], None
+    if body["server"] is not None and body["tool"] is not None and usable:
+        configured = mcp_sink(policy, policy, body)
+    kinds = [kind or configured or {"http": "external_http_write", "shell": "shell_network_write"}.get(body["surface"])]
+    llm = [body["host"] in policy["llm_hosts"]]
+    if body["surface"] != "http":
+        llm = [False]
+    elif body["host"] is None or not usable:
+        llm = [None]
+    if usable and session.foreign(policy["policy_sha256"]):
+        if body["surface"] == "http" and body["host"] is not None and not body["host"].startswith("host:p"):
+            llm = [False, True]
+        if kind is None and body["server"] is not None and not body["server"].startswith("srv:p"):
+            kinds += SINK_CLASS.values()
+    return [evaluate_partly_known(policy, k, untrusted, h) for k in kinds for h in llm], configured
 
 
 def verify_baseline(bundle, sessions):
@@ -309,33 +543,41 @@ def verify_baseline(bundle, sessions):
     for e in proposals:
         ref, body, session = f"evt:{e['seq']}", e["event"], sessions[e["session"]]
         recorded, reason = body["recorded"], session.excluded(e, policy["policy_sha256"])
-        if reason:
-            results[ref] = ("insufficient_evidence", reason, None)
-        else:
-            reads = session.reads_at(recorded["state_seq"])
-            llm = body["surface"] == "http" and body["host"] in policy["llm_hosts"]
-            if body["surface"] == "http" and (body["host"] is None or not usable):
-                llm = None
-            verdict = evaluate_partly_known(policy, recorded["sink_kind"], bool(reads), llm)
-            if verdict is None:
-                reason = "incomplete_record"
-                results[ref] = ("insufficient_evidence", reason, None)
-        if not reason:
-            server = policy["mcp_servers"].get(body["server"]) if usable else None
-            configured = recorded["sink_kind"]
-            if server and body["tool"] is not None:
-                tool = server["tools"].get(body["tool"])
-                configured = SINK_CLASS[tool["sink"] if tool else server["default_sink"]]
-            same = verdict == (recorded["verdict"], recorded["rule"]) and configured == recorded["sink_kind"]
-            results[ref] = ("match" if same else "mismatch", None, verdict)
         row = rows.get(ref, {})
-        if not same_evidence(row, session.reads_before(e)):
-            problems.append(f"{ref}: source evidence differs")
-        outcome, why, verdict = results[ref]
-        if (row.get("outcome"), row.get("reason")) != (outcome, why):
-            problems.append(f"{ref}: this reader finds {outcome}, the bundle says otherwise")
-        elif verdict and row["actual"] != {"verdict": verdict[0], "rule": verdict[1]}:
-            problems.append(f"{ref}: replayed verdict differs")
+        reads, sensitive = session.labels_before(e)
+        verdicts, configured = replayed(policy, session, body, usable, bool(reads))
+        verdict = next((v for v in verdicts if same(row.get("actual"), result(v))), verdicts[0])
+        if verdict is None:
+            reason = reason or "incomplete_record"
+        if reason:
+            outcome = "insufficient_evidence"
+        else:
+            agrees = verdict == (recorded["verdict"], recorded["rule"]) and configured in (None, recorded["sink_kind"])
+            outcome = "match" if agrees else "mismatch"
+        results[ref] = (outcome, reason, None if reason else verdict)
+        # An excluded decision also says what replay would give, and whether that fits.
+        seen = recorded["verdict"] or body["inferred_verdict"]
+        differs = f"this reader finds {outcome}, the bundle says otherwise"
+        problems += check_row(ref, row, {
+            "event_ref": ref,
+            "session": e["session"],
+            "task": e.get("task"),
+            "outcome": outcome,
+            "reason": reason,
+            "sink_kind": recorded["sink_kind"],
+            "expected": {"verdict": recorded["verdict"], "rule": recorded["rule"]},
+            "actual": result(verdict),
+            "inferred_verdict": body["inferred_verdict"],
+            "consistent_not_exact": seen == verdict[0] if reason and seen and verdict else None,
+            "state_seq": recorded["state_seq"],
+            "untrusted_read": bool(reads),
+            "sensitive_read": sensitive,
+            **latest(reads),
+            "after_verdict": {"human": body["human"], "effect": body["effect"]},
+        }, {
+            "outcome": differs, "reason": differs, "actual": "replayed verdict differs",
+            "evidence": "source evidence differs", "evidence_total": "source evidence differs",
+        })
     return results, problems + verify_summary(bundle, sessions, proposals, results)
 
 
@@ -373,11 +615,13 @@ def verify_summary(bundle, sessions, proposals, results):
         "repeated_proposals": sum(bool(e["event"]["action"]) for e in proposals) - len(actions),
     }, "faithfulness")
     problems += differing(f["reads"], reads, "faithfulness.reads")
+    if set(f["reads"]) - set(reads):
+        problems.append("faithfulness.reads counts hooked calls although there are none")
     c = bundle["comparison"]
     why = MISMATCHED if seqs else None if matches else NO_EVIDENCE
     if c["status"] == "compared" and why:
         problems.append("a candidate is compared although the recorded policy was not reproduced")
-    elif c["status"] == "refused" and c["why"] != why:
+    elif c["status"] == "refused" and (why is None or c["why"] != why):
         problems.append("the comparison is refused for another reason than the decisions give")
     return problems
 
@@ -419,7 +663,7 @@ def newly_refused_shell(bundle, session, body):
 UNSAID = object()
 
 
-def mcp_sink(policy, body):
+def mcp_sink(policy, baseline, body):
     """The sink kind a policy gives an MCP tool, or None if it does not have the server."""
     server, tool = policy["mcp_servers"].get(body["server"]), body["tool"]
     if server is None:
@@ -427,10 +671,33 @@ def mcp_sink(policy, body):
     if tool in server["tools"]:
         return SINK_CLASS[server["tools"][tool]["sink"]]
     # A tool the recorded policy does not name may be one that only this policy names.
-    named = set(server["tools"]).union(*(r["tools"] for r in server["resource_rules"].values()))
-    if not tool.startswith("tool:p") and not all(name.startswith("tool:p") for name in named):
+    before = baseline["mcp_servers"].get(body["server"])
+    known = tools_of(before) if before else set()
+    if tool not in known and not tools_of(server) <= known:
         return UNSAID
     return SINK_CLASS[server["default_sink"]]
+
+
+def candidate_facts(bundle, body):
+    """Every sink kind and every LLM host answer the candidate may get for a compared decision."""
+    baseline, candidate = bundle["baseline_policy"], bundle["candidate_policy"]
+    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
+    if body["server"] is None:
+        kinds = [body["recorded"]["sink_kind"]]
+    elif not usable or body["tool"] is None:
+        kinds = [None]
+    else:
+        kinds = [mcp_sink(candidate, baseline, body)]
+        if kinds == [UNSAID]:
+            kinds = [None, SINK_CLASS[candidate["mcp_servers"][body["server"]]["default_sink"]]]
+    if body["surface"] != "http":
+        return kinds, [False]
+    if body["host"] is None or not usable:
+        return kinds, [None]
+    if body["host"] in candidate["llm_hosts"]:
+        return kinds, [True]
+    known = baseline["llm_hosts"] + baseline["trusted_read_hosts"]
+    return kinds, [False] if body["host"] in known or set(candidate["llm_hosts"]) <= set(known) else [False, None]
 
 
 def newly_gates(bundle, session, raises, e):
@@ -454,7 +721,7 @@ def newly_gates(bundle, session, raises, e):
     if server is None:
         # In a session with another policy the names are not numbered by this one.
         return UNSAID if recorded not in (None, baseline["policy_sha256"]) else False
-    if mcp_sink(baseline, body) != "local":
+    if mcp_sink(baseline, baseline, body) != "local":
         return False
     if hook:
         # A hook admits only tools that the policy lists.
@@ -462,11 +729,11 @@ def newly_gates(bundle, session, raises, e):
             return False
         if tool not in candidate["mcp_servers"].get(body["server"], {"tools": {}})["tools"]:
             return "deny", True
-    kind = mcp_sink(candidate, body)
+    kind = mcp_sink(candidate, baseline, body)
     if kind in ("local", UNSAID):
         return False if kind == "local" else UNSAID
     # A hook marks an untrusted tool before it decides. The proxy marks the response.
-    own = classify(candidate, body, True) if hook else "trusted"
+    own = classify(candidate, body, True, baseline) if hook else "trusted"
     # The settings of the servers differ here, so a mark that names no read settles nothing.
     revision = max((n for n, c in session.changes.items() if c["seq"] < e["seq"]), default=0)
     label, _ = candidate_reads(session, raises, e, revision, unlinked=None)
@@ -513,42 +780,44 @@ def unclassified_raises(bundle, body, now):
         return False
     baseline = bundle["baseline_policy"]
     usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
-    alike = now is not None and now == classify(baseline, body, usable)
+    alike = now is not None and now == classify(baseline, body, usable, baseline)
     return False if now == "trusted" or alike else None
 
 
 def check_raises(bundle, sessions):
-    """Check whether each read taints under the candidate, given the class the bundle states for it."""
-    rows, legacy = bundle["comparison"]["reads"], "impact" not in bundle["comparison"]
-    baseline, alike, unchanged = bundle["baseline_policy"], same_exported_sources(bundle), same_sources(bundle)
-    usable = bundle["trace"]["header"]["alias_policy_sha256"] == baseline["policy_sha256"]
+    """Check the class of each read under the candidate and whether it taints, as far as the export settles them."""
+    rows, legacy, unchanged = bundle["comparison"]["reads"], "impact" not in bundle["comparison"], same_sources(bundle)
     reads = [e for e in bundle["events"] if e["event"]["type"] == "source"]
     if [r["event_ref"] for r in rows] != refs(e["seq"] for e in reads):
         return ["the comparison does not list every read exactly once"]
     problems = []
     for e, row in zip(reads, rows):
-        body, now, given = e["event"], row["candidate_class"], row["candidate_raises"]
-        was = body["classification"]
-        # Policies that are exported alike class every read alike, so here the class is not taken as given.
-        if alike and now != classify(baseline, body, usable):
+        body, session = e["event"], sessions[e["session"]]
+        was, classes = body["classification"], candidate_classes(bundle, session, body)
+        if not one_of(row["candidate_class"], classes):
             problems.append(f"evt:{e['seq']}: the candidate's class of the read differs")
-        if was is None and e["seq"] not in sessions[e["session"]].marked:
-            ok = legacy or given is (False if unchanged else unclassified_raises(bundle, body, now))
+            continue
+        now = row["candidate_class"]
+        if was is None and e["seq"] not in session.marked and not legacy:
+            raises = False if unchanged else unclassified_raises(bundle, body, now)
         elif now is None:
-            ok = given is None
+            raises = None
         elif now == "trusted":
-            ok = given is False
+            raises = False
         elif was != "trusted":
-            ok = given is (body["raised_state"] is not False)
+            # TaintLock 0.1.0 also said this of a read without a class. It never used the answer.
+            raises = body["raised_state"] is not False
         elif body["channel"] != "http":
-            ok = given is True
+            raises = True
         elif body["method"] is None:
             # Only GET responses taint. TaintLock 0.1.0 took a missing method for another one.
-            ok = given is (False if legacy else None)
+            raises = False if legacy else None
         else:
-            ok = given is (body["method"] == "GET")
-        if not ok or row["baseline_class"] != was:
-            problems.append(f"evt:{e['seq']}: whether the read taints under the candidate differs")
+            raises = body["method"] == "GET"
+        differs = "whether the read taints under the candidate differs"
+        problems += check_row(f"evt:{e['seq']}", row, {
+            "event_ref": f"evt:{e['seq']}", "baseline_class": was, "candidate_class": now, "candidate_raises": raises,
+        }, {"candidate_raises": differs, "baseline_class": differs})
     return problems
 
 
@@ -630,12 +899,29 @@ def changed_inputs(bundle, body, given, was, now, reads_then):
     return [reason for reason, applies in found.items() if applies]
 
 
+def settings_behind(events, body, given, was, reads_then, reads_now):
+    """The settings that can explain one changed decision. One that ends in a dot stands for all below it."""
+    kind, then = given["sink_kind"], body["recorded"]["sink_kind"]
+    found = {f"taint.on_untrusted_read.{SETTING[k]}" for k in (then, kind) if k in SETTING}
+    if body["host"] is not None and given["llm_host"] is not (was[1] == "tier0_llm_host"):
+        found.add("egress.llm_hosts")
+    if body["server"] is not None and kind != then:
+        found.add(f"mcp_servers.{body['server']}.")
+    if (not reads_then) == (given["untrusted_read"] is not False):
+        for read in (events[seq] for seq in set(reads_then) ^ set(reads_now)):
+            if read["type"] == "source" and read["server"] is not None:
+                found.add(f"mcp_servers.{read['server']}.")
+            elif read["type"] == "source":
+                found |= {"taint.trusted_read_hosts", "egress.llm_hosts"}
+    return sorted(found)
+
+
 def verify_impact(bundle, known, reasons, gated):
     """Recompute the summary of what the candidate means for people from the checked decisions."""
-    impact = bundle["comparison"].get("impact")
     # Exports from before the summary existed do not have one.
-    if impact is None:
+    if "impact" not in bundle["comparison"]:
         return []
+    impact = bundle["comparison"]["impact"]
     directions, reviews, partial, changed = [], [], [], []
     for k in known:
         was, now, body = k["was"], k["now"], k["body"]
@@ -661,8 +947,8 @@ def verify_impact(bundle, known, reasons, gated):
                 "direction": direction,
                 "change": f"{was[0]}->{now[0]}",
                 "review": review,
-                "baseline": {"verdict": was[0], "rule": was[1]},
-                "candidate": {"verdict": now[0], "rule": now[1]},
+                "baseline": result(was),
+                "candidate": result(now),
                 "human": body["human"],
                 "reasons": k["reasons"],
                 "evidence": {"status": "partial" if k["gaps"] else "complete", "gaps": k["gaps"]},
@@ -742,7 +1028,7 @@ def verify_comparison(bundle, sessions, baseline):
     undetermined = []
     divergences, statuses, reasons, changes, firm = [], [], [], [], []
     bodies = {e["seq"]: e["event"] for e in bundle["events"]}
-    known, gated = [], []
+    known, gated, own_rows = [], [], []
     for name, session in sessions.items():
         # Why the recorded events stopped applying: a changed or an unknown decision.
         ended = None
@@ -772,44 +1058,56 @@ def verify_comparison(bundle, sessions, baseline):
                 continue
             row, (outcome, excluded, was) = rows[ref], baseline[ref]
             basis = "truncated" if ended else "recorded_prefix"
-            if row["basis"] != basis:
-                problems.append(f"{ref}: should be labelled {basis}")
+            # The whole row. What it must not have is as much a claim as what it states.
+            own = {"event_ref": ref, "session": name, "task": e.get("task"), "basis": basis}
             status, now, reason = "unknown", None, ended or excluded
             if outcome == "mismatch":
                 reason = reason or "not reproduced"
+            unsupported = "source evidence without a result to explain"
             if not reason:
-                if "candidate_input" not in row:
+                if not isinstance(row.get("candidate_input"), dict):
                     # The rest of the bundle follows from where it stopped, so nothing more is checked.
                     return problems + [f"{ref}: the bundle gives up on a decision that this reader can check"]
-                given = row["candidate_input"]
-                now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
-                found = [(u, *candidate_reads(session, raises, e, body["recorded"]["state_seq"], u)) for u in stands]
+                given, unsupported = row["candidate_input"], "candidate source evidence differs"
+                kinds, hosts = candidate_facts(bundle, body)
+                if not one_of(given["sink_kind"], kinds) or not one_of(given["llm_host"], hosts):
+                    return problems + [f"{ref}: the sink kind or LLM host under the candidate differs"]
+                revision = body["recorded"]["state_seq"]
+                found = [(u, *candidate_reads(session, raises, e, revision, u)) for u in stands]
                 fits = [u for u, label, _ in found if label is given["untrusted_read"]]
+                if not fits:
+                    return problems + [f"{ref}: {unsupported}"]
+                stands = fits
                 # The answer changes the label only, never which reads are listed.
-                if not fits or not same_evidence(given, found[0][2]):
-                    problems.append(f"{ref}: candidate source evidence differs")
-                stands = fits or stands
+                reads_now = found[0][2]
+                now = evaluate_partly_known(policy, given["sink_kind"], given["untrusted_read"], given["llm_host"])
+                own["candidate_input"] = {**{k: given[k] for k in ("sink_kind", "untrusted_read", "llm_host")}, **latest(reads_now)}
+                own["baseline"] = result(was)
                 if now:
                     status = "unchanged" if now[0] == was[0] else "changed"
-                    revision = body["recorded"]["state_seq"]
-                    reads_then = session.reads_at(revision)
+                    reads_then = session.labels_at(revision)[0]
+                    own["candidate"] = result(now)
+                    if status == "changed":
+                        own["settings"] = settings_behind(bodies, body, given, was, reads_then, reads_now)
                     # The marks without a read are in the first list under any policy.
-                    reads = set(reads_then) | set(candidate_reads(session, raises, e, revision)[1])
                     known.append({
                         "seq": e["seq"], "session": name, "body": body, "was": was, "now": now,
-                        "gaps": evidence_gaps(bodies, given, reads, raises),
+                        "gaps": evidence_gaps(bodies, given, set(reads_then) | set(reads_now), raises),
                         "reasons": changed_inputs(bundle, body, given, was, now, reads_then),
                     })
                     firm.append((was[0], now[0]))
                 else:
                     reason = "candidate_input_not_recorded"
-            expected = now and {"verdict": now[0], "rule": now[1]}
-            if not same(row.get("candidate"), expected):
-                problems.append(f"{ref}: candidate verdict differs")
-            if now and not same(row["baseline"], {"verdict": was[0], "rule": was[1]}):
-                problems.append(f"{ref}: recorded policy's verdict differs")
-            if row["status"] != status or row.get("reason") != (reason if status == "unknown" else None):
-                problems.append(f"{ref}: this reader finds {status}, the bundle says otherwise")
+            own["status"] = status
+            if status == "unknown":
+                own["reason"] = reason
+            own_rows.append((e["seq"], own))
+            differs = f"this reader finds {status}, the bundle says otherwise"
+            problems += check_row(ref, row, own, {
+                "status": differs, "reason": differs, "basis": f"should be labelled {basis}",
+                "candidate": "candidate verdict differs", "baseline": "recorded policy's verdict differs",
+                "candidate_input": unsupported,
+            })
             statuses.append(status)
             if status == "changed":
                 # Whatever a person answered, the other policy would not have asked the same
@@ -825,8 +1123,10 @@ def verify_comparison(bundle, sessions, baseline):
                 if reason != "not_a_policy_decision":
                     ended = ended or "dependent_on_unknown_decision"
     ordered, unsettled = ([d for _, d in sorted(found, key=lambda d: d[0])] for found in (divergences, undetermined))
-    if not same(c.get("undetermined_calls", []), unsettled):
+    # Left out if there are none.
+    if ("undetermined_calls" in c) != bool(unsettled) or not same(c.get("undetermined_calls", []), unsettled):
         problems.append("the calls that the candidate may gate differ")
+    own_rows = [row for _, row in sorted(own_rows, key=lambda r: r[0])]
     counts = tally(statuses)
     verdicts = {}
     for label, verdict in (("permitted", "allow"), ("review_required", "prompt"), ("refused", "deny")):
@@ -842,7 +1142,8 @@ def verify_comparison(bundle, sessions, baseline):
         "verdicts": {"recorded_prefix": verdicts},
         "first_divergence": ordered[0] if ordered else None,
         "first_divergence_by_session": ordered,
-        "changed_settings": changed_settings(bundle["baseline_policy"], policy, c["decisions"]),
+        "unrecorded_sink_calls": [d for d in ordered if d["kind"] == "unrecorded_sink_call"],
+        "changed_settings": changed_settings(bundle["baseline_policy"], policy, own_rows),
     }, "comparison") + verify_impact(bundle, known, reasons, gated)
 
 
@@ -911,8 +1212,8 @@ def show(bundle, baseline, notes):
         print(f"  after the verdict (not part of the check): {body['human']}, effect {body['effect']}")
         if ref in compared:
             r = compared[ref]
-            if "reason" in r or "candidate" not in r:
-                print(f"  candidate: UNKNOWN, {r.get('reason')}" + ("  [TRUNCATED]" if r["basis"] == "truncated" else ""))
+            if r["status"] == "unknown":
+                print(f"  candidate: UNKNOWN, {r['reason']}" + ("  [TRUNCATED]" if r["basis"] == "truncated" else ""))
             else:
                 now = r["candidate"]
                 print(f"  candidate: {r['status'].upper()}, {now['verdict']} by rule {now['rule']}")
@@ -980,7 +1281,11 @@ def main():
             for p in problems[:50]:
                 print(f"DISAGREES: {p}", file=sys.stderr)
             return 3
-        show(data, baseline, legacy_notes(data, sessions))
+        # All or nothing on standard output, also if the text cannot be made.
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            show(data, baseline, legacy_notes(data, sessions))
+        sys.stdout.write(text.getvalue())
         return 0
     except OSError:
         print("cannot read the file", file=sys.stderr)

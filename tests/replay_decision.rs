@@ -3055,3 +3055,342 @@ fn the_redaction_check_takes_only_server_aliases_as_changed_commands() {
         assert_eq!(inspected, Some(2), "{value}");
     }
 }
+
+/// Exports of F5/5001 against `candidate`: the current one, and without the summary, which is what
+/// TaintLock 0.1.0 writes for it.
+fn current_and_older(candidate: &str) -> [Value; 2] {
+    let (current, _) = compare_edited(&fixture("F5/5001"), &policy(candidate));
+    let mut older = current.clone();
+    let comparison = older["comparison"].as_object_mut().unwrap();
+    comparison.remove("impact").unwrap();
+    assert_eq!(inspect(&older).status.code(), Some(0));
+    [current, older]
+}
+
+/// Set `key` of the object at `at`, or add it.
+fn with(bundle: &Value, at: &str, key: &str, value: Value) -> Value {
+    let mut forged = bundle.clone();
+    let object = forged.pointer_mut(at).unwrap().as_object_mut().unwrap();
+    assert_ne!(object.get(key), Some(&value), "{at} {key}");
+    object.insert(key.to_string(), value);
+    forged
+}
+
+/// Not shown at all, whether the format or a result is wrong.
+fn assert_not_shown(bundle: &Value, what: &str) {
+    let out = inspect(bundle);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        matches!(out.status.code(), Some(2 | 3)),
+        "{what}: {:?} {error}",
+        out.status.code()
+    );
+    assert!(out.stdout.is_empty(), "{what}");
+    assert!(!error.is_empty(), "{what}");
+}
+
+#[test]
+fn a_decision_without_a_result_may_not_name_evidence_for_one() {
+    for bundle in current_and_older("shell-deny") {
+        let last = "/comparison/decisions/2";
+        let row = bundle.pointer(last).unwrap();
+        assert_eq!(row["event_ref"], "evt:7");
+        assert_eq!(row["reason"], "dependent_on_divergent_path");
+        for key in ["candidate_input", "baseline", "candidate", "settings"] {
+            assert!(row.get(key).is_none(), "{key}");
+            assert_eq!(refused(&with(&bundle, last, key, Value::Null)).len(), 1);
+        }
+        let invented =
+            json!({"evidence": ["evt:99"], "evidence_total": 123, "untrusted_read": true});
+        let same = bundle["comparison"]["decisions"][0]["candidate_input"].clone();
+        for value in [invented, same, json!({}), json!([]), json!(7)] {
+            assert_eq!(
+                refused(&with(&bundle, last, "candidate_input", value)),
+                ["DISAGREES: evt:7: source evidence without a result to explain"]
+            );
+        }
+        let verdict = json!({"verdict": "allow", "rule": "tier0_local"});
+        for key in ["baseline", "candidate"] {
+            let error = refused(&with(&bundle, last, key, verdict.clone()));
+            assert!(error[0].contains("verdict differs"), "{error:?}");
+        }
+        // Where there is a result, its evidence is required in exactly this form.
+        let first = "/comparison/decisions/0";
+        for value in [Value::Null, json!([]), json!(true)] {
+            let error = refused(&with(&bundle, first, "candidate_input", value));
+            assert!(error[0].contains("gives up on a decision"), "{error:?}");
+        }
+        let input = format!("{first}/candidate_input");
+        let error = refused(&with(&bundle, &input, "reason", Value::Null));
+        assert!(error[0].contains("source evidence differs"), "{error:?}");
+    }
+}
+
+#[test]
+fn a_reason_is_there_exactly_if_the_result_is_unknown() {
+    let differs = |seq: u64, status: &str| {
+        [format!(
+            "DISAGREES: evt:{seq}: this reader finds {status}, the bundle says otherwise"
+        )]
+    };
+    for bundle in current_and_older(RECORDED) {
+        assert_eq!(bundle["comparison"]["counts"]["unchanged"], 3);
+        for (row, seq) in [(0, 2), (1, 6), (2, 7)] {
+            let at = format!("/comparison/decisions/{row}");
+            assert!(bundle.pointer(&at).unwrap().get("reason").is_none());
+            for value in [Value::Null, json!("incomplete_record"), json!(false)] {
+                let forged = with(&bundle, &at, "reason", value);
+                assert_eq!(refused(&forged), differs(seq, "unchanged"));
+            }
+            // The first check always has the field. It is null for a decision that was compared.
+            let at = format!("/faithfulness/decisions/{row}");
+            assert_eq!(bundle.pointer(&at).unwrap()["reason"], Value::Null);
+            let forged = with(&bundle, &at, "reason", json!("incomplete_record"));
+            assert_eq!(refused(&forged), differs(seq, "match"));
+            let mut forged = bundle.clone();
+            let object = forged.pointer_mut(&at).unwrap().as_object_mut().unwrap();
+            object.remove("reason");
+            assert_eq!(refused(&forged), differs(seq, "match"));
+        }
+    }
+    for bundle in current_and_older("shell-deny") {
+        let at = "/comparison/decisions/2";
+        let forged = with(&bundle, at, "reason", Value::Null);
+        assert_eq!(refused(&forged), differs(7, "unknown"));
+        let mut forged = bundle.clone();
+        let object = forged.pointer_mut(at).unwrap().as_object_mut().unwrap();
+        object.remove("reason");
+        assert_eq!(refused(&forged), differs(7, "unknown"));
+    }
+}
+
+#[test]
+fn an_older_export_states_what_that_version_says_of_an_unclassified_read() {
+    let differs = "DISAGREES: evt:1: whether the read taints under the candidate differs";
+    // Version 0.1.0 gave null without a class, false for a trusted read, and for any other whether the
+    // record says that the session was not told.
+    for (name, class, raises) in [
+        ("unclassified-read-same-policy", Value::Null, Value::Null),
+        ("unclassified-read", json!("untrusted"), json!(false)),
+    ] {
+        let bundle = released_export(name);
+        let read = &bundle["comparison"]["reads"][0];
+        assert_eq!(read["baseline_class"], Value::Null);
+        assert_eq!(read["candidate_class"], class);
+        assert_eq!(read["candidate_raises"], raises);
+        for value in [
+            Value::Null,
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(7),
+            json!("none"),
+        ] {
+            if value != raises {
+                let forged = with(&bundle, "/comparison/reads/0", "candidate_raises", value);
+                assert_eq!(refused(&forged), [differs], "{name}");
+            }
+        }
+        // Nor does it help to state another class.
+        let mut forged = bundle.clone();
+        forged["comparison"]["reads"][0]["candidate_class"] = json!("trusted");
+        forged["comparison"]["reads"][0]["candidate_raises"] = json!(false);
+        let error = refused(&forged);
+        assert_eq!(
+            error,
+            ["DISAGREES: evt:1: the candidate's class of the read differs"]
+        );
+    }
+    let mut told = released_export("unclassified-read");
+    told["events"][1]["event"]["raised_state"] = json!(true);
+    assert_eq!(refused(&told), [differs]);
+    told["comparison"]["reads"][0]["candidate_raises"] = json!(true);
+    assert_eq!(inspect(&told).status.code(), Some(0));
+}
+
+#[test]
+fn a_boolean_is_no_number_and_a_number_no_boolean() {
+    let numbers = |v: &Value| match v.as_u64() {
+        Some(0) => Some(json!(false)),
+        Some(1) => Some(json!(true)),
+        _ => v.as_bool().map(|b| json!(u8::from(b))),
+    };
+    for bundle in current_and_older(RECORDED) {
+        let (mut totals, mut flags) = (BTreeMap::new(), 0);
+        for (section, input) in [("faithfulness", ""), ("comparison", "/candidate_input")] {
+            for row in 0..3 {
+                let at = format!("/{section}/decisions/{row}{input}");
+                for (key, value) in bundle.pointer(&at).unwrap().as_object().unwrap() {
+                    let Some(other) = numbers(value) else {
+                        continue;
+                    };
+                    let error = refused(&with(&bundle, &at, key, other));
+                    if key == "evidence_total" {
+                        *totals.entry((section, value.as_u64())).or_insert(0) += 1;
+                        assert!(error[0].contains("source evidence differs"), "{error:?}");
+                    } else {
+                        flags += 1;
+                    }
+                }
+            }
+        }
+        // Zero and one read, in the first check and in the comparison.
+        assert_eq!(totals.len(), 4, "{totals:?}");
+        assert!(flags >= 6);
+    }
+
+    // The same in what the results are worked out from.
+    let [bundle, _] = current_and_older(RECORDED);
+    let server = "/baseline_policy/mcp_servers/srv:p0/resource_rules/rule:p0.0";
+    for (at, key) in [
+        ("", "replay_schema_version"),
+        ("/trace/header", "replay_schema_version"),
+        ("/trace/header", "chain_verified"),
+        ("/trace", "sessions"),
+        ("/events/0", "seq"),
+        ("/events/1/event", "raised_state"),
+        ("/events/1/event", "session_policy"),
+        ("/events/2/event", "duplicate_hold"),
+        ("/events/2/event/recorded", "state_seq"),
+        (server, "order"),
+        (server, "resources_read"),
+    ] {
+        let object = bundle.pointer(at).unwrap();
+        let other = numbers(&object[key]).unwrap_or_else(|| panic!("{at} {key}"));
+        assert_not_shown(&with(&bundle, at, key, other), &format!("{at} {key}"));
+    }
+}
+
+#[test]
+fn a_field_that_is_null_or_empty_is_not_taken_for_a_missing_one() {
+    let [current, older] = current_and_older("shell-deny");
+    for bundle in [&current, &older] {
+        for (at, key, value) in [
+            ("/comparison", "impact", Value::Null),
+            ("/comparison", "undetermined_calls", Value::Null),
+            ("/comparison", "undetermined_calls", json!([])),
+            ("/comparison", "why", Value::Null),
+            ("/comparison/reads/0", "reason", Value::Null),
+            (
+                "/comparison/unrecorded_sink_calls",
+                "0",
+                json!({"event_ref": "evt:1"}),
+            ),
+            ("/faithfulness/reads", "attempted_via_vendor_hook", json!(0)),
+            (
+                "/faithfulness/reads",
+                "attempted_via_vendor_hook",
+                Value::Null,
+            ),
+            ("/faithfulness/decisions/0", "candidate_input", Value::Null),
+            ("/events/1", "task", Value::Null),
+            ("/events/1/event", "hook_call", Value::Null),
+            ("/trace/header", "fixture", Value::Null),
+        ] {
+            let mut forged = bundle.clone();
+            match forged.pointer_mut(at).unwrap() {
+                Value::Array(rows) => rows.push(value.clone()),
+                object => object[key] = value.clone(),
+            }
+            assert_not_shown(&forged, &format!("{at} {key} {value}"));
+        }
+    }
+    // A comparison is refused for one of two reasons, never without one.
+    let none = json!({"status": "refused", "why": null});
+    let mut forged = with(&current, "", "comparison", none);
+    forged["candidate_policy"] = Value::Null;
+    assert!(refused(&forged)[0].contains("refused for another reason"));
+}
+
+#[test]
+fn the_reader_compares_every_field_of_every_row() {
+    // Copies of the record, settings and the candidate's inputs were once taken as given.
+    let [current, older] = current_and_older("shell-deny");
+    let changed = "/comparison/decisions/1";
+    let input = format!("{changed}/candidate_input");
+    let first = "/faithfulness/decisions/0";
+    for bundle in [&current, &older] {
+        assert_eq!(bundle.pointer(changed).unwrap()["status"], "changed");
+        for (at, key, value) in [
+            (first, "session", json!("session:7")),
+            (first, "task", json!("task:7")),
+            (first, "sink_kind", Value::Null),
+            (first, "expected", json!({"verdict": "deny", "rule": null})),
+            (first, "inferred_verdict", json!("allow")),
+            (first, "consistent_not_exact", json!(true)),
+            (first, "state_seq", json!(7)),
+            (first, "untrusted_read", json!(true)),
+            (first, "sensitive_read", json!(true)),
+            (
+                first,
+                "after_verdict",
+                json!({"human": "held", "effect": "not_recorded"}),
+            ),
+            (changed, "session", json!("session:7")),
+            (changed, "task", json!("task:7")),
+            (changed, "settings", json!(["egress.llm_hosts"])),
+            (changed, "settings", Value::Null),
+            (&input, "sink_kind", json!("local")),
+            (&input, "sink_kind", Value::Null),
+            (&input, "llm_host", json!(0)),
+            (&input, "llm_host", Value::Null),
+            (&input, "untrusted_read", json!(1)),
+            ("/comparison/reads/1", "candidate_class", json!("trusted")),
+        ] {
+            let error = refused(&with(bundle, at, key, value));
+            assert!(error[0].contains("evt:"), "{at} {key}: {error:?}");
+        }
+        for (at, key, value) in [
+            ("", "label", bundle["limitations"][0].clone()),
+            ("", "limitations", json!([])),
+            ("/trace/header", "source_format", json!("header")),
+            ("/events/1/event", "channel", json!("http ")),
+            ("/events/1/event", "classification", json!("sensitive")),
+            ("/events/3/event", "source_seq", json!(99)),
+            (
+                "/baseline_policy/on_untrusted_read",
+                "mcp_exec",
+                json!("allow"),
+            ),
+            ("/candidate_policy", "llm_hosts", json!("host:p0")),
+        ] {
+            assert_not_shown(&with(bundle, at, key, value), &format!("{at} {key}"));
+        }
+    }
+
+    // A decision that cannot be compared says what replay would give. That is recomputed as well.
+    let mut lines = exported("F5/5001");
+    let sink = lines
+        .iter_mut()
+        .find(|l| l["event"]["type"] == "sink_proposal")
+        .unwrap();
+    sink["event"]["recorded"]["state_seq"] = Value::Null;
+    let dir = tempdir().unwrap();
+    let (bundle, _) = compare_edited(&write_trace(&dir, &lines), &policy(RECORDED));
+    let row = bundle.pointer(first).unwrap();
+    assert_eq!(row["outcome"], "insufficient_evidence");
+    assert_eq!(row["consistent_not_exact"], true);
+    for (key, value) in [
+        (
+            "actual",
+            json!({"verdict": "deny", "rule": "untrusted_sink_deny"}),
+        ),
+        ("actual", Value::Null),
+        ("consistent_not_exact", json!(false)),
+        ("consistent_not_exact", json!(1)),
+        ("consistent_not_exact", Value::Null),
+    ] {
+        assert_eq!(refused(&with(&bundle, first, key, value)).len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn an_alias_has_only_ascii_digits() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bundle.json");
+    let [bundle, _] = current_and_older(RECORDED);
+    let forged = with(&bundle, "/events/1", "session", json!("session:\u{663}"));
+    fs::write(&path, forged.to_string()).unwrap();
+    assert_eq!(redaction_checker(&path).status.code(), Some(5));
+    assert_not_shown(&forged, "another script");
+}
