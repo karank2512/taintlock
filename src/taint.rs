@@ -15,6 +15,7 @@ use crate::config::{Config, McpServerConfig, TaintSinkAction, UntrustedSinkPolic
 use crate::error::{Result, TaintLockError};
 use crate::hook_policy::{HookLedger, HookStatus, HookVendor};
 use crate::lockfile::{canonical_json_string, sha256_hex};
+use crate::mcp_preview::{is_approval_escaped_char, ApprovalPreview};
 use crate::timeutil::now_utc_rfc3339;
 
 /// Identifier of the pre-human decision rules, recorded at session start so a log names the
@@ -361,6 +362,19 @@ pub trait ApprovalGate: Send + Sync {
         snapshot: &TaintSnapshot,
     ) -> ApprovalDecision;
 
+    /// Request approval with an optional ephemeral preview (for example, MCP write arguments).
+    /// Gates that do not display previews inherit `request_approval`.
+    fn request_approval_with_preview(
+        &self,
+        action: &SinkAction,
+        action_sha256: &str,
+        snapshot: &TaintSnapshot,
+        preview: Option<&ApprovalPreview>,
+    ) -> ApprovalDecision {
+        let _ = preview;
+        self.request_approval(action, action_sha256, snapshot)
+    }
+
     /// Pending store used when this gate returns `ApprovalDecision::Hold`.
     fn pending_hold(&self) -> Option<&crate::pending::PendingHoldGate> {
         None
@@ -394,6 +408,16 @@ impl ApprovalGate for TtyApprovalGate {
         action_sha256: &str,
         snapshot: &TaintSnapshot,
     ) -> ApprovalDecision {
+        self.request_approval_with_preview(action, action_sha256, snapshot, None)
+    }
+
+    fn request_approval_with_preview(
+        &self,
+        action: &SinkAction,
+        action_sha256: &str,
+        snapshot: &TaintSnapshot,
+        preview: Option<&ApprovalPreview>,
+    ) -> ApprovalDecision {
         let Ok(tty_read) = OpenOptions::new().read(true).open("/dev/tty") else {
             return ApprovalDecision::Deny;
         };
@@ -401,7 +425,14 @@ impl ApprovalGate for TtyApprovalGate {
             return ApprovalDecision::Deny;
         };
         let mut reader = BufReader::new(tty_read);
-        prompt_approval_on_streams(&mut reader, &mut tty_write, action, action_sha256, snapshot)
+        prompt_approval_with_preview_on_streams(
+            &mut reader,
+            &mut tty_write,
+            action,
+            action_sha256,
+            snapshot,
+            preview,
+        )
     }
 }
 
@@ -412,16 +443,7 @@ pub(crate) fn approval_display_text(source: &str) -> Option<String> {
         if i >= MAX_CHARS {
             return None;
         }
-        if c.is_control()
-            || matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-        {
+        if is_approval_escaped_char(c) {
             out.push_str(&c.escape_unicode().to_string());
         } else {
             out.push(c);
@@ -440,6 +462,22 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
     action_sha256: &str,
     snapshot: &TaintSnapshot,
 ) -> ApprovalDecision {
+    prompt_approval_with_preview_on_streams(reader, writer, action, action_sha256, snapshot, None)
+}
+
+/// Format an out-of-band human confirmation prompt, optionally including an escaped and
+/// secret-masked preview of MCP arguments with interactive `[v]iew full` support.
+/// Fails closed to `ApprovalDecision::Deny` on EOF, I/O error, or unrecognized input.
+pub fn prompt_approval_with_preview_on_streams<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    action: &SinkAction,
+    action_sha256: &str,
+    snapshot: &TaintSnapshot,
+    preview: Option<&ApprovalPreview>,
+) -> ApprovalDecision {
+    const MAX_VIEW_REQUESTS: usize = 16;
+
     let mut labels = Vec::new();
     if snapshot.untrusted_read {
         labels.push("UNTRUSTED_READ");
@@ -477,6 +515,16 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
         return ApprovalDecision::Deny;
     };
 
+    let preview_section = preview
+        .map(ApprovalPreview::render_summary)
+        .unwrap_or_default();
+    let has_hidden = preview.is_some_and(ApprovalPreview::has_hidden_values);
+    let decision_line = if has_hidden {
+        "decision ([a]llow once / [d]eny / [c]lear taint / [v]iew full): "
+    } else {
+        "decision ([a]llow once / [d]eny / [c]lear taint): "
+    };
+
     let prompt = format!(
         "\n[TAINTLOCK APPROVAL REQUIRED]\n\
          taint_state:   {}\n\
@@ -484,23 +532,61 @@ pub fn prompt_approval_on_streams<R: BufRead, W: Write>(
          action:        {} {} {}\n\
          summary:       {}\n\
          action_sha256: {}\n\
-         decision ([a]llow once / [d]eny / [c]lear taint): ",
-        label_str, source, method, target, path, summary, digest
+         {}{}",
+        label_str, source, method, target, path, summary, digest, preview_section, decision_line
     );
 
     if writer.write_all(prompt.as_bytes()).is_err() || writer.flush().is_err() {
         return ApprovalDecision::Deny;
     }
 
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => ApprovalDecision::Deny,
-        Ok(_) => match line.trim().to_ascii_lowercase().as_str() {
-            "a" | "allow" => ApprovalDecision::AllowOnce,
-            "c" | "clear" => ApprovalDecision::ClearTaintAndAllow,
-            "d" | "deny" => ApprovalDecision::Deny,
-            _ => ApprovalDecision::Deny,
-        },
+    let mut views = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return ApprovalDecision::Deny,
+            Ok(_) => {
+                let trimmed = line.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                match lower.as_str() {
+                    "a" | "allow" => return ApprovalDecision::AllowOnce,
+                    "c" | "clear" => return ApprovalDecision::ClearTaintAndAllow,
+                    "d" | "deny" => return ApprovalDecision::Deny,
+                    _ => {
+                        if let Some(prev) = preview {
+                            let view_target = if lower == "v" || lower == "view" {
+                                Some(None)
+                            } else if let Some(rest) = trimmed
+                                .strip_prefix("v ")
+                                .or_else(|| trimmed.strip_prefix("V "))
+                            {
+                                Some(Some(rest.trim()))
+                            } else if lower.starts_with("view ") {
+                                Some(Some(trimmed[5..].trim()))
+                            } else {
+                                None
+                            };
+                            if let Some(target_arg) = view_target {
+                                if views >= MAX_VIEW_REQUESTS {
+                                    return ApprovalDecision::Deny;
+                                }
+                                views += 1;
+                                let target_opt = target_arg.filter(|s| !s.is_empty());
+                                let full_text = prev.render_full(target_opt);
+                                if writer.write_all(full_text.as_bytes()).is_err()
+                                    || writer.write_all(decision_line.as_bytes()).is_err()
+                                    || writer.flush().is_err()
+                                {
+                                    return ApprovalDecision::Deny;
+                                }
+                                continue;
+                            }
+                        }
+                        return ApprovalDecision::Deny;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -899,6 +985,17 @@ impl TaintEngine {
         gate: &dyn ApprovalGate,
         waits: &dyn Fn() -> bool,
     ) -> EnforcedSink {
+        self.enforce_sink_for_with_preview(action, gate, None, waits)
+    }
+
+    /// `enforce_sink_for`, passing an optional ephemeral preview to the approval gate.
+    pub(crate) fn enforce_sink_for_with_preview(
+        &self,
+        action: &SinkAction,
+        gate: &dyn ApprovalGate,
+        preview: Option<&ApprovalPreview>,
+        waits: &dyn Fn() -> bool,
+    ) -> EnforcedSink {
         let mut record = self.decide(action);
         let mut cleared = None;
         let outcome = match Self::to_evaluation(action, &record) {
@@ -919,7 +1016,8 @@ impl TaintEngine {
                 reason,
             } => {
                 let snap = self.snapshot();
-                let answer = gate.request_approval(action, &action_sha256, &snap);
+                let answer =
+                    gate.request_approval_with_preview(action, &action_sha256, &snap, preview);
                 // Revalidate under the state lock so shutdown sealing or gate closure
                 // that occurred while waiting cannot be overwritten by a late approval.
                 let mut guard = self.lock_state();

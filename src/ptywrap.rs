@@ -554,11 +554,12 @@ pub async fn run_supervised(
         taint.enable_compose_shell();
     }
     let ipc_sock_path = session_ipc_socket_path(session_root);
-    let ipc = IpcServer::start(
+    let ipc = IpcServer::start_with_scrubber(
         &ipc_sock_path,
         Arc::clone(&taint),
         Arc::clone(&options.approval_gate),
         Some(Arc::clone(&audit)),
+        Some(vault.scrub_rules()),
         &session_id,
     )
     .await?;

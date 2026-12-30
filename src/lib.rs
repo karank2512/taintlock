@@ -16,6 +16,7 @@ pub mod ipc;
 pub mod local_reader;
 pub mod lockfile;
 pub mod mcp;
+pub mod mcp_preview;
 pub mod pending;
 mod preflight;
 pub mod provenance;

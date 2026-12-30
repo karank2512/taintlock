@@ -1,7 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,10 +15,11 @@ use tokio::process::{Child, Command};
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::config::{Config, McpServerConfig, TaintSinkClass};
 use crate::error::{Result, TaintLockError};
-use crate::ipc::IpcClient;
+use crate::ipc::{IpcClient, IpcResponse};
 use crate::lockfile::{
-    canonical_json_string, hash_mcp_tools, sha256_hex, Lockfile, McpToolDefinition,
+    canonical_json_string, canonicalize_json_value, hash_mcp_tools, Lockfile, McpToolDefinition,
 };
+use crate::mcp_preview::mcp_payload_sha256;
 use crate::provenance::{
     classify_resource_read, classify_tool_read, new_ref, Classification, McpRead, SOURCE_READ_EVENT,
 };
@@ -29,6 +32,8 @@ pub const MCP_SECURITY_ERROR_PIN_DENIED: i64 = -32003;
 
 const INTERNAL_VERIFY_ID_PREFIX: &str = "__taintlock_verify_";
 const MAX_JSONRPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUEUED_CLIENT_LINES: usize = 1024;
+const MAX_QUEUED_CLIENT_BYTES: usize = 16 * 1024 * 1024;
 const CHILD_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -148,6 +153,20 @@ enum PendingCall {
     Other,
 }
 
+struct PendingApproval {
+    raw_id: Option<Value>,
+    tool_name: String,
+    sink_kind: SinkKind,
+    action_sha256: String,
+    outbound_line: String,
+    check: Pin<Box<dyn Future<Output = Result<IpcResponse>> + Send>>,
+}
+
+enum ClientMessageOutcome {
+    Done,
+    PendingApproval(PendingApproval),
+}
+
 /// JSON-RPC stdio proxy with canonical `tools/list` pinning. On detected rug pulls,
 /// attempt process-group termination. Shared taint tracking uses supervisor IPC
 /// when configured.
@@ -165,7 +184,7 @@ impl McpProxy {
     pub async fn run_with_streams<R, W>(
         config: &Config,
         options: McpProxyOptions,
-        mut client_in: R,
+        client_in: R,
         mut client_out: W,
     ) -> Result<()>
     where
@@ -222,76 +241,128 @@ impl McpProxy {
             .stdout
             .take()
             .ok_or_else(|| TaintLockError::Mcp("failed to capture child stdout".to_string()))?;
-        let mut child_out_reader = BufReader::new(child_stdout);
+        let child_out_reader = BufReader::new(child_stdout);
 
         let mut pending: HashMap<String, PendingCall> = HashMap::new();
         let mut pending_probes: HashSet<String> = HashSet::new();
         let mut probe_counter: u64 = 0;
 
-        let mut client_line = String::new();
-        let mut child_line = String::new();
+        let mut client_lines = client_in.lines();
+        let mut child_lines = child_out_reader.lines();
+        let mut queued_client_lines: VecDeque<String> = VecDeque::new();
+        let mut queued_client_bytes: usize = 0;
+        let mut pending_approval: Option<PendingApproval> = None;
         let mut client_eof = false;
         let mut eof_deadline: Option<tokio::time::Instant> = None;
 
         loop {
-            client_line.clear();
-            child_line.clear();
-
-            tokio::select! {
-                res = client_in.read_line(&mut client_line), if !client_eof => {
-                    let n = res.map_err(TaintLockError::io_no_path)?;
-                    if n == 0 {
-                        client_eof = true;
-                        // Drop ChildStdin to close the OS pipe write FD and deliver EOF to child.
-                        drop(child_stdin.take());
-                        eof_deadline = Some(tokio::time::Instant::now() + CLIENT_EOF_DRAIN_TIMEOUT);
-                        continue;
-                    }
-                    if client_line.len() > MAX_JSONRPC_LINE_BYTES {
-                        write_jsonrpc_error(
-                            &mut client_out,
-                            Value::Null,
-                            -32600,
-                            "taintlock: JSON-RPC message exceeded size limit",
-                            None,
-                        ).await?;
-                        continue;
-                    }
-                    let trimmed = client_line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Some(stdin) = child_stdin.as_mut() {
-                        if let Err(err) = handle_client_message(
-                            trimmed,
-                            &server_cfg,
-                            &options,
-                            &mut pending,
-                            stdin,
-                            &mut client_out,
-                        )
-                        .await {
+            while pending_approval.is_none() && !client_eof {
+                let Some(next_line) = queued_client_lines.pop_front() else {
+                    break;
+                };
+                queued_client_bytes = queued_client_bytes.saturating_sub(next_line.len());
+                if let Some(stdin) = child_stdin.as_mut() {
+                    match handle_client_message(
+                        &next_line,
+                        &server_cfg,
+                        &options,
+                        &mut pending,
+                        stdin,
+                        &mut client_out,
+                    )
+                    .await
+                    {
+                        Ok(ClientMessageOutcome::Done) => {}
+                        Ok(ClientMessageOutcome::PendingApproval(approval)) => {
+                            if let Some(cancel_idx) =
+                                find_matching_cancel(&queued_client_lines, approval.raw_id.as_ref())
+                            {
+                                if let Some(removed) = queued_client_lines.remove(cancel_idx) {
+                                    queued_client_bytes =
+                                        queued_client_bytes.saturating_sub(removed.len());
+                                }
+                                // Cancelled by a pipelined notifications/cancelled before opening
+                                // the supervisor IPC connection; never forward the call.
+                                drop(approval);
+                            } else {
+                                pending_approval = Some(approval);
+                            }
+                        }
+                        Err(err) => {
                             let _ = kill_child_process_group(&mut child, child_pid).await;
                             return Err(err);
                         }
                     }
                 }
+            }
 
-                _ = async {
-                    if let Some(deadline) = eof_deadline {
-                        tokio::time::sleep_until(deadline).await;
+            tokio::select! {
+                biased;
+
+                res = client_lines.next_line(), if !client_eof => {
+                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
+                    match maybe_line {
+                        None => {
+                            client_eof = true;
+                            // Drop any pending approval synchronously so its supervisor IPC UDS
+                            // stream closes immediately; a late terminal approval will then fail
+                            // the supervisor's caller check and never allow or clear taint.
+                            pending_approval = None;
+                            queued_client_lines.clear();
+                            queued_client_bytes = 0;
+                            // Drop ChildStdin to close the OS pipe write FD and deliver EOF to child.
+                            drop(child_stdin.take());
+                            eof_deadline = Some(tokio::time::Instant::now() + CLIENT_EOF_DRAIN_TIMEOUT);
+                            continue;
+                        }
+                        Some(line) => {
+                            if line.len() > MAX_JSONRPC_LINE_BYTES {
+                                write_jsonrpc_error(
+                                    &mut client_out,
+                                    Value::Null,
+                                    -32600,
+                                    "taintlock: JSON-RPC message exceeded size limit",
+                                    None,
+                                ).await?;
+                                continue;
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Some(active) = &pending_approval {
+                                if is_matching_cancel(trimmed, active.raw_id.as_ref()) {
+                                    // Drop the pending approval immediately, closing its supervisor
+                                    // IPC stream so a late answer on the terminal cannot approve or
+                                    // clear taint, and never forward the cancelled call.
+                                    pending_approval = None;
+                                    continue;
+                                }
+                                if queued_client_lines.len() >= MAX_QUEUED_CLIENT_LINES
+                                    || queued_client_bytes.saturating_add(trimmed.len())
+                                        > MAX_QUEUED_CLIENT_BYTES
+                                {
+                                    drop(pending_approval.take());
+                                    let _ = kill_child_process_group(&mut child, child_pid).await;
+                                    return Err(TaintLockError::Mcp(
+                                        "too many pipelined MCP client messages while approval prompt is open"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            queued_client_bytes += trimmed.len();
+                            queued_client_lines.push_back(trimmed.to_string());
+                        }
                     }
-                }, if eof_deadline.is_some() => {
-                    let _ = kill_child_process_group(&mut child, child_pid).await;
-                    break;
                 }
 
-                res = child_out_reader.read_line(&mut child_line) => {
-                    let n = res.map_err(TaintLockError::io_no_path)?;
-                    if n == 0 {
+                res = child_lines.next_line() => {
+                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
+                    let Some(child_line) = maybe_line else {
                         break;
-                    }
+                    };
                     if child_line.len() > MAX_JSONRPC_LINE_BYTES {
+                        drop(pending_approval.take());
                         let kill_ms = kill_child_process_group(&mut child, child_pid).await;
                         record_audit(
                             &options,
@@ -325,6 +396,7 @@ impl McpProxy {
                     match outcome {
                         Ok(()) => {}
                         Err(ChildViolation::RugPull { raw_id, trigger, expected, actual, message }) => {
+                            drop(pending_approval.take());
                             let kill_ms = kill_child_process_group(&mut child, child_pid).await;
                             record_audit(
                                 &options,
@@ -374,6 +446,7 @@ impl McpProxy {
                             });
                         }
                         Err(ChildViolation::PinDenied { raw_id, reason }) => {
+                            drop(pending_approval.take());
                             let kill_ms = kill_child_process_group(&mut child, child_pid).await;
                             record_audit(
                                 &options,
@@ -396,10 +469,49 @@ impl McpProxy {
                             return Err(TaintLockError::Mcp(reason));
                         }
                         Err(ChildViolation::Fatal(err)) => {
+                            drop(pending_approval.take());
                             let _ = kill_child_process_group(&mut child, child_pid).await;
                             return Err(err);
                         }
                     }
+                }
+
+                check_res = async {
+                    pending_approval
+                        .as_mut()
+                        .expect("guarded by pending_approval.is_some()")
+                        .check
+                        .as_mut()
+                        .await
+                }, if pending_approval.is_some() => {
+                    let approval = pending_approval
+                        .take()
+                        .expect("guarded by pending_approval.is_some()");
+                    if let Some(stdin) = child_stdin.as_mut() {
+                        if let Err(err) = finish_pending_approval(
+                            approval,
+                            check_res,
+                            &options,
+                            &mut pending,
+                            stdin,
+                            &mut client_out,
+                        )
+                        .await
+                        {
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(err);
+                        }
+                    }
+                }
+
+                _ = async {
+                    if let Some(deadline) = eof_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if eof_deadline.is_some() => {
+                    drop(pending_approval.take());
+                    let _ = kill_child_process_group(&mut child, child_pid).await;
+                    break;
                 }
             }
         }
@@ -441,7 +553,7 @@ async fn handle_client_message<W1, W2>(
     pending: &mut HashMap<String, PendingCall>,
     child_stdin: &mut W1,
     client_out: &mut W2,
-) -> Result<()>
+) -> Result<ClientMessageOutcome>
 where
     W1: AsyncWrite + Unpin,
     W2: AsyncWrite + Unpin,
@@ -457,7 +569,7 @@ where
                 None,
             )
             .await?;
-            return Ok(());
+            return Ok(ClientMessageOutcome::Done);
         }
     };
 
@@ -477,7 +589,7 @@ where
                 None,
             )
             .await?;
-            return Ok(());
+            return Ok(ClientMessageOutcome::Done);
         }
     }
 
@@ -507,7 +619,7 @@ where
                     )
                     .await?;
                 }
-                return Ok(());
+                return Ok(ClientMessageOutcome::Done);
             }
 
             let sink_class = server_cfg
@@ -515,16 +627,56 @@ where
                 .get(&tool_name)
                 .map_or(server_cfg.default_sink, |policy| policy.sink);
 
+            let mut line_to_forward: Option<String> = None;
             if matches!(
                 sink_class,
                 TaintSinkClass::ExternalWrite | TaintSinkClass::Exec
             ) {
-                let args_val = msg
-                    .get("params")
-                    .and_then(|p| p.get("arguments"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let args_canonical = canonical_json_string(&args_val).unwrap_or_default();
+                let params_obj = msg.get("params").and_then(Value::as_object);
+                let mut forwarded_params = serde_json::Map::new();
+                forwarded_params.insert("name".to_string(), Value::String(tool_name.clone()));
+                let mut extra_params = serde_json::Map::new();
+                let mut has_arguments_key = false;
+                let mut args_val = Value::Null;
+                if let Some(obj) = params_obj {
+                    for (k, v) in obj {
+                        if k == "name" {
+                            continue;
+                        } else if k == "arguments" {
+                            has_arguments_key = true;
+                            args_val = canonicalize_json_value(v);
+                        } else {
+                            let canonical_v = canonicalize_json_value(v);
+                            extra_params.insert(k.clone(), canonical_v.clone());
+                            forwarded_params.insert(k.clone(), canonical_v);
+                        }
+                    }
+                }
+                if has_arguments_key {
+                    forwarded_params.insert("arguments".to_string(), args_val.clone());
+                }
+
+                let mut forwarded_msg = serde_json::Map::new();
+                forwarded_msg.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+                if let Some(id) = &raw_id {
+                    forwarded_msg.insert("id".to_string(), canonicalize_json_value(id));
+                }
+                forwarded_msg.insert(
+                    "method".to_string(),
+                    Value::String("tools/call".to_string()),
+                );
+                forwarded_msg.insert("params".to_string(), Value::Object(forwarded_params));
+
+                let outbound_line = canonical_json_string(&Value::Object(forwarded_msg))?;
+                let args_canonical = canonical_json_string(&args_val)?;
+                let extra_canonical = if extra_params.is_empty() {
+                    None
+                } else {
+                    Some(canonical_json_string(&Value::Object(extra_params))?)
+                };
+                let payload_digest =
+                    mcp_payload_sha256(&args_canonical, extra_canonical.as_deref());
+
                 let sink_kind = match sink_class {
                     TaintSinkClass::ExternalWrite => SinkKind::McpExternalWrite,
                     TaintSinkClass::Exec => SinkKind::McpExec,
@@ -537,68 +689,33 @@ where
                     method: tool_name.clone(),
                     path: format!("mcp://{}/{}", options.server_name, tool_name),
                     summary: format!("MCP {} tool '{}'", options.server_name, tool_name),
-                    payload_sha256: Some(sha256_hex(args_canonical.as_bytes())),
+                    payload_sha256: Some(payload_digest),
                 };
 
                 if let Some(ipc) = &options.ipc_client {
                     let action_sha256 = action.action_sha256();
-                    let check = ipc.check_sink(action).await;
-                    // Any answer means the supervisor evaluated the sink and wrote the verdict
-                    // to its own record. It is not repeated here because it is not known here.
-                    let evaluated = matches!(&check, Ok(r) if r.action_sha256.is_some());
-                    let denied_reason = match check {
-                        Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => None,
-                        Ok(resp) => Some(resp.reason.unwrap_or_else(|| {
-                            "MCP sink denied by supervisor taint policy".to_string()
-                        })),
-                        Err(err) => Some(format!(
-                            "supervisor IPC unreachable while checking MCP sink (fail closed): {}",
-                            err
-                        )),
-                    };
-
-                    if let Some(reason) = denied_reason {
-                        record_audit(
-                            options,
-                            "mcp_sink_denied",
-                            OwaspTag::Asi01,
-                            AuditDecision::Deny,
-                            json!({
-                                "server": options.server_name,
-                                "tool": tool_name,
-                                "reason": reason,
-                                "sink_kind": sink_kind,
-                                "action_sha256": action_sha256,
-                                "pre_human_verdict": null,
-                                "policy_rule": null,
-                                "taint_state_seq": null,
-                                "evaluation_record": if evaluated {
-                                    "supervisor"
-                                } else {
-                                    "unavailable"
-                                }
-                            }),
-                        )?;
-                        if let Some(id) = raw_id {
-                            write_jsonrpc_error(
-                                client_out,
-                                id,
-                                MCP_SECURITY_ERROR_TAINT_DENIED,
-                                &format!("taintlock security error (ASI01): {}", reason),
-                                Some(json!({"owasp": "ASI01", "server": options.server_name, "tool": tool_name})),
-                            )
-                            .await?;
-                        }
-                        return Ok(());
-                    }
+                    let ipc = ipc.clone();
+                    let check = Box::pin(async move {
+                        ipc.check_mcp_sink(action, args_canonical, extra_canonical)
+                            .await
+                    });
+                    return Ok(ClientMessageOutcome::PendingApproval(PendingApproval {
+                        raw_id,
+                        tool_name,
+                        sink_kind,
+                        action_sha256,
+                        outbound_line,
+                        check,
+                    }));
                 }
+                line_to_forward = Some(outbound_line);
             }
 
             if let Some(id) = raw_id {
                 let key = id_map_key(&id);
                 pending.insert(key, PendingCall::ToolsCall { tool_name });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, line_to_forward.as_deref().unwrap_or(raw_line)).await?;
         }
         Some("resources/read") => {
             if let Some(id) = raw_id {
@@ -615,7 +732,128 @@ where
         }
     }
 
-    Ok(())
+    Ok(ClientMessageOutcome::Done)
+}
+
+async fn finish_pending_approval<W1, W2>(
+    approval: PendingApproval,
+    check: Result<IpcResponse>,
+    options: &McpProxyOptions,
+    pending: &mut HashMap<String, PendingCall>,
+    child_stdin: &mut W1,
+    client_out: &mut W2,
+) -> Result<()>
+where
+    W1: AsyncWrite + Unpin,
+    W2: AsyncWrite + Unpin,
+{
+    let PendingApproval {
+        raw_id,
+        tool_name,
+        sink_kind,
+        action_sha256,
+        outbound_line,
+        ..
+    } = approval;
+
+    // Any answer means the supervisor evaluated the sink and wrote the verdict
+    // to its own record. It is not repeated here because it is not known here.
+    let evaluated = matches!(&check, Ok(r) if r.action_sha256.is_some());
+    let denied_reason = match check {
+        Ok(resp)
+            if resp.status == 200
+                && resp.allowed == Some(true)
+                && resp.action_sha256.as_deref() == Some(action_sha256.as_str()) =>
+        {
+            None
+        }
+        Ok(resp) if resp.status == 200 && resp.allowed == Some(true) => Some(
+            "supervisor approval digest did not match forwarded MCP call (fail closed)".to_string(),
+        ),
+        Ok(resp) => Some(
+            resp.reason
+                .unwrap_or_else(|| "MCP sink denied by supervisor taint policy".to_string()),
+        ),
+        Err(err) => Some(format!(
+            "supervisor IPC unreachable while checking MCP sink (fail closed): {}",
+            err
+        )),
+    };
+
+    if let Some(reason) = denied_reason {
+        record_audit(
+            options,
+            "mcp_sink_denied",
+            OwaspTag::Asi01,
+            AuditDecision::Deny,
+            json!({
+                "server": options.server_name,
+                "tool": tool_name,
+                "reason": reason,
+                "sink_kind": sink_kind,
+                "action_sha256": action_sha256,
+                "pre_human_verdict": null,
+                "policy_rule": null,
+                "taint_state_seq": null,
+                "evaluation_record": if evaluated {
+                    "supervisor"
+                } else {
+                    "unavailable"
+                }
+            }),
+        )?;
+        if let Some(id) = raw_id {
+            write_jsonrpc_error(
+                client_out,
+                id,
+                MCP_SECURITY_ERROR_TAINT_DENIED,
+                &format!("taintlock security error (ASI01): {}", reason),
+                Some(json!({"owasp": "ASI01", "server": options.server_name, "tool": tool_name})),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(id) = raw_id {
+        let key = id_map_key(&id);
+        pending.insert(key, PendingCall::ToolsCall { tool_name });
+    }
+    write_raw_line(child_stdin, &outbound_line).await
+}
+
+fn matching_cancel_request_id(raw_line: &str) -> Option<String> {
+    let msg: Value = serde_json::from_str(raw_line).ok()?;
+    let obj = msg.as_object()?;
+    if obj.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+        return None;
+    }
+    if obj.contains_key("id") {
+        return None;
+    }
+    let req_id = obj.get("params")?.as_object()?.get("requestId")?;
+    if req_id.is_null() {
+        return None;
+    }
+    Some(id_map_key(req_id))
+}
+
+fn is_matching_cancel(raw_line: &str, pending_raw_id: Option<&Value>) -> bool {
+    let Some(pending_id) = pending_raw_id else {
+        return false;
+    };
+    matching_cancel_request_id(raw_line).as_deref() == Some(id_map_key(pending_id).as_str())
+}
+
+fn find_matching_cancel(
+    queued: &VecDeque<String>,
+    pending_raw_id: Option<&Value>,
+) -> Option<usize> {
+    let pending_id = pending_raw_id?;
+    let target_key = id_map_key(pending_id);
+    queued
+        .iter()
+        .position(|line| matching_cancel_request_id(line).as_deref() == Some(target_key.as_str()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1094,4 +1332,53 @@ fn record_audit(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_cancel_checks_method_notification_and_id_type() {
+        let cancel_int =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#;
+        let cancel_str =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"3"}}"#;
+        let with_id = r#"{"jsonrpc":"2.0","id":1,"method":"notifications/cancelled","params":{"requestId":3}}"#;
+        let null_req =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":null}}"#;
+        let other_method =
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"requestId":3}}"#;
+
+        assert!(is_matching_cancel(cancel_int, Some(&json!(3))));
+        assert!(!is_matching_cancel(cancel_int, Some(&json!("3"))));
+        assert!(is_matching_cancel(cancel_str, Some(&json!("3"))));
+        assert!(!is_matching_cancel(cancel_str, Some(&json!(3))));
+        assert!(!is_matching_cancel(cancel_int, None));
+        assert!(!is_matching_cancel(with_id, Some(&json!(3))));
+        assert!(!is_matching_cancel(null_req, Some(&json!(null))));
+        assert!(!is_matching_cancel(other_method, Some(&json!(3))));
+    }
+
+    #[test]
+    fn find_matching_cancel_locates_first_queued_match() {
+        let mut q = VecDeque::new();
+        q.push_back(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fetch_issue"}}"#
+                .to_string(),
+        );
+        q.push_back(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"w-5"}}"#
+                .to_string(),
+        );
+        q.push_back(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#
+                .to_string(),
+        );
+
+        assert_eq!(find_matching_cancel(&q, Some(&json!("w-5"))), Some(1));
+        assert_eq!(find_matching_cancel(&q, Some(&json!(7))), Some(2));
+        assert_eq!(find_matching_cancel(&q, Some(&json!(5))), None);
+        assert_eq!(find_matching_cancel(&q, None), None);
+    }
 }
