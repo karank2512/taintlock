@@ -5,6 +5,9 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
+Documentation only: the README now says up front that the MCP proxy blocks writes only inside
+`taintlock run`, lists two related limits, adds the one-line install and a short summary.
+
 Documentation only: recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with
 `gpt-6.2-sol`, Linux, mock tracker, no injected instructions). See the README for its limits.
 
