@@ -179,6 +179,7 @@ impl Session {
                 audit: Some(Arc::clone(&self.audit)),
                 pin_gate: Arc::new(AutoPinFirstRunGate),
                 scrubber: None,
+                allow_unsupervised_no_protection: false,
             },
             BufReader::new(input.as_bytes()),
             &mut output,

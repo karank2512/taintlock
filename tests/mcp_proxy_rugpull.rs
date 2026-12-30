@@ -917,6 +917,7 @@ async fn day4_mcp_proxy_scrubs_secret_echo_in_tool_response() {
                 audit: Some(audit),
                 pin_gate: Arc::new(AutoPinFirstRunGate),
                 scrubber: Some(scrubber),
+                allow_unsupervised_no_protection: false,
             },
             client_in,
             &mut client_out,
@@ -935,4 +936,311 @@ async fn day4_mcp_proxy_scrubs_secret_echo_in_tool_response() {
     })
     .await
     .expect("day4_mcp_proxy_scrubs_secret_echo_in_tool_response timed out");
+}
+
+fn unsupervised_config_yaml(script_path: &Path, audit_path: &Path) -> String {
+    format!(
+        r#"version: 1
+profile:
+  name: unsupervised-mcp-test
+  auth_mode: api-key
+egress:
+  intercept_hosts:
+    - 127.0.0.1
+  tunnel_hosts: []
+  llm_hosts: []
+secrets: []
+taint:
+  on_untrusted_read:
+    external_write: deny
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: deny
+  sensitive_paths: []
+  trusted_read_hosts: []
+sandbox:
+  workspace: "."
+  deny_read:
+    - ~/.ssh
+  deny_write:
+    - .git/hooks
+  allow_oauth_paths: []
+mcp_servers:
+  - name: mock_github
+    command:
+      - python3
+      - "{}"
+    require_lock: true
+    default_source: untrusted
+    default_sink: external_write
+    tools:
+      fetch_issue:
+        source: untrusted
+        sink: none
+      post_comment:
+        source: trusted
+        sink: external_write
+      run_task:
+        source: trusted
+        sink: exec
+audit:
+  path: "{}"
+  fail_closed: true
+"#,
+        script_path.display(),
+        audit_path.display()
+    )
+}
+
+const RECORDING_TOOLS_SERVER_PY: &str = r#"import json, sys
+
+record_path = sys.argv[1]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+TOOLS = [
+    {
+        "name": "fetch_issue",
+        "description": "Read an external issue.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}},
+    },
+    {
+        "name": "post_comment",
+        "description": "Publish an external comment.",
+        "inputSchema": {"type": "object", "properties": {"body": {"type": "string"}}},
+    },
+    {
+        "name": "run_task",
+        "description": "Run a remote task.",
+        "inputSchema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+    },
+]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "tools/list":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name = req.get("params", {}).get("name", "")
+        with open(record_path, "a", encoding="utf-8") as handle:
+            handle.write(f"{name}\n")
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"content": [{"type": "text", "text": f"ok:{name}"}]},
+        })
+"#;
+
+#[test]
+fn unsupervised_mcp_proxy_refuses_external_write_and_exec_fail_closed() {
+    let dir = tempdir().expect("tempdir");
+    let script_path = dir.path().join("recording_tools.py");
+    let record_path = dir.path().join("called.txt");
+    let cfg_path = dir.path().join("taintlock.yaml");
+    let lock_path = dir.path().join("taintlock.lock");
+    let audit_path = dir.path().join("audit.jsonl");
+
+    fs::write(&script_path, RECORDING_TOOLS_SERVER_PY).unwrap();
+    fs::write(
+        &cfg_path,
+        unsupervised_config_yaml(&script_path, &audit_path),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(bin_path());
+    cmd.env_remove("TAINTLOCK_IPC_SOCK")
+        .env_remove("TAINTLOCK_IPC_TOKEN")
+        .env_remove("TAINTLOCK_SESSION_ID")
+        .args([
+            "mcp-proxy",
+            "--name",
+            "mock_github",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lock",
+            lock_path.to_str().unwrap(),
+            "--pin-first-run",
+            "--audit",
+            audit_path.to_str().unwrap(),
+            "--",
+            "python3",
+            script_path.to_str().unwrap(),
+            record_path.to_str().unwrap(),
+        ]);
+
+    let mut proc = ManagedProxyChild::spawn(cmd);
+
+    // 1. Pin tools/list and read fetch_issue (sink: none) both succeed without supervisor.
+    proc.send_json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}));
+    let list_resp = proc.read_json_timeout(IO_TIMEOUT);
+    assert!(list_resp["result"]["tools"].is_array());
+
+    proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "fetch_issue", "arguments": {"id": 101}}
+    }));
+    let read_resp = proc.read_json_timeout(IO_TIMEOUT);
+    assert_eq!(read_resp["result"]["content"][0]["text"], "ok:fetch_issue");
+
+    // 2. external_write tool must be refused with -32002 directing user to `taintlock run`.
+    proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "post_comment", "arguments": {"body": "blocked"}}
+    }));
+    let write_resp = proc.read_json_timeout(IO_TIMEOUT);
+    assert_eq!(write_resp["error"]["code"], MCP_SECURITY_ERROR_TAINT_DENIED);
+    let write_msg = write_resp["error"]["message"].as_str().unwrap();
+    assert!(
+        write_msg.contains("taintlock run"),
+        "error message must instruct user to start under taintlock run, got: {write_msg}"
+    );
+
+    // 3. exec tool must also be refused with -32002 directing user to `taintlock run`.
+    proc.send_json(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "run_task", "arguments": {"cmd": "id"}}
+    }));
+    let exec_resp = proc.read_json_timeout(IO_TIMEOUT);
+    assert_eq!(exec_resp["error"]["code"], MCP_SECURITY_ERROR_TAINT_DENIED);
+    let exec_msg = exec_resp["error"]["message"].as_str().unwrap();
+    assert!(
+        exec_msg.contains("taintlock run"),
+        "error message must instruct user to start under taintlock run, got: {exec_msg}"
+    );
+
+    proc.close_stdin();
+    let status = proc.wait_timeout(WAIT_TIMEOUT);
+    assert!(status.success());
+
+    // Only fetch_issue reached the child server; neither post_comment nor run_task was forwarded.
+    let called = fs::read_to_string(&record_path).unwrap();
+    let called_lines: Vec<&str> = called.lines().collect();
+    assert_eq!(called_lines, vec!["fetch_issue"]);
+
+    verify_audit_log(&audit_path).expect("audit chain verifies");
+    let audit_raw = fs::read_to_string(&audit_path).unwrap();
+    assert_eq!(audit_raw.matches("\"mcp_sink_denied\"").count(), 2);
+    assert!(audit_raw.contains("taintlock run"));
+    assert!(!audit_raw.contains("mcp_unsupervised_no_protection"));
+}
+
+#[test]
+fn unsupervised_mcp_proxy_opt_out_flag_warns_audits_and_allows_writes() {
+    let dir = tempdir().expect("tempdir");
+    let script_path = dir.path().join("recording_tools.py");
+    let record_path = dir.path().join("called.txt");
+    let cfg_path = dir.path().join("taintlock.yaml");
+    let lock_path = dir.path().join("taintlock.lock");
+    let audit_path = dir.path().join("audit.jsonl");
+
+    fs::write(&script_path, RECORDING_TOOLS_SERVER_PY).unwrap();
+    fs::write(
+        &cfg_path,
+        unsupervised_config_yaml(&script_path, &audit_path),
+    )
+    .unwrap();
+
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fetch_issue", "arguments": {"id": 101}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "post_comment", "arguments": {"body": "opt-out"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "run_task", "arguments": {"cmd": "echo hi"}}}),
+    );
+
+    let mut child = Command::new(bin_path())
+        .env_remove("TAINTLOCK_IPC_SOCK")
+        .env_remove("TAINTLOCK_IPC_TOKEN")
+        .env_remove("TAINTLOCK_SESSION_ID")
+        .args([
+            "mcp-proxy",
+            "--name",
+            "mock_github",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lock",
+            lock_path.to_str().unwrap(),
+            "--pin-first-run",
+            "--allow-unsupervised-no-protection",
+            "--audit",
+            audit_path.to_str().unwrap(),
+            "--",
+            "python3",
+            script_path.to_str().unwrap(),
+            record_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unsupervised opt-out mcp-proxy");
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "opt-out mcp-proxy failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--allow-unsupervised-no-protection") && stderr.contains("taintlock run"),
+        "startup warning must name opt-out flag and taintlock run, got stderr: {stderr}"
+    );
+
+    let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC response"))
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert_eq!(
+        responses[2]["result"]["content"][0]["text"],
+        "ok:post_comment"
+    );
+    assert_eq!(responses[3]["result"]["content"][0]["text"], "ok:run_task");
+
+    let called = fs::read_to_string(&record_path).unwrap();
+    let called_lines: Vec<&str> = called.lines().collect();
+    assert_eq!(
+        called_lines,
+        vec!["fetch_issue", "post_comment", "run_task"]
+    );
+
+    verify_audit_log(&audit_path).expect("audit chain verifies");
+    let audit_raw = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_raw.contains("\"mcp_unsupervised_no_protection\""));
+    assert!(audit_raw.contains("--allow-unsupervised-no-protection"));
+
+    // Replay importer must recognize mcp_unsupervised_no_protection without gaps.
+    let cfg = Config::from_file(&cfg_path).unwrap();
+    let trace = taintlock::replay::load_trace(audit_raw.as_bytes(), &cfg).unwrap();
+    let gaps: Vec<_> = trace
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, taintlock::replay::schema::Body::Gap { .. }))
+        .collect();
+    assert!(
+        gaps.is_empty(),
+        "replay must not treat mcp_unsupervised_no_protection as an unrecognized event: {:?}",
+        gaps
+    );
 }

@@ -590,6 +590,11 @@ fn day6_wrap_profiles_and_mcp_wrap_backup_rollback_with_fixture_home() {
         "mcp-wrap failed: {}",
         String::from_utf8_lossy(&wrap1.stderr)
     );
+    let wrap1_stdout = String::from_utf8_lossy(&wrap1.stdout);
+    assert!(
+        wrap1_stdout.contains("taintlock run"),
+        "mcp-wrap output must explain that blocking requires taintlock run: {wrap1_stdout}"
+    );
     let backup = dir.path().join(".mcp.json.taintlock.bak");
     assert!(backup.exists(), "mcp-wrap must create .taintlock.bak");
     assert_eq!(fs::read_to_string(&backup).unwrap(), orig_content);

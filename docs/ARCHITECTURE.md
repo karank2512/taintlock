@@ -172,7 +172,11 @@ then attempts an `ASI04` audit record and a JSON-RPC error (`-32001`). A pin sho
 description did not change. It does not show that the server is honest.
 
 **Sessions.** Inside `taintlock run`, the proxy reports reads and checks sinks with the
-supervisor. Started on its own, it still pins and logs, but nothing is marked or gated.
+supervisor. Started on its own without a supervisor, it still pins tool schemas and logs reads,
+and refuses `external_write` and `exec` tools with JSON-RPC error `-32002`, telling the caller to
+start the client under `taintlock run` (recorded as `mcp_sink_denied`). Passing
+`--allow-unsupervised-no-protection` disables this refusal for unsupervised runs, prints a startup
+warning on standard error, and records `mcp_unsupervised_no_protection` in the audit log.
 
 **Resource rules.** By default a read is classified by its tool, then by the server's
 `default_source`. `resource_rules` classify by origin instead, so one tool can return both

@@ -187,7 +187,9 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
    `taintlock mcp-wrap --file .mcp.json --config taintlock.yaml --lock taintlock.lock`. Entries
    that have only a URL are skipped. The first run asks you to pin the server's tools.
 6. Start the command with `taintlock run`. A wrapped server used outside `run` still pins and
-   logs, but no session exists, so nothing is marked or gated.
+   logs reads, and refuses `external_write` and `exec` tools (`-32002`) telling you to start the
+   client under `taintlock run` (pass `--allow-unsupervised-no-protection` only if you want no
+   write protection).
 
 Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.

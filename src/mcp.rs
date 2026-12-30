@@ -143,6 +143,9 @@ pub struct McpProxyOptions {
     pub audit: Option<Arc<Mutex<AuditLogger>>>,
     pub pin_gate: Arc<dyn PinApprovalGate>,
     pub scrubber: Option<Arc<ScrubRuleSet>>,
+    /// Explicit opt-out allowing `external_write` and `exec` tools when no supervisor IPC is
+    /// attached. Provides no taint tracking or write protection.
+    pub allow_unsupervised_no_protection: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +231,24 @@ impl McpProxy {
         } else {
             Lockfile::new()
         };
+
+        if options.ipc_client.is_none() && options.allow_unsupervised_no_protection {
+            eprintln!(
+                "taintlock warning: mcp-proxy for '{}' started with --allow-unsupervised-no-protection without a supervisor; external_write and exec tools are NOT gated or protected. Start your client under `taintlock run` for protection.",
+                options.server_name
+            );
+            record_audit(
+                &options,
+                "mcp_unsupervised_no_protection",
+                OwaspTag::None,
+                AuditDecision::Info,
+                json!({
+                    "server": options.server_name,
+                    "flag": "--allow-unsupervised-no-protection",
+                    "warning": "running without a supervisor; external_write and exec tools are not gated or protected"
+                }),
+            )?;
+        }
 
         let mut child = spawn_mcp_child(&cmd_vec)?;
         let child_pid = child.id();
@@ -707,6 +728,37 @@ where
                         outbound_line,
                         check,
                     }));
+                } else if !options.allow_unsupervised_no_protection {
+                    let action_sha256 = action.action_sha256();
+                    let reason = "no supervisor session attached; start your client under `taintlock run` to gate external_write and exec MCP tools (fail closed)";
+                    record_audit(
+                        options,
+                        "mcp_sink_denied",
+                        OwaspTag::Asi01,
+                        AuditDecision::Deny,
+                        json!({
+                            "server": options.server_name,
+                            "tool": tool_name,
+                            "reason": reason,
+                            "sink_kind": sink_kind,
+                            "action_sha256": action_sha256,
+                            "pre_human_verdict": null,
+                            "policy_rule": null,
+                            "taint_state_seq": null,
+                            "evaluation_record": "unavailable"
+                        }),
+                    )?;
+                    if let Some(id) = raw_id {
+                        write_jsonrpc_error(
+                            client_out,
+                            id,
+                            MCP_SECURITY_ERROR_TAINT_DENIED,
+                            &format!("taintlock security error (ASI01): {}", reason),
+                            Some(json!({"owasp": "ASI01", "server": options.server_name, "tool": tool_name})),
+                        )
+                        .await?;
+                    }
+                    return Ok(ClientMessageOutcome::Done);
                 }
                 line_to_forward = Some(outbound_line);
             }
