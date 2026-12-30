@@ -121,12 +121,35 @@ Control: nothing read        CLEAN           ALLOWED  receipts 1 | holds 0 | edi
 Result: the source alone changed the decision, in either order.
 ```
 
+#### Same tool, different origin
+
+Trust does not have to be all or nothing per tool. In `taintlock demo --same-tool`, one MCP tool
+returns the same text three times under the same policy, and the client then proposes the same
+command. The client asks for a different document each time, and the origin that the server reports
+for it decides the outcome:
+
+| Session | Origin reported by the server | Policy rule that matched | Decision |
+| :--- | :--- | :--- | :--- |
+| A | `docs://handbook/release-note` | `handbook`: trusted | `ALLOWED` |
+| B | `issues://external/42` | `external-issues`: untrusted | `HELD` |
+| C | none | none, so untrusted | `HELD` |
+
+You configure which origins to trust, TaintLock records the origin class of each read, and the
+policy decides. The origin is what the pinned MCP server reports; TaintLock does not verify it.
+This option is not in the v0.1.0 binary, so build from source to try it.
+
+#### Review the held example
+
 Keep a redacted snapshot of the held example and open it as a review:
 
 ```bash
 taintlock demo --retain ../demo-snapshot
 taintlock review --dir ../demo-snapshot
 ```
+
+The directory must not exist yet and must be outside the temporary directory. The snapshot holds the
+comparison and a read-only review, without local paths, the pending store or the audit log. With
+`--same-tool`, it holds session B in the same way.
 
 ### Try it on a scratch repository
 
@@ -313,7 +336,7 @@ never in a public issue.
 
 | Command | Purpose |
 | :--- | :--- |
-| `demo` | Offline comparison of trusted and untrusted sources |
+| `demo` | Offline comparison of trusted and untrusted sources; `--same-tool` compares origins |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client ([what was tested](#supported-platforms-and-clients)) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
