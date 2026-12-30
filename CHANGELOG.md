@@ -21,7 +21,8 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 * `taintlock demo --same-tool`: an offline comparison in which one MCP tool returns the same text
   from a trusted origin, from an untrusted origin and with no origin reported. The policy and the
-  proposed command are the same in every session. Plain `taintlock demo` is unchanged.
+  proposed command are the same in every session. `--retain` keeps a redacted, read-only snapshot of
+  the held session. Plain `taintlock demo` is unchanged.
 * `taintlock mcp-proxy --allow-unsupervised-no-protection`: explicit opt-out for running
   `external_write` and `exec` MCP tools without a supervisor session (no write protection). Prints
   a startup warning to standard error and records `mcp_unsupervised_no_protection` in the audit

@@ -111,7 +111,8 @@ Result: the source alone changed the decision, in either order.
 
 Trust does not have to be all or nothing per tool. In `taintlock demo --same-tool`, one MCP tool
 returns the same text three times under the same policy, and the client then proposes the same
-command. Only the origin that the server reports is different:
+command. The client asks for a different document each time, and the origin that the server reports
+for it decides the outcome:
 
 | Session | Origin reported by the server | Policy rule that matched | Decision |
 | :--- | :--- | :--- | :--- |
@@ -131,6 +132,10 @@ Keep a redacted snapshot of the held example and open it as a review:
 taintlock demo --retain ../demo-snapshot
 taintlock review --dir ../demo-snapshot
 ```
+
+The directory must not exist yet and must be outside the temporary directory. The snapshot holds the
+comparison and a read-only review, without local paths, the pending store or the audit log. With
+`--same-tool`, it holds session B in the same way.
 
 ### Try it on a scratch repository
 

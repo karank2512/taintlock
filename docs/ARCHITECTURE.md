@@ -654,7 +654,8 @@ taintlock review --dir ../retained-run --handoff            # redacted summary f
 * `--json` and `--handoff --json` carry `"review_schema_version": 1`.
 
 `taintlock demo --retain <DIR>` writes a redacted, read-only snapshot that `review --dir` opens.
-It has no pending store or audit log, so nothing in it can be verified or approved.
+It has no pending store or audit log, so nothing in it can be verified or approved. With
+`--same-tool`, the snapshot shows the session that read from the untrusted origin.
 `--retain-private-store <DIR>` keeps the live records instead. They contain local absolute paths
 and are not for sharing.
 
