@@ -1,16 +1,31 @@
 # TaintLock
 
-**Same text. Why did only one update go through?**
+**A local guardrail for AI coding agents: once a session has read untrusted text, its outbound
+writes are held or blocked by your policy.**
+
+Your agent reads a stranger's issue, then tries to post, push or call out. TaintLock runs the
+agent under a local supervisor, records which sources the session observed, and applies your
+policy to what it does next. It does not detect prompt injection or judge the text. It goes by
+where the text came from.
+
+[Install](#quickstart) · [Demo](#run-the-demo) · [How it decides](#how-it-decides) ·
+[Limits](#limits-to-know-before-you-rely-on-it) · [Threat model](THREAT_MODEL.md)
+
+## Same text. Why did only one update go through?
 
 ![Silent 18-second offline simulation of the TaintLock command line. Two runs use the same text, edit and command. After a trusted source the command is allowed; after an untrusted source it is held for review. Both edits are kept.](docs/assets/demo.gif)
 
 *Offline simulation with fictional data and no LLM, rendered from genuine `taintlock demo`
 CLI output (timing, wrapping and colour edited).*
 
-Because only one of the two runs read it from a trusted source. A coding agent that has just
-read a stranger's issue should not post, push or call out as freely as one that has read your
-own notes. TaintLock runs a command under a local supervisor, records which sources it
-observed, and applies your policy when the same session tries to act outside your machine.
+Because only one of the two runs read it from a trusted source. An agent that has just read a
+stranger's issue should not act outside your machine as freely as one that has read your own
+notes.
+
+> **The block applies inside `taintlock run`.** Start your agent under `run` so that the MCP
+> proxy, HTTP proxy, hooks and shims can reach the supervisor. `taintlock mcp-wrap` or
+> `mcp-proxy` on their own pin tool schemas and log calls, but **do not block a write after an
+> untrusted read**.
 
 > **Experimental scope**
 >
@@ -24,6 +39,18 @@ observed, and applies your policy when the same session tries to act outside you
 >   before you try it on a real project.
 
 ## Quickstart
+
+### Install the preview binary
+
+For Linux x86_64 (glibc 2.39 or newer, such as Ubuntu 24.04) and macOS on Apple silicon. The
+binaries are **unsigned**; the SHA-256 check finds a corrupted download, not a malicious publisher.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/karank2512/taintlock/v0.1.0/install.sh
+sh install.sh --version v0.1.0      # installs to ~/.local/bin and runs the offline demo
+```
+
+On older distributions, such as Ubuntu 22.04 or Debian 12, build from source.
 
 ### Build from source
 
@@ -46,8 +73,8 @@ taintlock demo
 
 ### Or build a Linux x86_64 preview bundle
 
-The bundle is **unsigned**. You can download it from the [v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0), or build it
-from a clean checkout, then install it for your user without root:
+The same bundle as on the [v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0),
+built from a clean checkout and installed for your user without root:
 
 ```bash
 scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
@@ -95,7 +122,9 @@ read, review it, decide, then remove everything.
 
 ### 1. Observe sources
 
-TaintLock classifies only the reads that pass through it:
+TaintLock classifies only the reads that pass through it. The `mcp_*` channels mark a session
+only when the proxy runs inside `taintlock run` and inherits its environment. A client that starts
+MCP servers with a filtered environment leaves the proxy on its own, and nothing is gated.
 
 | Channel | Observed when | Default class |
 | :--- | :--- | :--- |
@@ -198,6 +227,11 @@ that is unknown, and the report says so. The Python
 ## Limits to know before you rely on it
 
 * **It is not a complete sandbox.** For hostile code, use a microVM or a hardened container.
+* **The MCP proxy alone blocks nothing.** Outside `taintlock run` there is no session to mark, so
+  a publish after an untrusted read goes through. See
+  [MCP proxy](docs/ARCHITECTURE.md#mcp-proxy-pinning-and-resource-rules).
+* **The schema pin is checked on `tools/list`.** A client that calls a tool without listing first
+  gets no pin check. The taint rule still applies inside `run`.
 * **Shims are optional and can be bypassed.** This is about commands that reach a shell. Without
   `--enable-shims`, `git push` is not gated there. With them, `/usr/bin/git push` still skips the
   check, and only the network and filesystem confinement applies. With `shell_network_write: deny`
@@ -211,7 +245,9 @@ that is unknown, and the report says so. The Python
   offline with one build and a scripted model, not in a live session. Web tools are not shells:
   `WebFetch` and `WebSearch` are marked as reads and not refused.
 * **Only outbound writes are gated.** A `GET` can carry data in its URL to an allowlisted host,
-  and `tunnel_hosts` traffic is opaque. Keep both lists short.
+  and `tunnel_hosts` traffic is opaque. Hosts in `llm_hosts` are exempt from the write rule, and
+  matched without a port, so `127.0.0.1` there opens every local HTTP service. Keep these lists
+  short.
 * **Linux grants the whole workspace.** Landlock does not carve out `.env`, `.git/hooks`,
   `taintlock.yaml` or the audit log inside it, whatever `deny_read` and `deny_write` say. On
   macOS, generated Seatbelt rules target them. TCP limits need Linux 6.7+; UDP is not blocked.
@@ -236,7 +272,7 @@ never in a public issue.
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client (unverified live) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
-| `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking |
+| `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; blocks writes only inside `run` |
 | `read-file` | Read one workspace file and record that it was supplied |
 | `pending`, `review` | Decide simulated holds; read-only review and handoff |
 | `replay` | Experimental offline policy comparison |
