@@ -1581,3 +1581,69 @@ async fn tool_content_that_is_a_list_of_objects_or_absent_keeps_its_origin() {
         assert!(allowed, "{content:?}");
     }
 }
+
+// --- spelling of an origin ------------------------------------------------------------------
+
+const DRAFT_RULES: &str = r#"
+    resource_rules:
+      - id: handbook
+        origin: "fixture://handbook/"
+        source: trusted
+        tools: [read_document]
+      - id: drafts
+        origin: "fixture://handbook/drafts(old)/"
+        source: untrusted
+        tools: [read_document]"#;
+
+/// Class, origin status, policy entry and whether a push is still allowed.
+async fn read_from_origin(origin: &str) -> (Value, Value, Value, bool) {
+    let s = Session::start("trusted", DRAFT_RULES).await;
+    let table = json!({"k": text_result(json!(origin))});
+    s.mcp(table, "", &[call(7, "read_document", "k")]).await;
+    let read = s.reads().remove(0);
+    (
+        read["classification"].clone(),
+        read["origin_status"].clone(),
+        read["policy_rule"].clone(),
+        s.push_allowed().await,
+    )
+}
+
+#[tokio::test]
+async fn an_origin_with_a_needless_escape_is_untrusted() {
+    let (class, status, _, allowed) =
+        read_from_origin("fixture://handbook/drafts%28old%29/x").await;
+    assert_eq!(class, "untrusted");
+    assert_eq!(status, "invalid");
+    assert!(!allowed);
+}
+
+#[tokio::test]
+async fn an_origin_in_its_single_spelling_reaches_its_own_rule() {
+    for (origin, class, rule) in [
+        ("fixture://handbook/drafts(old)/x", "untrusted", "drafts"),
+        ("fixture://handbook/a%20b", "trusted", "handbook"),
+        ("fixture://handbook/a/b.md", "trusted", "handbook"),
+    ] {
+        let seen = read_from_origin(origin).await;
+        let rule = format!("mcp_servers.docs.resource_rules.{rule}");
+        let expected = (
+            json!(class),
+            json!("matched"),
+            json!(rule),
+            class == "trusted",
+        );
+        assert_eq!(seen, expected, "{origin}");
+    }
+}
+
+#[test]
+fn a_rule_origin_with_a_needless_escape_does_not_load() {
+    let load = |origin: &str| {
+        let rules = DRAFT_RULES.replace("fixture://handbook/drafts(old)/", origin);
+        Config::from_yaml_str(&policy(Path::new("/fixture"), "untrusted", &rules, false))
+    };
+    assert!(load("fixture://handbook/a,b/").is_ok());
+    assert!(load("fixture://handbook/a%20b/").is_ok());
+    assert!(load("fixture://handbook/a%2Cb/").is_err());
+}
