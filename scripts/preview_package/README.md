@@ -4,8 +4,8 @@ Builds and tests an **UNSIGNED** TaintLock preview bundle for the machine it run
 here signs, tags, uploads or needs root. On macOS 27.2.1 (Apple silicon), the builder tests
 (22/22), bundle build, clean-install verifier (30/30) and local tarball installation via the
 root `install.sh` passed; live GitHub downloads and redirects, browser Gatekeeper behavior and
-two-clone reproducibility on macOS remain **UNVERIFIED**. The published bundles are on the
-[v0.1.0 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.0). See
+two-clone reproducibility on macOS remain **UNVERIFIED**. The latest published bundles are on the
+[v0.1.1 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.1). See
 [docs/VERSIONING.md](../../docs/VERSIONING.md) for version labels.
 
 ## Install from a bundle
@@ -60,7 +60,7 @@ if it cannot start:
 The [`install.sh`](../../install.sh) at the repository root downloads a tarball and its
 `.sha256` file, compares them, installs the binary to `~/.local/bin` and runs
 `taintlock demo`. Without `--version` it installs the release named by the line `PUBLISHED_TAG=` in that script,
-currently `v0.1.0`. `TAINTLOCK_RELEASE_BASE_URL` points it at your own copy.
+currently `v0.1.1`. `TAINTLOCK_RELEASE_BASE_URL` points it at your own copy.
 `./install.sh --help` lists the options.
 
 It checks each redirect before following it, at most five per file. The project's releases may

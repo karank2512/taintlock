@@ -13,7 +13,7 @@ set -eu
 
 RELEASES=https://github.com/karank2512/taintlock/releases/download
 # Tag installed when none is given.
-PUBLISHED_TAG=v0.1.0
+PUBLISHED_TAG=v0.1.1
 # Tag expected at an overridden release URL. Same version as Cargo.toml.
 TREE_TAG=v0.1.1
 MAX_REDIRECTS=5
@@ -24,7 +24,7 @@ usage() {
     cat <<'USAGE'
 Usage: install.sh [--version TAG] [--no-demo]
 
-  --version TAG   Release to install, for example v0.1.0 (or set TAINTLOCK_VERSION).
+  --version TAG   Release to install, for example v0.1.1 (or set TAINTLOCK_VERSION).
                   Default: the latest release named in this script
   --no-demo       Do not run `taintlock demo` after installing
   -h, --help      Print this help

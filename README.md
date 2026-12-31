@@ -34,19 +34,19 @@ notes.
 > **Experimental scope**
 >
 > * A local-only runtime supervisor written in Rust, in `0.1.x` development.
->   [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0) is an unsigned,
+>   [v0.1.1](https://github.com/karank2512/taintlock/releases/tag/v0.1.1) is an unsigned,
 >   experimental prerelease. There is no hosted service.
 > * **This page describes v0.1.1. If you have v0.1.0, upgrade.** In the v0.1.0 binary, `mcp-proxy`
 >   outside `taintlock run` does **not** refuse `external_write` and `exec` tools, and the approval
 >   prompt does not show the arguments of an MCP write. Both are fixed in v0.1.1, which
 >   also adds `demo --same-tool` and a clearer `replay` comparison; see the
->   [changelog](CHANGELOG.md). The install commands below name v0.1.0 until the v0.1.1 files can be
->   downloaded. Until then, build from source to get the fixes.
+>   [changelog](CHANGELOG.md). The [install commands](#install-the-preview-binary) below
+>   install v0.1.1 and replace an older `taintlock` in `~/.local/bin`.
 > * The demo and the approval workflow use fictional data or local mock receipts. Approving a
 >   held action never sends it.
-> * **Live model testing is narrow:** two tests on Linux, both on 29 December 2026: Claude Code in
->   the experimental compose mode, and Codex CLI with `--require-hooks codex`. Neither measured
->   resistance to prompt injection. Read [support and limits](#supported-platforms-and-clients)
+> * **Live model testing is narrow:** two tests on Linux, both on 29 December 2026, before v0.1.1:
+>   Claude Code in the experimental compose mode, and Codex CLI with `--require-hooks codex`. Neither
+>   measured resistance to prompt injection. Read [support and limits](#supported-platforms-and-clients)
 >   before you try it on a real project.
 
 ## Quickstart
@@ -57,8 +57,8 @@ For Linux x86_64 (glibc 2.39 or newer, such as Ubuntu 24.04) and macOS on Apple 
 binaries are **unsigned**; the SHA-256 check finds a corrupted download, not a malicious publisher.
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/karank2512/taintlock/v0.1.0/install.sh
-sh install.sh --version v0.1.0      # installs to ~/.local/bin and runs the offline demo
+curl -fsSLO https://raw.githubusercontent.com/karank2512/taintlock/v0.1.1/install.sh
+sh install.sh --version v0.1.1      # installs to ~/.local/bin and runs the offline demo
 ```
 
 The demo needs no account, key or model. It ends with `Result: the source alone changed the
@@ -254,8 +254,8 @@ that is unknown, and the report says so. The Python
 
 | Platform | Install | Checked | Not verified |
 | :--- | :--- | :--- | :--- |
-| **Linux x86_64** | v0.1.0 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 23 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | v0.1.0 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
+| **Linux x86_64** | v0.1.1 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 23 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **macOS arm64** | v0.1.1 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. | Other macOS versions, the live download with `install.sh`, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
 | **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
 | Client or mode | Status | Tested offline | Tested with a live model |

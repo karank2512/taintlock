@@ -74,7 +74,7 @@ If any output differs, that is a useful bug report. Include your platform and th
 | One integration target | `cargo test --locked --test pending_workflow` |
 | Everything | `make check` |
 
-CI runs formatting, lints, the unit tests and 16 of the 22 integration targets, on Linux x86_64 and
+CI runs formatting, lints, the unit tests and 16 of the 23 integration targets, on Linux x86_64 and
 macOS arm64. [docs/TESTING.md](docs/TESTING.md) lists what runs where and why the rest does not. Run the
 target nearest to your change before you push:
 
