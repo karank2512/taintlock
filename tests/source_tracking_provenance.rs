@@ -1042,3 +1042,172 @@ fn supervised_run_names_its_policy_and_keeps_landlock_warnings_off_stdout() {
         taintlock::taint::EVALUATOR_VERSION
     );
 }
+
+// --- exact bytes over the MCP proxy ---------------------------------------------------------
+
+use std::time::Duration;
+
+/// Largest line the proxy accepts, without its line ending.
+const LINE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Writes prepared bytes: one step for each line it receives. It keeps every received line and
+/// ends itself after 30 seconds, so that a failed run leaves nothing behind.
+const BYTE_SERVER: &str = r#"import json, os, signal, sys, time
+signal.alarm(30)
+root = os.path.dirname(os.path.abspath(sys.argv[1]))
+case = json.load(open(sys.argv[1]))
+def note(name):
+    with open(os.path.join(root, name + ".tmp"), "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(os.path.join(root, name + ".tmp"), os.path.join(root, name))
+note("pid")
+received = open(os.path.join(root, "received"), "ab", buffering=0)
+steps = case["steps"]
+for raw in sys.stdin.buffer:
+    received.write(raw)
+    if steps:
+        for values, count in steps.pop(0):
+            sys.stdout.buffer.write(bytes(values) * count)
+        sys.stdout.buffer.flush()
+        if not steps:
+            note("answered")
+if case["stays"]:
+    time.sleep(60)
+"#;
+
+/// What one run over `BYTE_SERVER` did.
+struct Exchange {
+    /// `None` when the proxy was still running after 15 seconds.
+    ended: Option<taintlock::error::Result<()>>,
+    delivered: Vec<u8>,
+    server_pid: String,
+}
+
+impl Exchange {
+    fn failed(&self) -> bool {
+        matches!(self.ended, Some(Err(_)))
+    }
+
+    fn succeeded(&self) -> bool {
+        matches!(self.ended, Some(Ok(())))
+    }
+
+    /// Whether the server process no longer exists.
+    fn server_gone(&self) -> bool {
+        (0..50).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let probe = Command::new("kill").args(["-0", &self.server_pid]).output();
+            !probe.unwrap().status.success()
+        })
+    }
+}
+
+/// Bytes for a step of `BYTE_SERVER`, written `count` times.
+fn repeated(bytes: &[u8], count: usize) -> Value {
+    json!([bytes, count])
+}
+
+impl Session {
+    /// Send `lines` as they are. The input stays open until the server has written every step.
+    /// A server that `stays` does not end when its own input ends.
+    async fn exchange(&self, lines: &[String], steps: &[Value], stays: bool) -> Exchange {
+        let root = self.root();
+        let case = json!({"steps": steps, "stays": stays});
+        fs::write(root.join("byte_server.py"), BYTE_SERVER).unwrap();
+        fs::write(root.join("case.json"), case.to_string()).unwrap();
+        let options = McpProxyOptions {
+            server_name: "docs".into(),
+            lock_path: root.join("taintlock.lock"),
+            command_override: Some(vec![
+                "python3".into(),
+                root.join("byte_server.py").display().to_string(),
+                root.join("case.json").display().to_string(),
+            ]),
+            session_id: "sess_fixture".into(),
+            ipc_client: Some(self.client()),
+            audit: Some(Arc::clone(&self.audit)),
+            pin_gate: Arc::new(AutoPinFirstRunGate),
+            scrubber: None,
+            allow_unsupervised_no_protection: false,
+        };
+
+        let (mut client, proxy_side) = tokio::io::duplex(64 * 1024);
+        let input = lines.join("\n") + "\n";
+        let answered = root.join("answered");
+        let feeder = tokio::spawn(async move {
+            client.write_all(input.as_bytes()).await.unwrap();
+            while !answered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let mut delivered = Vec::new();
+        let run = McpProxy::run_with_streams(
+            &self.cfg,
+            options,
+            BufReader::new(proxy_side),
+            &mut delivered,
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(15), run)
+            .await
+            .ok();
+        feeder.abort();
+        Exchange {
+            ended,
+            delivered,
+            server_pid: fs::read_to_string(root.join("pid")).unwrap(),
+        }
+    }
+
+    /// Whole records of one type, after verifying the chain.
+    fn records(&self, kind: &str) -> Vec<Value> {
+        let path = self.root().join("audit.jsonl");
+        verify_audit_log(&path).unwrap();
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["event_type"] == kind)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_server_line_that_never_ends_is_refused_at_the_limit() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let request = call(7, "read_document", "k").to_string();
+    // The second step waits for a line that never comes, so the client input stays open.
+    let steps = [json!([repeated(b"a", LINE_LIMIT + 1)]), json!([])];
+    let seen = s.exchange(&[request], &steps, true).await;
+    assert!(seen.failed(), "{:?}", seen.ended);
+    assert!(seen.delivered.is_empty());
+    let killed = s.records("mcp_oversized_response_killed");
+    assert_eq!(killed.len(), 1);
+    assert_eq!(killed[0]["decision"], "kill");
+    assert!(seen.server_gone());
+}
+
+#[tokio::test]
+async fn a_server_line_of_exactly_the_limit_is_delivered() {
+    let head = r#"{"jsonrpc":"2.0","id":7,"result":{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":""#;
+    let tail = r#""}]}}"#;
+    let fill = LINE_LIMIT - head.len() - tail.len();
+    for ending in ["\n", "\r\n"] {
+        let s = Session::start("trusted", ORIGIN_RULES).await;
+        let answer = json!([
+            repeated(head.as_bytes(), 1),
+            repeated(b"a", fill),
+            repeated(format!("{tail}{ending}").as_bytes(), 1),
+        ]);
+        let request = call(7, "read_document", "k").to_string();
+        let seen = s.exchange(&[request], &[answer], false).await;
+        assert!(seen.succeeded(), "{ending:?}: {:?}", seen.ended);
+        let expected = format!("{head}{}{tail}\n", "a".repeat(fill));
+        assert!(seen.delivered == expected.as_bytes(), "{ending:?}");
+        let reads = s.reads();
+        assert_eq!(reads.len(), 1, "{ending:?}");
+        assert_eq!(reads[0]["classification"], "trusted", "{ending:?}");
+        assert!(s.push_allowed().await, "{ending:?}");
+    }
+}

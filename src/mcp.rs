@@ -1,3 +1,5 @@
+mod wire;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::future::Future;
@@ -9,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
@@ -25,6 +27,7 @@ use crate::provenance::{
 };
 use crate::scrubber::ScrubRuleSet;
 use crate::taint::{SinkAction, SinkKind};
+use wire::{BoundedLines, Line};
 
 pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
 pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
@@ -268,8 +271,10 @@ impl McpProxy {
         let mut pending_probes: HashSet<String> = HashSet::new();
         let mut probe_counter: u64 = 0;
 
-        let mut client_lines = client_in.lines();
-        let mut child_lines = child_out_reader.lines();
+        // A client gets an answer to an oversized line, so that line is read to its end. An
+        // oversized line from the server ends the session at once.
+        let mut client_lines = BoundedLines::new(client_in, MAX_JSONRPC_LINE_BYTES, true);
+        let mut child_lines = BoundedLines::new(child_out_reader, MAX_JSONRPC_LINE_BYTES, false);
         let mut queued_client_lines: VecDeque<String> = VecDeque::new();
         let mut queued_client_bytes: usize = 0;
         let mut pending_approval: Option<PendingApproval> = None;
@@ -321,9 +326,8 @@ impl McpProxy {
                 biased;
 
                 res = client_lines.next_line(), if !client_eof => {
-                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
-                    match maybe_line {
-                        None => {
+                    match res {
+                        Ok(Line::Eof) => {
                             client_eof = true;
                             // Drop any pending approval synchronously so its supervisor IPC UDS
                             // stream closes immediately; a late terminal approval will then fail
@@ -336,17 +340,17 @@ impl McpProxy {
                             eof_deadline = Some(tokio::time::Instant::now() + CLIENT_EOF_DRAIN_TIMEOUT);
                             continue;
                         }
-                        Some(line) => {
-                            if line.len() > MAX_JSONRPC_LINE_BYTES {
-                                write_jsonrpc_error(
-                                    &mut client_out,
-                                    Value::Null,
-                                    -32600,
-                                    "taintlock: JSON-RPC message exceeded size limit",
-                                    None,
-                                ).await?;
-                                continue;
-                            }
+                        Ok(Line::TooLong) => {
+                            write_jsonrpc_error(
+                                &mut client_out,
+                                Value::Null,
+                                -32600,
+                                "taintlock: JSON-RPC message exceeded size limit",
+                                None,
+                            ).await?;
+                            continue;
+                        }
+                        Ok(Line::Text(line)) => {
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -374,45 +378,63 @@ impl McpProxy {
                             queued_client_bytes += trimmed.len();
                             queued_client_lines.push_back(trimmed.to_string());
                         }
+                        Ok(Line::NotUtf8) => {
+                            drop(pending_approval.take());
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(TaintLockError::io_no_path(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "stream did not contain valid UTF-8",
+                            )));
+                        }
+                        Err(err) => {
+                            drop(pending_approval.take());
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(TaintLockError::io_no_path(err));
+                        }
                     }
                 }
 
                 res = child_lines.next_line() => {
-                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
-                    let Some(child_line) = maybe_line else {
-                        break;
+                    let outcome = match res {
+                        Ok(Line::Eof) => break,
+                        Ok(Line::TooLong) => {
+                            drop(pending_approval.take());
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_oversized_response_killed",
+                                OwaspTag::Asi04,
+                                AuditDecision::Kill,
+                                json!({"server": options.server_name, "kill_ms": kill_ms}),
+                            )?;
+                            return Err(TaintLockError::Mcp(
+                                "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
+                            ));
+                        }
+                        Ok(Line::NotUtf8) => Err(ChildViolation::Malformed {
+                            reason: "invalid_utf8",
+                            message: "child MCP server emitted a line that is not UTF-8".to_string(),
+                        }),
+                        Ok(Line::Text(child_line)) => {
+                            let trimmed = child_line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            handle_child_message(
+                                trimmed,
+                                &server_cfg,
+                                &policy_sha256,
+                                &options,
+                                &mut lockfile,
+                                &mut pending,
+                                &mut pending_probes,
+                                &mut probe_counter,
+                                &mut child_stdin,
+                                &mut client_out,
+                            ).await
+                        }
+                        Err(err) => Err(ChildViolation::Fatal(TaintLockError::io_no_path(err))),
                     };
-                    if child_line.len() > MAX_JSONRPC_LINE_BYTES {
-                        drop(pending_approval.take());
-                        let kill_ms = kill_child_process_group(&mut child, child_pid).await;
-                        record_audit(
-                            &options,
-                            "mcp_oversized_response_killed",
-                            OwaspTag::Asi04,
-                            AuditDecision::Kill,
-                            json!({"server": options.server_name, "kill_ms": kill_ms}),
-                        )?;
-                        return Err(TaintLockError::Mcp(
-                            "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
-                        ));
-                    }
-                    let trimmed = child_line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    let outcome = handle_child_message(
-                        trimmed,
-                        &server_cfg,
-                        &policy_sha256,
-                        &options,
-                        &mut lockfile,
-                        &mut pending,
-                        &mut pending_probes,
-                        &mut probe_counter,
-                        &mut child_stdin,
-                        &mut client_out,
-                    ).await;
 
                     match outcome {
                         Ok(()) => {}
@@ -489,6 +511,22 @@ impl McpProxy {
                             ).await;
                             return Err(TaintLockError::Mcp(reason));
                         }
+                        Err(ChildViolation::Malformed { reason, message }) => {
+                            drop(pending_approval.take());
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_malformed_message_killed",
+                                OwaspTag::Asi04,
+                                AuditDecision::Kill,
+                                json!({
+                                    "server": options.server_name,
+                                    "reason": reason,
+                                    "kill_ms": kill_ms
+                                }),
+                            )?;
+                            return Err(TaintLockError::Mcp(message));
+                        }
                         Err(ChildViolation::Fatal(err)) => {
                             drop(pending_approval.take());
                             let _ = kill_child_process_group(&mut child, child_pid).await;
@@ -557,6 +595,12 @@ enum ChildViolation {
     PinDenied {
         raw_id: Value,
         reason: String,
+    },
+    /// The server wrote something that is not one well-formed message. `reason` is recorded, so
+    /// it is a fixed text and never comes from the server.
+    Malformed {
+        reason: &'static str,
+        message: String,
     },
     Fatal(TaintLockError),
 }
