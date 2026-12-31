@@ -9,6 +9,8 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 * A [benchmark harness](research/perf-bench/README.md) for the runtime overhead of `taintlock run`. It has
   no timing results yet. Development tool only, not in the binary. (#37)
+* An [example](examples/poisoned-issue-ollama/README.md) with a poisoned issue, a local Ollama model, a
+  fake key and a simulated webhook, plus an offline mode with a scripted model.
 
 ## [0.1.1] - 2026-12-31
 
