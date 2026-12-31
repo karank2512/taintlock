@@ -23,10 +23,10 @@ Then install the program in one of two ways. From source, with Rust 1.85+ and a 
 cargo install --path . --locked     # installs to ~/.cargo/bin
 ```
 
-Or the unsigned v0.1.0 binary, for Linux x86_64 with glibc 2.39+ or macOS on Apple silicon:
+Or the unsigned v0.1.1 binary, for Linux x86_64 with glibc 2.39+ or macOS on Apple silicon:
 
 ```bash
-sh install.sh --version v0.1.0      # installs to ~/.local/bin and runs the demo
+sh install.sh --version v0.1.1      # installs to ~/.local/bin and runs the demo
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -34,7 +34,7 @@ This walkthrough works with both. You can also build your own
 [preview bundle](../scripts/preview_package/README.md).
 
 ```bash
-taintlock --version                 # 0.1.1 from source, 0.1.0 from the binary above
+taintlock --version                 # 0.1.1, from source or from the binary above
 ```
 
 Check the installation without touching any project:

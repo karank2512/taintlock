@@ -44,9 +44,9 @@ record. Relabelling them would break the pins and rewrite the evidence.
 
 ## Second release
 
-`0.1.1` is the version of this tree. The [changelog](../CHANGELOG.md#011---2026-12-31) lists its changes.
-Its files are published under the tag `v0.1.1` in a separate step. Until then, the install commands
-name `v0.1.0`.
+[`v0.1.1`](https://github.com/karank2512/taintlock/releases/tag/v0.1.1) was published on
+31 December 2026 from commit `1356b8f` as an unsigned prerelease. The
+[changelog](../CHANGELOG.md#011---2026-12-31) lists its changes.
 
 ## Builds from source
 
