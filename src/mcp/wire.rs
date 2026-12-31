@@ -21,7 +21,7 @@ pub(super) enum Line {
 }
 
 /// Splits input into lines like `AsyncBufReadExt::lines`, but holds at most `limit` bytes of a
-/// line and one more, which may be the `\r` of its ending.
+/// line and one more, which may be the `\r` of its ending. It does not reserve more than that.
 pub(super) struct BoundedLines<R> {
     reader: R,
     buf: Vec<u8>,
@@ -63,8 +63,16 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
             let part = &available[..newline.unwrap_or(available.len())];
             let mut too_long = self.skipping;
             if !too_long {
-                too_long = self.buf.len() + part.len() > self.limit + 1;
+                let max_held = self.limit.saturating_add(1);
+                let needed = self.buf.len().saturating_add(part.len());
+                too_long = needed > max_held;
                 if !too_long {
+                    if self.buf.capacity() < needed {
+                        // Double the capacity as `Vec` does, but never past what may be held.
+                        let doubled = self.buf.capacity().saturating_mul(2);
+                        let target = needed.max(doubled).min(max_held);
+                        self.buf.reserve_exact(target - self.buf.len());
+                    }
                     self.buf.extend_from_slice(part);
                     too_long = self.buf.len() > self.limit && !self.buf.ends_with(b"\r");
                 }
@@ -263,6 +271,7 @@ pub(super) fn id_type(id: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::{poll_fn, Future};
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
@@ -443,6 +452,135 @@ mod tests {
                     [Line::TooLong, Line::Text("next".to_string()), Line::TooLong],
                     "{bytes} by {capacity}"
                 );
+            }
+        }
+    }
+
+    /// Serves `input` in chunks of the given sizes, over and over. It is not ready before each
+    /// chunk, so that a test can look at the line buffer after every one.
+    struct Chunks<'a> {
+        input: &'a [u8],
+        sizes: std::iter::Cycle<std::slice::Iter<'a, usize>>,
+        left: usize,
+    }
+
+    impl AsyncRead for Chunks<'_> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _out: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            unreachable!("lines are read through fill_buf")
+        }
+    }
+
+    impl AsyncBufRead for Chunks<'_> {
+        fn poll_fill_buf(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<&[u8]>> {
+            let this = self.get_mut();
+            if this.left == 0 && !this.input.is_empty() {
+                this.left = this.input.len().min(*this.sizes.next().unwrap());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(&this.input[..this.left]))
+        }
+
+        fn consume(self: Pin<&mut Self>, amount: usize) {
+            let this = self.get_mut();
+            this.input = &this.input[amount..];
+            this.left -= amount;
+        }
+    }
+
+    /// Reads all lines and checks that neither the line buffer nor a line ever reserves more than
+    /// `limit + 1` bytes.
+    async fn read_within_capacity(
+        input: &[u8],
+        sizes: &[usize],
+        limit: usize,
+        discard: bool,
+    ) -> Vec<Line> {
+        let reader = Chunks {
+            input,
+            sizes: sizes.iter().cycle(),
+            left: 0,
+        };
+        let mut lines = BoundedLines::new(reader, limit, discard);
+        let mut out = Vec::new();
+        loop {
+            let step = {
+                let mut read = std::pin::pin!(lines.next_line());
+                poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await
+            };
+            let reserved = lines.buf.capacity();
+            assert!(reserved <= limit + 1, "{reserved} by {sizes:?}");
+            match step {
+                Poll::Pending => {}
+                Poll::Ready(line) => match line.unwrap() {
+                    Line::Eof => return out,
+                    line => {
+                        if let Line::Text(text) = &line {
+                            let reserved = text.capacity();
+                            assert!(reserved <= limit + 1, "{reserved} by {sizes:?}");
+                        }
+                        let stop = line == Line::TooLong && !discard;
+                        out.push(line);
+                        if stop {
+                            return out;
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_at_the_limit_reserves_at_most_one_byte_more() {
+        for limit in [64, 8 * 1024 * 1024] {
+            for ending in ["\n", "\r\n", ""] {
+                let input = "a".repeat(limit) + ending;
+                let mut lines = BoundedLines::new(BufReader::new(input.as_bytes()), limit, false);
+                let Line::Text(line) = lines.next_line().await.unwrap() else {
+                    panic!("{limit} {ending:?} was refused");
+                };
+                assert_eq!(line.len(), limit);
+                let reserved = line.capacity();
+                assert!(reserved <= limit + 1, "{limit} {ending:?}: {reserved}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_capacity_limit_holds_for_every_chunk_size() {
+        let chunkings: [&[usize]; 6] = [&[1, 7, 13, 4093], &[4093], &[8192], &[1], &[7], &[13]];
+        // Only small lines are read by a few bytes at a time, which is slow.
+        for (limit, chunkings) in [
+            (64, &chunkings[..]),
+            (10_000, &chunkings[..]),
+            (8 * 1024 * 1024, &chunkings[..3]),
+        ] {
+            let full = "a".repeat(limit);
+            for &sizes in chunkings {
+                for ending in ["\n", "\r\n"] {
+                    let input = format!("{full}{ending}next{ending}");
+                    let lines = read_within_capacity(input.as_bytes(), sizes, limit, false).await;
+                    // Not `assert_eq!`, which would print the lines.
+                    let [Line::Text(line), Line::Text(next)] = lines.as_slice() else {
+                        panic!("{limit} {ending:?} by {sizes:?}");
+                    };
+                    assert!(*line == full && next == "next", "{limit} by {sizes:?}");
+                }
+                // The last one passes the limit only after a `\r` that could have ended the line.
+                for rest in ["a", "a\n", "a\r\n", "\ra\n"] {
+                    let input = format!("{full}{rest}");
+                    for discard in [false, true] {
+                        let lines =
+                            read_within_capacity(input.as_bytes(), sizes, limit, discard).await;
+                        assert!(lines == [Line::TooLong], "{limit} {rest:?} by {sizes:?}");
+                    }
+                }
             }
         }
     }
