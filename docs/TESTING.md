@@ -24,7 +24,7 @@ of the tests and the one explicit skip described below. The macOS job passed in 
 | `hook_adapter_fail_closed` | 72 | 70 | Vendor hook answers, with a script in place of the vendor |
 | `shell_deny_a2` | 19 | 19 | `shell_network_write: deny` |
 | `demo_comparison` | 8 | 8 | `taintlock demo` |
-| `source_tracking_provenance` | 19 | 18 | Source classification and `resource_rules` |
+| `source_tracking_provenance` | 38 | 37 | Source classification and `resource_rules` |
 | `review_experience` | 24 | 24 | `taintlock review` and redacted handoffs |
 | `replay_decision` | 69 | 69 | `taintlock replay` and the Python reader |
 | `mcp_approval_preview` | 11 | 10 | The approval prompt for MCP writes |
