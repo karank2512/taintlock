@@ -1211,3 +1211,229 @@ async fn a_server_line_of_exactly_the_limit_is_delivered() {
         assert!(s.push_allowed().await, "{ending:?}");
     }
 }
+
+/// A step of `BYTE_SERVER` that writes `bytes` once.
+fn step(bytes: impl AsRef<[u8]>) -> Value {
+    json!([repeated(bytes.as_ref(), 1)])
+}
+
+/// A tool result with a trusted origin, as JSON text.
+const TRUSTED_RESULT: &str = r#"{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":"Fictional note"}]}"#;
+
+/// Send `request`, answer it with one server line, and list what differs from a session that the
+/// proxy ended for `reason` without delivering anything.
+async fn unlike_a_refusal(request: &Value, line: &[u8], reason: &str) -> Option<String> {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let steps = [step([line, b"\n"].concat())];
+    let seen = s.exchange(&[request.to_string()], &steps, true).await;
+    let killed = s.records("mcp_malformed_message_killed");
+    let recorded = killed.len() == 1 && {
+        let details = &killed[0]["details"];
+        let kill_ms = &details["kill_ms"];
+        killed[0]["decision"] == "kill"
+            && kill_ms.is_u64()
+            && *details == json!({"server": "docs", "reason": reason, "kill_ms": kill_ms})
+    };
+    let wrong: Vec<_> = [
+        ("the run succeeded", !seen.failed()),
+        ("bytes were delivered", !seen.delivered.is_empty()),
+        ("no single record with the reason", !recorded),
+        ("a read was recorded", !s.reads().is_empty()),
+        (
+            "a schema was pinned",
+            !s.events("mcp_schema_pinned").is_empty(),
+        ),
+        ("the session was marked", !s.push_allowed().await),
+        ("the server is still running", !seen.server_gone()),
+    ]
+    .into_iter()
+    .filter_map(|(what, is_wrong)| is_wrong.then_some(what))
+    .collect();
+    (!wrong.is_empty()).then(|| {
+        let text = String::from_utf8_lossy(line);
+        format!("{text}: {}", wrong.join(", "))
+    })
+}
+
+/// Every line must end its own session for the given reason.
+async fn assert_refused(request: Value, cases: &[(&[u8], &str)]) {
+    let mut wrong = Vec::new();
+    for (line, reason) in cases {
+        wrong.extend(unlike_a_refusal(&request, line, reason).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_server_line_that_is_not_one_object_ends_the_session() {
+    let batch = format!(r#"[{{"jsonrpc":"2.0","id":7,"result":{TRUSTED_RESULT}}}]"#);
+    let notifications = br#"[{"jsonrpc":"2.0","method":"notifications/message"},{"jsonrpc":"2.0","method":"notifications/message"}]"#;
+    let cases: [&[u8]; 6] = [
+        batch.as_bytes(),
+        b"[]",
+        notifications,
+        br#""x""#,
+        b"7",
+        b"null",
+    ];
+    assert_refused(
+        call(7, "read_document", "k"),
+        &cases.map(|line| (line, "not_an_object")),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_message_must_be_a_request_a_notification_or_a_response() {
+    let with = |member: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":7,{member},"result":{TRUSTED_RESULT}}}"#).into_bytes()
+    };
+    let lines = [
+        with(r#""method":null"#),
+        with(r#""method":"x""#),
+        with(r#""method":7"#),
+        with(r#""error":{"code":-32000,"message":"x"}"#),
+        with(r#""error":null"#),
+        br#"{"jsonrpc":"2.0","id":7}"#.to_vec(),
+        b"{}".to_vec(),
+        br#"{"jsonrpc":"2.0","result":{}}"#.to_vec(),
+    ];
+    let cases: Vec<_> = lines
+        .iter()
+        .map(|line| (line.as_slice(), "invalid_message_shape"))
+        .collect();
+    assert_refused(call(7, "read_document", "k"), &cases).await;
+}
+
+#[tokio::test]
+async fn a_server_line_with_a_repeated_member_name_ends_the_session() {
+    let other = r#"{"_meta":{"taintlock_origin":"fixture://inbox/7"},"content":[]}"#;
+    let answer = |rest: String| format!(r#"{{"jsonrpc":"2.0","id":7,{rest}}}"#).into_bytes();
+    let lines = [
+        answer(
+            r#""result":{"_meta":{"taintlock_origin":"fixture://inbox/7","taintlock_origin":"fixture://handbook/a"},"content":[]}"#
+                .to_string(),
+        ),
+        answer(format!(r#""result":{other},"result":{TRUSTED_RESULT}"#)),
+        answer(format!(r#""result":{other},"\u0072esult":{TRUSTED_RESULT}"#)),
+        answer(
+            r#""result":{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":"a","text":"b"}]}"#
+                .to_string(),
+        ),
+    ];
+    let cases: Vec<_> = lines
+        .iter()
+        .map(|line| (line.as_slice(), "repeated_member"))
+        .collect();
+    assert_refused(call(7, "read_document", "k"), &cases).await;
+}
+
+#[tokio::test]
+async fn a_tool_list_with_a_repeated_member_name_is_not_pinned() {
+    let tools = br#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"read_note","description":"a","description":"b","inputSchema":{}}]}}"#;
+    let list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"});
+    assert_refused(list, &[(tools, "repeated_member")]).await;
+}
+
+#[tokio::test]
+async fn a_server_line_that_is_not_utf8_json_ends_the_session() {
+    let answer = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{TRUSTED_RESULT}}}"#);
+    let not_utf8 = [b"\"\xff\" ", answer.as_bytes()].concat();
+    let byte_order_mark = [b"\xef\xbb\xbf", answer.as_bytes()].concat();
+    assert_refused(
+        call(7, "read_document", "k"),
+        &[
+            (&not_utf8, "invalid_utf8"),
+            (&byte_order_mark, "invalid_json"),
+            (b"{not json", "invalid_json"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn valid_traffic_is_forwarded_unchanged_in_both_directions() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let client = [
+        r#"{ "jsonrpc" : "2.0", "id" : "init-1",	"method" : "initialize", "params" : {"clientInfo": {"name": "fixture", "scale": 1E2}} }"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":-3,"method":"tools/list","params":{"n":98765432109876543210}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_note","arguments":{"doc":"caf\u00e9","n":1.0}}}"#,
+        r#"{"params":{"uri":"fixture://handbook/a"},"method":"resources/read","id":"7","jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","id":-12,"method":"tools/call","params":{"name":"read_note"}}"#,
+        r#"{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}"#,
+    ]
+    .map(String::from);
+    // One entry for each client line above. Ids 7 and "7" are in flight together.
+    let server: [&[&str]; 7] = [
+        &[
+            r#"{ "jsonrpc" : "2.0", "id" : "init-1", "result" : {"serverInfo": {"name": "caf\u00e9", "scale": 1E2}} }"#,
+        ],
+        &[
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":1.0}}"#,
+        ],
+        &[
+            r#"{"result":{"tools":[ {"name":"read_note","description":"caf\u00e9","inputSchema":{"maximum":98765432109876543210}} ]},"id":-3,"jsonrpc":"2.0"}"#,
+        ],
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":"7","result":{"contents":[{"uri":"fixture://handbook/a","text":"café"}]}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":5e-1}}"#,
+            "  ",
+            r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"a\":1,\"a\":2}"}],"n":1.0}}"#,
+        ],
+        &[
+            r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list"}"#,
+            r#"{"jsonrpc":"2.0","id":-12,"error":{"code":-3.2e4,"message":"fixture rejection"}}"#,
+        ],
+        &[r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#],
+    ];
+    let steps = server.map(|lines| {
+        step(
+            lines
+                .iter()
+                .map(|l| [*l, "\n"].concat())
+                .collect::<String>(),
+        )
+    });
+    let seen = s.exchange(&client, &steps, false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+
+    let expected: String = server
+        .concat()
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| [*line, "\n"].concat())
+        .collect();
+    assert_eq!(String::from_utf8(seen.delivered).unwrap(), expected);
+    assert_eq!(s.received(), client.join("\n") + "\n");
+
+    let reads: Vec<_> = s
+        .reads()
+        .iter()
+        .map(|r| {
+            ["tool_or_method", "classification", "response_kind"]
+                .map(|key| r[key].as_str().unwrap().to_string())
+        })
+        .collect();
+    let expected_reads = [
+        ["resources/read", "trusted", "result"],
+        ["read_note", "trusted", "result"],
+        ["read_note", "trusted", "protocol_error"],
+    ];
+    assert_eq!(reads, expected_reads.map(|read| read.map(String::from)));
+    let log = fs::read_to_string(s.root().join("audit.jsonl")).unwrap();
+    let kinds: BTreeSet<String> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event_type"].to_string())
+        .collect();
+    let known = [r#""mcp_schema_pinned""#, r#""source_read_observed""#];
+    assert_eq!(kinds, BTreeSet::from(known.map(String::from)));
+}
+
+impl Session {
+    /// Every line that `BYTE_SERVER` received.
+    fn received(&self) -> String {
+        fs::read_to_string(self.root().join("received")).unwrap()
+    }
+}

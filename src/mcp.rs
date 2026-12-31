@@ -27,7 +27,7 @@ use crate::provenance::{
 };
 use crate::scrubber::ScrubRuleSet;
 use crate::taint::{SinkAction, SinkKind};
-use wire::{BoundedLines, Line};
+use wire::{BoundedLines, Line, ParseError, ServerMessage, ShapeError};
 
 pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
 pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
@@ -969,16 +969,34 @@ where
     W1: AsyncWrite + Unpin,
     W2: AsyncWrite + Unpin,
 {
-    let msg: Value = serde_json::from_str(raw_line).map_err(|err| {
-        ChildViolation::Fatal(TaintLockError::Mcp(format!(
-            "child MCP server emitted invalid JSON: {}",
-            err
-        )))
+    let msg = wire::parse_strict(raw_line).map_err(|err| match err {
+        ParseError::InvalidJson(err) => ChildViolation::Malformed {
+            reason: "invalid_json",
+            message: format!("child MCP server emitted invalid JSON: {}", err),
+        },
+        ParseError::RepeatedMember => ChildViolation::Malformed {
+            reason: "repeated_member",
+            message: "child MCP server emitted an object with a repeated member name".to_string(),
+        },
+    })?;
+    let message = wire::classify_server_message(&msg).map_err(|err| match err {
+        ShapeError::NotAnObject => ChildViolation::Malformed {
+            reason: "not_an_object",
+            message: "child MCP server emitted a message that is not a JSON object".to_string(),
+        },
+        ShapeError::InvalidShape => ChildViolation::Malformed {
+            reason: "invalid_message_shape",
+            message:
+                "child MCP server emitted a message that is not a request, a notification or a response"
+                    .to_string(),
+        },
     })?;
 
-    // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
-    if msg.get("id").is_none() {
-        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+    let id = match message {
+        // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
+        ServerMessage::Notification {
+            method: "notifications/tools/list_changed",
+        } => {
             *probe_counter += 1;
             let probe_id = format!("{}{}", INTERNAL_VERIFY_ID_PREFIX, *probe_counter);
             pending_probes.insert(probe_id.clone());
@@ -993,22 +1011,16 @@ where
             }
             return Ok(());
         }
-
-        let outbound = maybe_scrub_line(raw_line, options)?;
-        write_raw_line(client_out, &outbound).await?;
-        return Ok(());
-    }
-
-    // A server-initiated request may share an id with a client request still in flight. It is
-    // not that request's response, so the pending entry must survive it.
-    if msg.get("method").is_some() {
-        let outbound = maybe_scrub_line(raw_line, options)?;
-        write_raw_line(client_out, &outbound).await?;
-        return Ok(());
-    }
-
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let id_key = id_map_key(&id);
+        // A server-initiated request may share an id with a client request still in flight. It
+        // is not that request's response, so the pending entry must survive it.
+        ServerMessage::Request | ServerMessage::Notification { .. } => {
+            let outbound = maybe_scrub_line(raw_line, options)?;
+            write_raw_line(client_out, &outbound).await?;
+            return Ok(());
+        }
+        ServerMessage::Response { id } => id,
+    };
+    let id_key = id_map_key(id);
 
     // Handle responses to our internal anti-rug-pull verification probes.
     if let Some(id_str) = id.as_str() {

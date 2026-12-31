@@ -1,5 +1,10 @@
-//! Reading JSON-RPC lines from an MCP client or server.
+//! Reading JSON-RPC lines from an MCP client or server, and deciding what a line is.
 
+use std::cell::Cell;
+use std::fmt;
+
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// One step of reading lines from a peer.
@@ -89,6 +94,133 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ParseError {
+    InvalidJson(serde_json::Error),
+    RepeatedMember,
+}
+
+/// Parse one JSON text like `serde_json::from_str`, but refuse an object that has two members
+/// with the same name, at any depth. Which of the two counts depends on the parser, so such a
+/// text can mean different things to the proxy and to its peer.
+pub(super) fn parse_strict(text: &str) -> Result<Value, ParseError> {
+    let repeated = Cell::new(false);
+    let mut json = serde_json::Deserializer::from_str(text);
+    StrictValue {
+        repeated: &repeated,
+    }
+    .deserialize(&mut json)
+    .and_then(|value| json.end().map(|()| value))
+    .map_err(|err| {
+        if repeated.get() {
+            ParseError::RepeatedMember
+        } else {
+            ParseError::InvalidJson(err)
+        }
+    })
+}
+
+/// Builds a `Value`, and sets `repeated` when it stops at a repeated member name.
+#[derive(Clone, Copy)]
+struct StrictValue<'a> {
+    repeated: &'a Cell<bool>,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictValue<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value without repeated member names")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = items.next_element_seed(self)? {
+            out.push(item);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(name) = members.next_key::<String>()? {
+            if out.contains_key(&name) {
+                self.repeated.set(true);
+                return Err(A::Error::custom("repeated member name"));
+            }
+            let value = members.next_value_seed(self)?;
+            out.insert(name, value);
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// The three kinds of JSON-RPC message that a server may send.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ServerMessage<'a> {
+    Request,
+    Notification { method: &'a str },
+    Response { id: &'a Value },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShapeError {
+    NotAnObject,
+    InvalidShape,
+}
+
+/// Decide what a server message is by which of `id`, `method`, `result` and `error` it has. A
+/// member whose value is null is present. A message that could be read in two ways is an error.
+pub(super) fn classify_server_message(msg: &Value) -> Result<ServerMessage<'_>, ShapeError> {
+    let members = msg.as_object().ok_or(ShapeError::NotAnObject)?;
+    let has_result = members.contains_key("result");
+    let has_error = members.contains_key("error");
+    match (members.get("method"), members.get("id")) {
+        (Some(Value::String(method)), id) if !has_result && !has_error => Ok(match id {
+            Some(_) => ServerMessage::Request,
+            None => ServerMessage::Notification { method },
+        }),
+        (None, Some(id)) if has_result != has_error => Ok(ServerMessage::Response { id }),
+        _ => Err(ShapeError::InvalidShape),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +228,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    use serde_json::json;
     use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 
     async fn read_all<R: AsyncBufRead + Unpin>(mut lines: BoundedLines<R>) -> Vec<Line> {
@@ -272,6 +405,170 @@ mod tests {
                     "{bytes} by {capacity}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_text_without_repeated_names_parses_as_usual() {
+        let nested = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+        let nested_objects = r#"{"a":"#.repeat(100) + "1" + &"}".repeat(100);
+        let good = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "-0.0",
+            "7",
+            "-7",
+            "1.0",
+            "1.5",
+            "1E2",
+            "1e-2",
+            "70e-1",
+            "-3.2e4",
+            "5e-324",
+            "1.7976931348623157e308",
+            "9007199254740993",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551615",
+            "18446744073709551616",
+            "98765432109876543210",
+            "-98765432109876543210",
+            r#""""#,
+            r#""plain""#,
+            r#""caf\u00e9""#,
+            "\"caf\u{e9}\"",
+            r#""\ud83d\ude00""#,
+            r#""\"\\\/\b\f\n\r\t\u0000""#,
+            r#""{\"a\":1,\"a\":2}""#,
+            "[]",
+            "{}",
+            "[[],{},[{}]]",
+            r#"{"":0}"#,
+            r#"{"a":{},"b":[]}"#,
+            r#"{"b":1,"a":2,"A":3}"#,
+            r#"{"a":{"a":{"a":1}}}"#,
+            r#"[{"a":1},{"a":2}]"#,
+            r#"{"x":{"a":1},"y":{"a":1}}"#,
+            r#"{"\u0061":1,"b":2}"#,
+            " \t{ \"a\" :\t[ 1 , 2 ] , \"b\" : null }\r\n",
+            r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"x"}]}}"#,
+            &nested(100),
+            &nested(127),
+            &nested_objects,
+        ];
+        assert!(good.len() >= 40);
+        for text in good {
+            let usual: Value = serde_json::from_str(text).unwrap();
+            let strict = parse_strict(text).unwrap();
+            assert_eq!(strict, usual, "{text}");
+            // The spelling of numbers and the order of members are the same too.
+            assert_eq!(strict.to_string(), usual.to_string(), "{text}");
+        }
+
+        for text in [
+            "",
+            " ",
+            &nested(129),
+            "1e999",
+            r#""\ud800""#,
+            "{} {}",
+            "1 2",
+            "[1,]",
+            r#"{"a":1,}"#,
+            r#"{"a"}"#,
+            "{1:2}",
+            "{not json",
+            "'a'",
+            "01",
+            "NaN",
+            "\u{feff}{}",
+            "\"a\nb\"",
+        ] {
+            assert!(serde_json::from_str::<Value>(text).is_err(), "{text}");
+            let strict = parse_strict(text);
+            assert!(matches!(strict, Err(ParseError::InvalidJson(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_member_name_is_refused_at_any_depth() {
+        for text in [
+            r#"{"a":1,"a":1}"#,
+            r#"{"a":1,"b":2,"a":null}"#,
+            r#"{"id":7,"result":{"content":[],"content":[]}}"#,
+            r#"{"id":7,"result":{"_meta":{"o":"x","o":"y"}}}"#,
+            r#"[0,{"a":1,"a":2}]"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"result":1,"\u0072esult":2}"#,
+            r#"{"a":{"a":{"a":{"a":{"b":1,"b":2}}}}}"#,
+            r#"{"":1,"":2}"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(text).is_ok(), "{text}");
+            let strict = parse_strict(text);
+            assert!(matches!(strict, Err(ParseError::RepeatedMember)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_server_message_has_exactly_one_kind() {
+        let methods = [json!("x"), Value::Null, json!(7), json!({})];
+        let mut kinds = [0; 4];
+        for present in 0..16 {
+            let [id, method, result, error] = [1, 2, 4, 8].map(|bit| present & bit != 0);
+            for value in &methods {
+                let mut members = Map::new();
+                members.insert("jsonrpc".to_string(), json!("2.0"));
+                for (name, is_present, value) in [
+                    ("id", id, json!(7)),
+                    ("method", method, value.clone()),
+                    ("result", result, Value::Null),
+                    ("error", error, Value::Null),
+                ] {
+                    if is_present {
+                        members.insert(name.to_string(), value);
+                    }
+                }
+                let msg = Value::Object(members);
+                let named = method && value.is_string();
+                let expected = match (id, method, result, error) {
+                    (true, true, false, false) if named => {
+                        kinds[0] += 1;
+                        Ok(ServerMessage::Request)
+                    }
+                    (false, true, false, false) if named => {
+                        kinds[1] += 1;
+                        Ok(ServerMessage::Notification { method: "x" })
+                    }
+                    (true, false, true, false) | (true, false, false, true) => {
+                        kinds[2] += 1;
+                        Ok(ServerMessage::Response { id: &msg["id"] })
+                    }
+                    _ => {
+                        kinds[3] += 1;
+                        Err(ShapeError::InvalidShape)
+                    }
+                };
+                assert_eq!(classify_server_message(&msg), expected, "{msg}");
+            }
+        }
+        assert_eq!(kinds, [1, 1, 8, 54]);
+
+        // A null id is still an id.
+        let null_id = json!({"id": null, "method": "x"});
+        assert_eq!(
+            classify_server_message(&null_id),
+            Ok(ServerMessage::Request)
+        );
+        for other in [json!([]), json!("x"), json!(7), Value::Null, json!(true)] {
+            assert_eq!(
+                classify_server_message(&other),
+                Err(ShapeError::NotAnObject),
+                "{other}"
+            );
         }
     }
 }
