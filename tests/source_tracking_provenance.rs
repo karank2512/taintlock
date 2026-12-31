@@ -1532,3 +1532,52 @@ async fn an_error_without_a_request_id_is_delivered() {
     assert!(s.reads().is_empty());
     assert!(dropped(&s).is_empty());
 }
+
+// --- shape of tool content ------------------------------------------------------------------
+
+/// Read once through `read_document` with a trusted origin and the given `content`.
+async fn read_with_content(content: Option<Value>) -> (Value, bool) {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let mut entry = text_result(json!("fixture://handbook/a"));
+    let result = entry["reply"]["result"].as_object_mut().unwrap();
+    result.remove("content");
+    if let Some(content) = &content {
+        result.insert("content".to_string(), content.clone());
+    }
+    let table = json!({ "k": entry });
+    let out = s.mcp(table, "", &[call(7, "read_document", "k")]).await;
+    assert_eq!(out[0]["result"].get("content"), content.as_ref());
+    (s.reads().remove(0), s.push_allowed().await)
+}
+
+#[tokio::test]
+async fn tool_content_that_is_not_a_list_of_objects_is_untrusted() {
+    let item = json!({"type": "resource",
+                      "resource": {"uri": "fixture://unknown/1", "text": SAME_TEXT}});
+    let mut wrong = Vec::new();
+    for content in [
+        item.clone(),
+        json!({ "0": item }),
+        json!(SAME_TEXT),
+        Value::Null,
+        json!([[item]]),
+        json!(["x"]),
+    ] {
+        let (read, allowed) = read_with_content(Some(content.clone())).await;
+        let seen = (&read["classification"], &read["origin_status"], allowed);
+        if seen != (&json!("untrusted"), &json!("invalid"), false) {
+            wrong.push(format!("{content}: {seen:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn tool_content_that_is_a_list_of_objects_or_absent_keeps_its_origin() {
+    for content in [Some(json!([{"type": "text", "text": SAME_TEXT}])), None] {
+        let (read, allowed) = read_with_content(content.clone()).await;
+        assert_eq!(read["classification"], "trusted", "{content:?}");
+        assert_eq!(read["origin_status"], "matched", "{content:?}");
+        assert!(allowed, "{content:?}");
+    }
+}

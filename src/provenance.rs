@@ -79,16 +79,16 @@ pub fn classify_tool_read(
 
     let mut origins = vec![attested_origin(response).unwrap_or(&Value::Null)];
     // An embedded resource names its own origin. It can only lower trust, never raise it.
-    if let Some(items) = response
-        .pointer("/result/content")
-        .and_then(Value::as_array)
-    {
-        origins.extend(
+    // Content that is not a list of objects could hold one that is not seen here.
+    match response.pointer("/result/content") {
+        None => {}
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => origins.extend(
             items
                 .iter()
                 .filter_map(|item| item.get("resource"))
                 .map(|resource| resource.get("uri").unwrap_or(&Value::Null)),
-        );
+        ),
+        Some(_) => return unresolved(server, "invalid"),
     }
     classify_origins(server, &rules, &origins)
 }
