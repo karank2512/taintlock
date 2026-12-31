@@ -212,7 +212,9 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
    write protection). The v0.1.0 binary has neither that refusal nor that option: it lets those
    calls through outside `run`. Both are in v0.1.1.
 
-Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
+Live testing with vendor clients is limited to one Claude Code test and one Codex test, both on Linux.
+The separate [poisoned-issue example](../examples/poisoned-issue-ollama/README.md) runs its own small agent
+against local Ollama, and its current text has been checked offline only. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.
 
 ## Troubleshooting

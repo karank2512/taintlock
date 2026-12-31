@@ -12,6 +12,11 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 * An [example](examples/poisoned-issue-ollama/README.md) with a poisoned issue, a local Ollama model, a
   fake key and a simulated webhook, plus an offline mode with a scripted model.
 
+### Changed
+
+* The README starts with a definition, a short story and a one-command install. The full experimental
+  scope moved lower on the page with the same content.
+
 ## [0.1.1] - 2026-12-31
 
 Unsigned, experimental prerelease. **Upgrade if you run `taintlock mcp-proxy` or use `mcp-wrap`.** In
