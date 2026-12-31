@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -29,6 +30,20 @@ SCRIPT = HERE / "run_perf_bench.py"
 _spec = importlib.util.spec_from_file_location("run_perf_bench", SCRIPT)
 bench = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bench)
+
+
+
+def audit_line(event, seq=0, details="{}", surface=None, decision=None):
+    """One line as `taintlock run` writes it to its audit log, by default with empty details."""
+    surface = surface or ("shell" if event == "taint_sink_allowed" else "sandbox")
+    decision = decision or ("allow" if event == "taint_sink_allowed" else "info")
+    return (
+        f'{{"decision":"{decision}","details":{details},"entry_hash":"{"e" * 64}",'
+        f'"event_type":"{event}","owasp_tag":"NONE","prev_hash":"{"0" * 64}","seq":{seq},'
+        f'"session_id":"sess_0123456789abcdef","surface":"{surface}",'
+        '"timestamp":"2027-01-01T00:00:00.123456789Z"}\n'
+    )
+
 
 FAKE_TAINTLOCK = r"""#!/bin/sh
 set -eu
@@ -51,7 +66,7 @@ done
 [ "$shims" = "$deny" ]
 mkdir -p "$(dirname "$config")/.taintlock"
 FAKE_LOG=$(dirname "$config")/.taintlock/audit.jsonl
-echo '{"event_type":"session_start"}' >> "$FAKE_LOG"
+echo '@session_start@' >> "$FAKE_LOG"
 session=$TMPDIR/tl-fake
 if [ "$shims" = yes ]; then
   FAKE_GH=$(command -v gh)
@@ -59,7 +74,7 @@ if [ "$shims" = yes ]; then
   mkdir -p "$session"
   cat > "$session/gh" <<'SHIM'
 #!/bin/sh
-echo '{"event_type":"taint_sink_allowed"}' >> "$FAKE_LOG"
+echo '@taint_sink_allowed@' >> "$FAKE_LOG"
 exec "$FAKE_GH" "$@"
 SHIM
   chmod 700 "$session/gh"
@@ -68,9 +83,11 @@ fi
 status=0
 "$@" || status=$?
 rm -rf "$session"
-echo '{"event_type":"session_end"}' >> "$FAKE_LOG"
+echo '@session_end@' >> "$FAKE_LOG"
 exit "$status"
 """
+for _event in ("session_start", "taint_sink_allowed", "session_end"):
+    FAKE_TAINTLOCK = FAKE_TAINTLOCK.replace(f"@{_event}@", audit_line(_event).strip())
 
 SMALL = [
     "--startup-warmups", "1", "--startup-pairs", "4",
@@ -79,9 +96,13 @@ SMALL = [
 ANY_LOAD = ["--max-load1m", "1000000"]
 
 
+def ns(ms):
+    return round(ms * 1e6)
+
+
 def raw_record(index, warmups, k, diff, rss=6000, load=0.5, limit=2.0, per_call=600):
     """A raw record as `Bench.run_pair` returns it, with a plain run of exactly 2 ms."""
-    supervised = round(2.0 + diff, 6)
+    supervised = ns(2.0 + diff)
     return {
         "workload": "startup" if k is None else "steady",
         "k": k or 0,
@@ -91,9 +112,9 @@ def raw_record(index, warmups, k, diff, rss=6000, load=0.5, limit=2.0, per_call=
         "load1m_before": load,
         "load1m_after": load,
         "high_load": load > limit,
-        "plain_ms": 2.0,
-        "supervised_ms": supervised,
-        "diff_ms": round(supervised - 2.0, 6),
+        "plain_ns": 2_000_000,
+        "supervised_ns": supervised,
+        "diff_ns": supervised - 2_000_000,
         "plain_max_rss_kib": 5000,
         "supervised_max_rss_kib": rss,
         "audit_bytes": 900 + per_call * (k or 0),
@@ -127,7 +148,7 @@ def raw_texts(rows):
 
 def summary_of(rows):
     """The summary of rows from `make_rows`, naming the digests that their raw files have."""
-    load = rows[None][0]["load1m_before"]
+    load, steady = rows[None][0]["load1m_before"], [k for k in rows if k is not None]
     meta = {
         "binary_sha256": "ab" * 32,
         "binary_version": "taintlock 0.1.1",
@@ -145,10 +166,10 @@ def summary_of(rows):
             "pairing": "ABBA",
             "steady_schedule": "one pair of every K per round",
             "startup_warmups": 1,
-            "startup_pairs": 4,
+            "startup_pairs": len(rows[None]) - 1,
             "steady_warmups": 1,
-            "steady_pairs": 3,
-            "k_values": [1, 11],
+            "steady_pairs": len(rows[steady[0]]) - 1,
+            "k_values": steady,
             "bootstrap_resamples": bench.BOOTSTRAP_RESAMPLES,
             "bootstrap_seed": bench.BOOTSTRAP_SEED,
             "warmups": "recorded, excluded from every statistic",
@@ -165,7 +186,7 @@ def summary_of(rows):
             for name, text in raw_texts(rows).items()
         },
     }
-    return bench.build_summary(meta, rows[None], {k: rows[k] for k in rows if k is not None})
+    return bench.build_summary(meta, rows[None], {k: rows[k] for k in steady})
 
 
 def make_summary(**values):
@@ -258,11 +279,10 @@ class TempDirTest(unittest.TestCase):
 
 def write_log(subject, events, size=None):
     """Write an audit log with these event types, padded to `size` bytes."""
-    lines = "".join(json.dumps({"event_type": event}) + "\n" for event in events)
+    lines = "".join(audit_line(event, seq) for seq, event in enumerate(events))
     if size is not None:
-        pad = size - len(lines) - len(', "pad": ""')
-        first = json.dumps({"event_type": events[0], "pad": "x" * pad}) + "\n"
-        lines = first + lines[lines.index("\n") + 1 :]
+        pad = "x" * (size - len(lines) - len('"pad":""'))
+        lines = lines.replace("{}", f'{{"pad":"{pad}"}}', 1)
         assert len(lines) == size
     subject.audit_dir.mkdir(exist_ok=True)
     (subject.audit_dir / "audit.jsonl").write_text(lines, encoding="utf-8")
@@ -346,7 +366,7 @@ class RunTest(TempDirTest):
         self.assertEqual(summary["binary_sha256"], bench.sha256_file(self.binary))
         self.assertEqual(summary["protocol"]["k_values"], [1, 3])
         self.assertEqual(summary["startup"]["diff_ms"]["n"], 4)
-        self.assertEqual(summary["startup"]["warmup_diff_ms"], [startup[0]["diff_ms"]])
+        self.assertEqual(summary["startup"]["warmup_diff_ms"], [startup[0]["diff_ns"] / 1e6])
         self.assertIn("fewer_pairs_than_default", summary["warnings"])
         everything = "".join(path.read_text(encoding="utf-8") for path in self.out.iterdir())
         self.assertNotIn(str(self.dir), everything)
@@ -390,7 +410,7 @@ class RunTest(TempDirTest):
             "sink not recorded": FAKE_TAINTLOCK.replace("taint_sink_allowed", "something_else"),
             "sink refused": FAKE_TAINTLOCK.replace('exec "$FAKE_GH" "$@"', "exit 126"),
             "no audit log": FAKE_TAINTLOCK.replace("exit \"$status\"", 'rm "$FAKE_LOG"'),
-            "no session end": FAKE_TAINTLOCK.replace('{"event_type":"session_end"}', "{}"),
+            "no session end": FAKE_TAINTLOCK.replace(audit_line("session_end").strip(), "{}"),
         }
         for name, script in cases.items():
             for mode in ([], ["--dry-run"]):
@@ -485,7 +505,7 @@ class OrderTest(TempDirTest):
 
         def record(argv, cwd, env):
             ran.append("B" if argv[0] == str(self.binary) else "A")
-            return {"wall_ms": 1.0, "max_rss_kib": 1}
+            return {"wall_ns": 1_000_000, "max_rss_kib": 1}
 
         subject = bench.Bench(self.binary, self.scratch)
         costs = {"audit_bytes": 99, "audit_records": 2, "sink_records": 0, "session_dir_bytes": 99}
@@ -520,7 +540,7 @@ class OrderTest(TempDirTest):
                 write_log(subject, ["session_start", "session_end"])
                 (self.scratch / "tl-left").mkdir()
                 (self.scratch / "tl-left" / "f").write_text("1234")
-            return {"wall_ms": 1.0, "max_rss_kib": 1}
+            return {"wall_ns": 1_000_000, "max_rss_kib": 1}
 
         with mock.patch.object(bench, "run_measured", record):
             pairs = [subject.run_pair(i, False, None, 1e9) for i in range(4)]
@@ -543,7 +563,7 @@ class OrderTest(TempDirTest):
                 def record(argv, cwd, env):
                     ran.append(argv[0] == str(self.binary))
                     write_log(subject, ["session_start", "session_end"])
-                    return {"wall_ms": 1.0, "max_rss_kib": 1}
+                    return {"wall_ns": 1_000_000, "max_rss_kib": 1}
 
                 with mock.patch.object(bench, "run_measured", record):
                     with mock.patch.object(bench.shutil, "rmtree", rmtree):
@@ -681,11 +701,11 @@ class StatisticsTest(unittest.TestCase):
         self.assertIn("**FAIL**", bench.render_markdown(bad, True))
 
     def test_statistics_are_not_rounded(self):
-        series = bench.summarize([bench.exact_ms(v) for v in (0.000001, 0.000002, 0.000004)], "x")
+        series = bench.summarize([bench.exact_ms(v) for v in (1, 2, 4)], "x")
         self.assertEqual((series["min"], series["p50"], series["max"]), (1e-6, 2e-6, 4e-6))
         self.assertEqual((series["p25"], series["p75"], series["iqr"]), (1.5e-6, 3e-6, 1.5e-6))
         self.assertAlmostEqual(series["mean"], 7e-6 / 3, places=20)
-        self.assertEqual(bench.added_ms(0.1, 0.300001), 0.200001)
+        self.assertEqual(bench.exact_ms(200_001), Fraction(200_001, 10**6))
 
     def test_display_shows_the_side_of_the_limit(self):
         cases = [
@@ -695,6 +715,33 @@ class StatisticsTest(unittest.TestCase):
         for value, shown in cases:
             self.assertEqual(bench.display(value, 5.0), shown)
         self.assertEqual(bench.display(5.000001), "5.00")
+
+    def test_display_never_rounds_a_fraction_onto_its_limit(self):
+        tiny = Fraction(1, 9826475912447)
+        cases = [
+            (1024 + tiny, "1024 + 1/9826475912447", "1024 + 1/9826475912447"),
+            # Floats lie closer together below 1024, so this one still has its own.
+            (1024 - tiny, "1023.9999999999999", "1023.9999999999999"),
+            (1024 - tiny / 8, "1024 - 1/78611807299576", "1024 - 1/78611807299576"),
+            (Fraction(1024), "1024.00", "1024.0"),
+            (1024 + Fraction(1, 300), "1024.0033333333333", "1024.0033333333333"),
+            (Fraction(1100), "1100.00", "1100.0"),
+        ]
+        for value, shown, precise in cases:
+            with self.subTest(value):
+                self.assertEqual(bench.display(value, 1024), shown)
+                self.assertEqual(bench.precise(value, 1024), precise)
+        self.assertEqual(bench.display(5 + tiny / 10**6, 5.0), "5 + 1/9826475912447000000")
+
+    def test_budgets_are_judged_on_exact_values(self):
+        tiny = Fraction(1, 10**30)
+        for sign, status in ((-1, "PASS"), (0, "PASS"), (1, "FAIL")):
+            exact = {name: Fraction(limit) + sign * tiny for name, limit in bench.BUDGETS.items()}
+            for name, budget in bench.judge_budgets(exact).items():
+                with self.subTest(name, sign=sign):
+                    self.assertEqual(budget["status"], status)
+                    self.assertEqual(budget["observed"], bench.BUDGETS[name])
+                    self.assertEqual(bench.exact_observed(budget), exact[name])
 
     def test_reading_at_the_rss_floor_is_flagged(self):
         self.assertIn("rss_at_harness_floor", make_summary(rss=5000)["warnings"])
@@ -721,13 +768,13 @@ class LimitTest(TempDirTest):
 
         def reading(argv, cwd, env):
             if argv[0] != str(self.binary):
-                return {"wall_ms": 2.0, "max_rss_kib": 5000}
+                return {"wall_ns": 2_000_000, "max_rss_kib": 5000}
             called = re.search(r"-lt (\d+) ", argv[-1])
             k = int(called.group(1)) if called else None
             subject = mock.Mock(audit_dir=Path(cwd) / ".taintlock")
             events = ["session_start", *["taint_sink_allowed"] * (k or 0), "session_end"]
             write_log(subject, events, 900 + 1024 * (k or 0) + (next(byte, 0) if k == 101 else 0))
-            return {"wall_ms": round(2.0 + next(diffs[k]), 6), "max_rss_kib": rss}
+            return {"wall_ns": ns(2.0 + next(diffs[k])), "max_rss_kib": rss}
 
         counts = ["--startup-warmups", 1, "--startup-pairs", 4, "--steady-warmups", 1]
         counts += ["--steady-pairs", len(added), "--k-values", "1,101"]
@@ -762,14 +809,74 @@ class LimitTest(TempDirTest):
             with self.subTest(name):
                 self.out = self.dir / f"out{number}"
                 summary, report, markdown = self.pipeline(**values)
+                budget = summary["budgets"][name]
+                exact = Fraction(*map(budget.pop("observed_exact").get, ("num", "den")))
+                self.assertGreater(exact, Fraction(bench.BUDGETS[name]))
+                self.assertEqual(float(exact), observed)
                 self.assertEqual(
-                    summary["budgets"][name],
-                    {"limit": bench.BUDGETS[name], "observed": observed, "status": "FAIL"},
+                    budget, {"limit": bench.BUDGETS[name], "observed": observed, "status": "FAIL"}
                 )
                 self.assertFalse(summary["all_budgets_met"])
                 limit = bench.BUDGETS[name]
                 self.assertIn(f"budget: {name} FAIL ({shown} <= {limit}?)", report)
                 self.assertIn(f"| `{name}` | <= {limit} | {shown} | **FAIL** |", markdown)
+
+
+class ExactSlopeTest(TempDirTest):
+    """An audit slope above 1024 by less than any float can hold next to 1024."""
+
+    def test_an_excess_that_no_float_holds_fails_from_the_rows_to_the_table(self):
+        rows = {None: make_rows()[None]}
+        for k in (1, 5000, 9999):
+            rows[k] = [raw_record(i, 1, k, 30.0 + k) for i in range(257)]
+            for i, row in enumerate(rows[k]):
+                records = k + 2 + (k == 9999 and i == 1)
+                size = 1024 * records + 900 - (k == 5000 and i == 1)
+                row.update(audit_records=records, audit_bytes=size, session_dir_bytes=size)
+        num, den = 1024 * 9826475912447 + 1, 9826475912447
+        self.assertEqual(num / den, 1024.0, "a float does not show the excess")
+
+        # The intervals take most of the time and are not in question, so this process computes each
+        # of them once. The two commands below compute all of them again.
+        intervals, compute = {}, bench.bootstrap_ci
+
+        def once(values, statistic, label):
+            if label not in intervals:
+                intervals[label] = compute(values, statistic, label)
+            return intervals[label]
+
+        patch = mock.patch.object(bench, "bootstrap_ci", once)
+        patch.start()
+        self.addCleanup(patch.stop)
+        summary = summary_of(rows)
+        name, shown = "audit_bytes_per_record", "1024 + 1/9826475912447"
+        self.assertEqual(
+            summary["budgets"][name],
+            {
+                "limit": 1024,
+                "observed": 1024.0,
+                "observed_exact": {"num": num, "den": den},
+                "status": "FAIL",
+            },
+        )
+        self.assertFalse(summary["all_budgets_met"])
+        path = self.write_result(summary, rows)
+        checked = self.cli("--check", path)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("statistics recomputed, equal", checked.stdout)
+        self.assertIn(f"budget: {name} FAIL ({shown} <= 1024?)", checked.stdout)
+        rendered = self.cli("--markdown", path)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertIn(f"| `{name}` | <= 1024 | {shown} | **FAIL** |", rendered.stdout)
+
+        # The float stays right, so only the comparison of the exact values can notice this.
+        summary["budgets"][name].update(observed_exact={"num": 1024, "den": 1}, status="PASS")
+        summary["all_budgets_met"] = all(
+            budget["status"] == "PASS" for budget in summary["budgets"].values()
+        )
+        self.assertEqual(bench.summary_problems(summary), [])
+        path.write_text(bench.canonical_json(summary), encoding="utf-8")
+        self.assert_both_refuse(path, "does not follow from the raw files")
 
 
 class CheckTest(TempDirTest):
@@ -818,7 +925,9 @@ class CheckTest(TempDirTest):
         summary = summary_of(rows)
         self.assertEqual(summary["budgets"]["audit_bytes_per_record"]["status"], "FAIL")
         summary["audit_bytes_per_record"] = 600.0
-        summary["budgets"]["audit_bytes_per_record"].update(observed=600.0, status="PASS")
+        summary["budgets"]["audit_bytes_per_record"].update(
+            observed=600.0, observed_exact={"num": 600, "den": 1}, status="PASS"
+        )
         summary["all_budgets_met"] = True
         self.assertEqual(bench.summary_problems(summary), [], "only the raw files can disprove it")
         path = self.write_result(summary, rows)
@@ -885,6 +994,11 @@ class CheckTest(TempDirTest):
             ("budgets", "startup_p50_ms", "limit"): 200.0,
             ("budgets", "startup_p50_ms", "status"): "FAIL",
             ("budgets", "per_check_p50_ms", "observed"): 1.0,
+            ("budgets", "per_check_p50_ms", "observed_exact", "num"): 5,
+            ("budgets", "per_check_p50_ms", "observed_exact", "den"): 0,
+            ("budgets", "per_check_p95_ms", "observed_exact"): {"num": 98, "den": 20},
+            ("budgets", "startup_p50_ms", "observed_exact"): {"num": 30.0, "den": 1},
+            ("budgets", "supervisor_max_rss_kib", "observed_exact", "den"): 2**300,
             ("all_budgets_met",): False,
             ("warnings",): [],
             ("raw_files", "raw-steady-k1.jsonl"): "short",
@@ -1026,7 +1140,7 @@ class CheckTest(TempDirTest):
                 self.assert_both_refuse(path, "")
                 raw = self.dir / "raw-startup.jsonl"
                 text = raw_texts(self.base_rows)[raw.name].replace(
-                    '"supervised_ms": 32.0', f'"supervised_ms": {number}', 1
+                    '"supervised_ns": 32000000', f'"supervised_ns": {number}', 1
                 )
                 raw.write_text(text)
                 summary = self.edited(("raw_files", raw.name), bench.sha256_file(raw))
@@ -1054,7 +1168,7 @@ class CheckTest(TempDirTest):
         raw = self.dir / "raw-startup.jsonl"
         for value in ('"/home/someone"', "999"):
             text = raw_texts(self.base_rows)[raw.name]
-            raw.write_text(text.replace('"plain_ms"', f'"plain_ms": {value}, "plain_ms"', 1))
+            raw.write_text(text.replace('"plain_ns"', f'"plain_ns": {value}, "plain_ns"', 1))
             summary = self.edited(("raw_files", raw.name), bench.sha256_file(raw))
             path.write_text(bench.canonical_json(summary))
             said = self.assert_both_refuse(path, "raw-startup.jsonl: not JSON lines")
@@ -1089,6 +1203,100 @@ class CheckTest(TempDirTest):
                         with contextlib.redirect_stderr(io.StringIO()):
                             with self.assertRaisesRegex(bench.HarnessError, "fewer"):
                                 bench.run_pairs(bench.Bench.__new__(bench.Bench), args, self.out)
+
+    def test_least_audit_bytes(self):
+        """The bound is the size of the shortest log that the writer in src/audit.rs can produce."""
+        self.assertEqual(
+            (bench.LEAST_START_BYTES, bench.LEAST_END_BYTES), (349, 347), "without the seq digit"
+        )
+        self.assertEqual((bench.LEAST_SINK_BYTES, bench.LEAST_OTHER_BYTES), (353, 333))
+        for k in (None, 1, 9, 10, 11, 101, 1200):
+            for others in (0, 1, 7, 100):
+                events = ["session_start", *["taint_sink_allowed"] * (k or 0), "session_end"]
+                lines = [audit_line(event, seq) for seq, event in enumerate(events)]
+                lines += [
+                    audit_line("x", len(events) + i, surface="mcp", decision="deny")
+                    for i in range(others)
+                ]
+                with self.subTest(k=k, others=others):
+                    least = bench.min_audit_bytes(k, len(lines))
+                    self.assertEqual(least, len("".join(lines).encode()))
+        # A median between two rows is not below the bound if neither row is.
+        for low, high in ((2, 3), (9, 12), (10, 11), (99, 102), (2, 1001)):
+            middle = (bench.min_audit_bytes(None, low) + bench.min_audit_bytes(None, high)) / 2
+            self.assertGreaterEqual(middle, bench.min_audit_bytes(None, (low + high) / 2))
+
+    def test_logs_smaller_than_the_writer_can_make_fail(self):
+        def resized(size_of):
+            rows = make_rows()
+            for k, records in rows.items():
+                for row in records:
+                    size = size_of(k, row["audit_records"])
+                    row.update(audit_bytes=size, session_dir_bytes=size)
+            return rows
+
+        sizes = {
+            "19 bytes per record": lambda k, n: 19 * n,
+            "event names only": lambda k, n: {None: 60, 1: 96, 11: 456}[k],
+            "one byte short": lambda k, n: int(bench.min_audit_bytes(k, n)) - 1,
+        }
+        for name, size_of in sizes.items():
+            with self.subTest(name):
+                rows = resized(size_of)
+                summary = summary_of(rows)
+                path = self.write_result(summary, rows)
+                said = self.assert_both_refuse(path, "fewer audit bytes than its records need")
+                for where in ("$.startup", "$.steady[0]", "$.steady[1]"):
+                    self.assertIn(f"{where}: fewer audit bytes", said)
+                # The medians alone are enough, without any raw file.
+                for raw in raw_texts(rows):
+                    (self.dir / raw).unlink()
+                self.assert_both_refuse(path, "fewer audit bytes", "--allow-missing-raw")
+
+        rows = resized(lambda k, n: int(bench.min_audit_bytes(k, n)))
+        code, out, _ = self.main("--check", self.write_result(summary_of(rows), rows))
+        self.assertEqual(code, 0, out)
+
+    def test_every_row_needs_the_least_audit_bytes(self):
+        # One row leaves the medians as they are, so the row itself has to be refused.
+        for k, index in ((None, 0), (None, 2), (1, 0), (1, 1), (11, 0), (11, 3)):
+            for extra in (0, 5):
+                for size_of in (lambda n: 19 * n, lambda n: int(bench.min_audit_bytes(k, n)) - 1):
+                    with self.subTest(k=k, index=index, extra=extra):
+                        rows = make_rows()
+                        row = rows[k][index]
+                        row["audit_records"] += extra
+                        row["audit_bytes"] = size_of(row["audit_records"])
+                        path = self.write_result(summary_of(rows), rows)
+                        problem = f":{index + 1}: fewer audit bytes than its records need"
+                        self.assertNotIn("$", self.assert_both_refuse(path, problem))
+
+    def test_times_that_are_not_whole_nanoseconds_fail(self):
+        good = raw_texts(self.base_rows)["raw-startup.jsonl"]
+        raw = self.dir / "raw-startup.jsonl"
+
+        def refused(text, problem):
+            self.assertNotEqual(text, good)
+            path = self.write(self.base)
+            raw.write_text(text, encoding="utf-8")
+            summary = self.edited(("raw_files", raw.name), bench.sha256_file(raw))
+            path.write_text(bench.canonical_json(summary), encoding="utf-8")
+            self.assert_both_refuse(path, problem)
+
+        def in_ms(record):
+            """The row with 102.0000000004 ms as an earlier format would have stored it."""
+            record = {key: v for key, v in record.items() if not key.endswith("_ns")}
+            return {**record, "plain_ms": 2.0, "supervised_ms": 102.0000000004, "diff_ms": 100.0}
+
+        rows = [in_ms(row) if i else row for i, row in enumerate(self.base_rows[None])]
+        refused("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), ":2.supervised_ns")
+        # The same time in nanoseconds, and floats that only look or round like whole numbers.
+        for value in ("102000000.0004", "32000000.0", "32000000.00000000000001", "3.2e7", '"1"'):
+            for field in ("plain_ns", "supervised_ns", "diff_ns"):
+                with self.subTest(value, field=field):
+                    refused(re.sub(rf'"{field}": \d+', f'"{field}": {value}', good), f".{field}:")
+        # The three values have to agree to the nanosecond.
+        refused(good.replace('"supervised_ns": 32000000', '"supervised_ns": 32000001'), ".diff_ns:")
 
     def test_text_that_is_not_canonical_json_fails(self):
         path = self.dir / "summary.json"
@@ -1125,9 +1333,8 @@ class CheckTest(TempDirTest):
             summary_path.write_text(bench.canonical_json(summary))
 
         def slower(records):
-            records[2]["supervised_ms"] = round(records[2]["supervised_ms"] + 1000, 6)
-            diff = records[2]["supervised_ms"] - records[2]["plain_ms"]
-            records[2]["diff_ms"] = round(diff, 6)
+            records[2]["supervised_ns"] += 10**9
+            records[2]["diff_ns"] += 10**9
 
         cases = {
             "consistent pair with another time": (slower, "does not follow from the raw files"),
@@ -1136,9 +1343,9 @@ class CheckTest(TempDirTest):
             "wrong order": (lambda records: records[1].update(order="plain_first"), "order"),
             "promoted warm-up": (lambda records: records[0].update(warmup=False), "warmup"),
             "wrong index": (lambda records: records[1].update(pair_index=2), "pair_index"),
-            "wrong difference": (lambda records: records[1].update(diff_ms=0.0), "diff_ms"),
+            "wrong difference": (lambda records: records[1].update(diff_ns=0), "diff_ns"),
             "smaller than a clock tick": (
-                lambda records: records[1].update(supervised_ms=1.00000001), "supervised_ms"
+                lambda records: records[1].update(supervised_ns=1000000.01), "supervised_ns"
             ),
             "extra field": (lambda records: records[0].update(note="x"), "not in the schema"),
         }

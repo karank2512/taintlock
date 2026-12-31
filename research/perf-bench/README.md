@@ -73,12 +73,21 @@ afterwards, with an empty home, a fixed environment and a stub `gh` that only ex
   reported next to it.
 * **Statistics.** p50, p95, interquartile range, and a 95% bootstrap interval (2000 resamples, fixed
   seed), so the same raw files always give the same summary.
-* **No rounding before a verdict.** Raw times are whole nanoseconds, and budgets are judged on the
-  unrounded values that the summary stores. Tables show two decimals, or every digit if a value is so
-  close to its limit that two decimals would hide the reason for its result.
+* **No rounding before a verdict.** Raw times are whole nanoseconds, stored as integers (`plain_ns`,
+  `supervised_ns`, `diff_ns`). A float in their place is refused, and the difference has to be exact.
+  Budgets are judged on exact fractions. The summary stores each judged value as `observed_exact`
+  (`num` / `den`, in lowest terms) next to `observed`, the nearest float, and a check compares both.
+  Tables show two decimals, or every digit of the float if two decimals would hide the reason for a
+  result. If the float would hide it too, they show the limit and the distance, such as
+  `1024 + 1/9826475912447`.
 * **Each supervised run is verified.** It must exit `0` and leave exactly K `taint_sink_allowed` audit
   records between one `session_start` and one `session_end`. Otherwise the benchmark stops and writes no
   summary. The same limits on counts and sizes hold for every raw row that is read, warm-ups included.
+* **A log has a least size.** `AuditLogger::append` in `src/audit.rs` writes ten fields per record as
+  compact JSON with a line feed. Without the digits of `seq` that is at least 349 bytes for
+  `session_start`, 347 for `session_end`, 353 for each `taint_sink_allowed` and 333 for any other
+  record. The digits of each `seq` are added. A raw row or a median below the sum is refused. The bound
+  counts `details` as empty, since its content depends on the version, so real records are larger.
 * **Audit size** is the slope of log bytes over log records.
 * **Retained session bytes** are the summed logical lengths of the files that a run leaves behind in
   `.taintlock/` and `tl-*`. They are not allocated disk blocks and not the peak use during the run.

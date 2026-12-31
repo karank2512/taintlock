@@ -53,10 +53,10 @@ RUN_LIMIT_S = 300
 # No accepted number is larger, so no statistic can overflow. A duration is far below its own bound,
 # since a command is stopped after RUN_LIMIT_S.
 MAX_NUMBER = 2**53
-MAX_MS = 1_000_000
+MAX_NS = 10**12
+# For the parts of an exact fraction. Sums over the accepted numbers stay far below it.
+MAX_FRACTION_PART = 2**256
 MAX_JSON_DEPTH = 32
-# No line of an audit log is shorter.
-MIN_RECORD_BYTES = len('{"event_type":"x"}\n')
 UNVERIFIED = "UNVERIFIED (raw files absent)"
 
 EXIT_FAILED = 1
@@ -119,17 +119,14 @@ class HostBusy(HarnessError):
 # Statistics
 
 
-# The point estimates are exact fractions until they are stored, so no rounding can move a value
-# across a budget. The bootstrap uses floats, since no budget depends on it.
+# The point estimates are exact fractions. Budgets are judged on them, and the summary stores each
+# judged value as a fraction next to the nearest float, so no rounding can move a value across a
+# budget. The bootstrap uses floats, since no budget depends on it.
 
 
-def exact_ms(value):
-    """A stored duration or difference as the whole number of nanoseconds that was measured."""
-    return Fraction(round(value * 1e6), 10**6)
-
-
-def added_ms(plain_ms, supervised_ms):
-    return float(exact_ms(supervised_ms) - exact_ms(plain_ms))
+def exact_ms(ns):
+    """A whole number of nanoseconds in milliseconds."""
+    return Fraction(ns, 10**6)
 
 
 def percentile(values, p):
@@ -158,7 +155,7 @@ def bootstrap_ci(values, statistic, label):
 
 
 def summarize(values, label):
-    """Statistics of exact values. Nothing is rounded beyond the storage as a float."""
+    """Statistics of exact values, each stored as the nearest float."""
     p25, p50, p75, p95 = (percentile(values, p) for p in (25, 50, 75, 95))
     return {
         "n": len(values),
@@ -321,7 +318,7 @@ def run_measured(argv, cwd, env):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     return {
-        "wall_ms": (ended - started) / 1e6,
+        "wall_ns": ended - started,
         "max_rss_kib": rss_to_kib(usage.ru_maxrss, platform.system()),
     }
 
@@ -476,9 +473,9 @@ class Bench:
             "load1m_before": before,
             "load1m_after": after,
             "high_load": max(before, after) > max_load1m,
-            "plain_ms": plain["wall_ms"],
-            "supervised_ms": supervised["wall_ms"],
-            "diff_ms": added_ms(plain["wall_ms"], supervised["wall_ms"]),
+            "plain_ns": plain["wall_ns"],
+            "supervised_ns": supervised["wall_ns"],
+            "diff_ns": supervised["wall_ns"] - plain["wall_ns"],
             "plain_max_rss_kib": plain["max_rss_kib"],
             "supervised_max_rss_kib": supervised["max_rss_kib"],
             **cost,
@@ -499,42 +496,44 @@ def summarize_block(records, label):
     def column(key):
         return [r[key] for r in measured]
 
-    def times(key):
-        return summarize([exact_ms(value) for value in column(key)], f"{label}:{key[:-3]}")
+    def times(name):
+        return summarize([exact_ms(ns) for ns in column(f"{name}_ns")], f"{label}:{name}")
 
     return {
         "pairs": len(measured),
         "plain_first_pairs": column("order").count("plain_first"),
         "high_load_pairs": sum(column("high_load")),
         "load1m_max": max(max(r["load1m_before"], r["load1m_after"]) for r in measured),
-        "diff_ms": times("diff_ms"),
-        "plain_ms": times("plain_ms"),
-        "supervised_ms": times("supervised_ms"),
+        "diff_ms": times("diff"),
+        "plain_ms": times("plain"),
+        "supervised_ms": times("supervised"),
         "plain_max_rss_kib": max(column("plain_max_rss_kib")),
         "supervised_max_rss_kib": max(column("supervised_max_rss_kib")),
         "audit_records_p50": float(percentile(column("audit_records"), 50)),
         "audit_bytes_p50": float(percentile(column("audit_bytes"), 50)),
         "session_dir_bytes_p50": float(percentile(column("session_dir_bytes"), 50)),
-        "warmup_diff_ms": [r["diff_ms"] for r in warmups],
+        "warmup_diff_ms": [float(exact_ms(r["diff_ns"])) for r in warmups],
     }
 
 
-def judge_budgets(startup, per_check, audit_slope, max_rss_kib):
-    observed = {
-        "startup_p50_ms": startup["diff_ms"]["p50"],
-        "per_check_p50_ms": per_check["p50"],
-        "per_check_p95_ms": per_check["p95"],
-        "audit_bytes_per_record": audit_slope,
-        "supervisor_max_rss_kib": max_rss_kib,
-    }
+def judge_budgets(exact):
+    """Judge exact values, by budget name: an int, or a Fraction. A float must never get here."""
     return {
         name: {
             "limit": limit,
-            "observed": observed[name],
-            "status": "PASS" if observed[name] <= limit else "FAIL",
+            "observed": exact[name] if type(exact[name]) is int else float(exact[name]),
+            "observed_exact": {"num": exact[name].numerator, "den": exact[name].denominator},
+            "status": "PASS" if exact[name] <= Fraction(limit) else "FAIL",
         }
         for name, limit in BUDGETS.items()
     }
+
+
+def exact_observed(budget):
+    """The value that a budget was judged on: an int for a count, else a fraction."""
+    exact = Fraction(budget["observed_exact"]["num"], budget["observed_exact"]["den"])
+    whole = type(budget["observed"]) is int and exact.denominator == 1
+    return exact.numerator if whole else exact
 
 
 def warnings_due(protocol, load, high_load_pairs, memory):
@@ -557,14 +556,14 @@ def build_summary(meta, startup_records, steady_records):
 
     # Pair i of every K ran in the same round, so a round gives one estimate that is free of the
     # startup cost and close in time.
-    rounds = list(zip(*([exact_ms(r["diff_ms"]) for r in measured[k]] for k in ks)))
+    rounds = list(zip(*([exact_ms(r["diff_ns"]) for r in measured[k]] for k in ks)))
     span = ks[-1] - ks[0]
-    per_check = summarize([(r[-1] - r[0]) / span for r in rounds], "per_check")
+    per_call = [(r[-1] - r[0]) / span for r in rounds]
     # Every round has the same K values, so the pooled OLS slope is the mean of the round slopes.
     round_slopes = [ols_slope(ks, r) for r in rounds]
     pooled = [r for k in ks for r in measured[k]]
-    audit_slope = float(
-        ols_slope([r["audit_records"] for r in pooled], [r["audit_bytes"] for r in pooled])
+    audit_slope = ols_slope(
+        [r["audit_records"] for r in pooled], [r["audit_bytes"] for r in pooled]
     )
 
     blocks = [startup, *steady]
@@ -573,7 +572,16 @@ def build_summary(meta, startup_records, steady_records):
         "harness_floor_kib": max(block["plain_max_rss_kib"] for block in blocks),
     }
     noisy = sum(block["high_load_pairs"] for block in blocks)
-    budgets = judge_budgets(startup, per_check, audit_slope, memory["supervisor_max_rss_kib"])
+    startup_diffs = [exact_ms(r["diff_ns"]) for r in startup_records if not r["warmup"]]
+    budgets = judge_budgets(
+        {
+            "startup_p50_ms": percentile(startup_diffs, 50),
+            "per_check_p50_ms": percentile(per_call, 50),
+            "per_check_p95_ms": percentile(per_call, 95),
+            "audit_bytes_per_record": audit_slope,
+            "supervisor_max_rss_kib": memory["supervisor_max_rss_kib"],
+        }
+    )
 
     return {
         **meta,
@@ -584,11 +592,11 @@ def build_summary(meta, startup_records, steady_records):
         "per_check": {
             "k_low": ks[0],
             "k_high": ks[-1],
-            "ms": per_check,
+            "ms": summarize(per_call, "per_check"),
             "ols_ms": float(sum(round_slopes) / len(round_slopes)),
             "ols_ms_ci95": bootstrap_ci(round_slopes, statistics.fmean, "per_check:ols"),
         },
-        "audit_bytes_per_record": audit_slope,
+        "audit_bytes_per_record": float(audit_slope),
         "memory": memory,
         "budgets": budgets,
         "all_budgets_met": all(b["status"] == "PASS" for b in budgets.values()),
@@ -727,14 +735,20 @@ def is_positive_count(value):
 
 
 def is_whole_ns(value):
-    """Milliseconds from a clock that counts nanoseconds. Allows for the last digits of a float."""
-    return (
-        is_number(value) and abs(value) <= MAX_MS and abs(value * 1e6 - round(value * 1e6)) < 1e-3
-    )
+    """The clock counts nanoseconds, so a time is a JSON integer. A float is refused, even 1.0."""
+    return type(value) is int and abs(value) <= MAX_NS
 
 
 def is_duration(value):
-    return is_whole_ns(value) and round(value * 1e6) > 0
+    return is_whole_ns(value) and value > 0
+
+
+def is_numerator(value):
+    return type(value) is int and abs(value) <= MAX_FRACTION_PART
+
+
+def is_denominator(value):
+    return is_numerator(value) and value > 0
 
 
 def is_size(value):
@@ -827,9 +841,9 @@ RAW_SCHEMA = {
     "load1m_before": is_size,
     "load1m_after": is_size,
     "high_load": is_bool,
-    "plain_ms": is_duration,
-    "supervised_ms": is_duration,
-    "diff_ms": is_whole_ns,
+    "plain_ns": is_duration,
+    "supervised_ns": is_duration,
+    "diff_ns": is_whole_ns,
     "plain_max_rss_kib": is_positive_count,
     "supervised_max_rss_kib": is_positive_count,
     "audit_bytes": is_count,
@@ -886,6 +900,7 @@ SUMMARY_SCHEMA = {
         name: {
             "limit": exactly(limit),
             "observed": is_number,
+            "observed_exact": {"num": is_numerator, "den": is_denominator},
             "status": exactly("PASS", "FAIL"),
         }
         for name, limit in BUDGETS.items()
@@ -995,14 +1010,19 @@ def invariant_problems(summary):
     if memory["harness_floor_kib"] != max(b["plain_max_rss_kib"] for b in all_blocks):
         problems.append("$.memory.harness_floor_kib: is not the maximum of the blocks")
 
-    budgets = judge_budgets(
-        summary["startup"],
-        per_check["ms"],
-        summary["audit_bytes_per_record"],
-        memory["supervisor_max_rss_kib"],
-    )
+    # The exact values are in the budgets only. Each has to round to the statistic that it is.
+    stated = {
+        "startup_p50_ms": summary["startup"]["diff_ms"]["p50"],
+        "per_check_p50_ms": per_check["ms"]["p50"],
+        "per_check_p95_ms": per_check["ms"]["p95"],
+        "audit_bytes_per_record": summary["audit_bytes_per_record"],
+        "supervisor_max_rss_kib": memory["supervisor_max_rss_kib"],
+    }
+    exact = {name: exact_observed(budget) for name, budget in summary["budgets"].items()}
+    budgets = judge_budgets(exact)
     for name, budget in budgets.items():
-        if summary["budgets"][name] != budget:
+        # This also refuses a fraction that is not in lowest terms.
+        if summary["budgets"][name] != budget or budget["observed"] != stated[name]:
             problems.append(f"$.budgets.{name}: does not follow from the results")
     if summary["all_budgets_met"] != all(b["status"] == "PASS" for b in budgets.values()):
         problems.append("$.all_budgets_met: does not follow from the budgets")
@@ -1023,12 +1043,58 @@ def invariant_problems(summary):
     return problems
 
 
+def least_record_bytes(event_type, surface, decision):
+    """Bytes of the shortest audit line of this kind, line feed included, digits of `seq` not.
+
+    `AuditLogger::append` in src/audit.rs writes every field of `AuditRecord` as compact JSON and
+    adds a line feed. The hashes, the time stamp and the session id of `taintlock run` have a fixed
+    length. What `details` holds depends on the version, so it counts as an empty object.
+    """
+    record = {
+        "decision": decision,
+        "details": {},
+        "entry_hash": "0" * 64,
+        "event_type": event_type,
+        "owasp_tag": "NONE",
+        "prev_hash": "0" * 64,
+        "seq": 0,
+        "session_id": "sess_" + "0" * 16,
+        "surface": surface,
+        "timestamp": "2000-01-01T00:00:00.000000000Z",
+    }
+    return len(json.dumps(record, separators=(",", ":")) + "\n") - len("0")
+
+
+LEAST_START_BYTES = least_record_bytes("session_start", "sandbox", "info")
+LEAST_END_BYTES = least_record_bytes("session_end", "sandbox", "info")
+LEAST_SINK_BYTES = least_record_bytes("taint_sink_allowed", "shell", "allow")
+# Any other record: the shortest name that is not empty, and the shortest value of each enum.
+LEAST_OTHER_BYTES = least_record_bytes("x", "mcp", "info")
+
+
+def min_audit_bytes(k, audit_records):
+    """The fewest bytes of a log with one start, one end, `k` allowed sinks and other records.
+
+    `k` is None for startup. Between whole numbers this is linear, and its slope never falls. So it
+    also holds for the medians of rows that each respect it, where a count can end in .5.
+    """
+    sinks, records = k or 0, Fraction(audit_records)
+    # The digits of `seq` from 0 to `records` - 1: one each, and one more from each power of ten on.
+    digits, power = records, 10
+    while power < records:
+        digits += records - power
+        power *= 10
+    others = max(records - sinks - 2, 0)
+    fixed = LEAST_START_BYTES + LEAST_END_BYTES + sinks * LEAST_SINK_BYTES
+    return fixed + others * LEAST_OTHER_BYTES + digits
+
+
 def cost_problems(cost, k):
     """Sizes and counts that no successful session can leave. `k` is None for startup."""
     problems = []
     if cost["audit_records"] < (k or 0) + 2:
         problems.append("fewer audit records than the sinks, the start and the end")
-    if cost["audit_bytes"] < MIN_RECORD_BYTES * cost["audit_records"] or cost["audit_bytes"] <= 0:
+    if cost["audit_bytes"] < min_audit_bytes(k, cost["audit_records"]):
         problems.append("fewer audit bytes than its records need")
     if cost["session_dir_bytes"] < cost["audit_bytes"]:
         problems.append("fewer session bytes than audit bytes")
@@ -1048,7 +1114,7 @@ def one_record_problems(record, k, index, warmups, max_load1m, where):
         "warmup": index < warmups,
         "order": "plain_first" if index % 2 == 0 else "supervised_first",
         "high_load": max(record["load1m_before"], record["load1m_after"]) > max_load1m,
-        "diff_ms": added_ms(record["plain_ms"], record["supervised_ms"]),
+        "diff_ns": record["supervised_ns"] - record["plain_ns"],
     }
     problems = [f"{where}.{key}: unexpected" for key, v in expected.items() if record[key] != v]
     return problems + [f"{where}: {problem}" for problem in cost_problems(record, k)]
@@ -1139,7 +1205,8 @@ def command_check(path, allow_missing_raw):
         return EXIT_FAILED
     for name, budget in summary["budgets"].items():
         status = budget["status"] if verified else UNVERIFIED
-        print(f"budget: {name} {status} ({budget['observed']} <= {budget['limit']}?)")
+        shown = precise(exact_observed(budget), budget["limit"])
+        print(f"budget: {name} {status} ({shown} <= {budget['limit']}?)")
     if verified:
         print("raw files: statistics recomputed, equal")
         print("check: PASS (this says that the files are consistent, not that the budgets are met)")
@@ -1156,28 +1223,49 @@ def table(header, rows):
     return ["| " + " | ".join(str(cell) for cell in line) + " |" for line in lines] + [""]
 
 
-def display(value, limit=None):
-    """Two decimals, or every digit if two would hide on which side of its limit a value is."""
+def same_side(shown, value, limit):
+    """If a rounded number is above, at or below the limit just as the exact value is."""
+    return (shown > limit, shown < limit) == (value > limit, value < limit)
+
+
+def precise(value, limit):
+    """A number with every digit of its float, or as limit and distance if a float would hide it."""
     if type(value) is int:
         return str(value)
-    short = f"{value:.2f}"
-    if limit is None or value == limit:
+    if same_side(float(value), value, limit):
+        return repr(float(value))
+    distance = value - Fraction(limit)
+    return f"{Fraction(limit)} {'+' if distance > 0 else '-'} {abs(distance)}"
+
+
+def display(value, limit=None):
+    """Two decimals, or more if two would hide on which side of its limit a value is."""
+    if type(value) is int:
+        return str(value)
+    short = f"{float(value):.2f}"
+    if limit is None or same_side(float(short), value, limit):
         return short
-    same_side = float(short) > limit if value > limit else float(short) < limit
-    return short if same_side else repr(value)
+    return precise(value, limit)
 
 
 def interval(pair):
     return f"{pair[0]:.2f} to {pair[1]:.2f}"
 
 
-def series_row(name, series, p50_limit=None, p95_limit=None):
+def series_row(name, series, p50_budget=None, p95_budget=None):
+    """A row of a time table. A percentile with a budget shows the exact value that was judged."""
+
+    def cell(key, budget):
+        if budget is None:
+            return display(series[key])
+        return display(exact_observed(budget), budget["limit"])
+
     return [
         name,
         series["n"],
-        display(series["p50"], p50_limit),
+        cell("p50", p50_budget),
         interval(series["p50_ci95"]),
-        display(series["p95"], p95_limit),
+        cell("p95", p95_budget),
         interval(series["p95_ci95"]),
         display(series["iqr"]),
     ]
@@ -1187,7 +1275,7 @@ def render_markdown(summary, verified):
     host, protocol, load = summary["platform"], summary["protocol"], summary["load"]
     blocks = [("startup", summary["startup"])]
     blocks += [(f"K = {block['k']}", block) for block in summary["steady"]]
-    per_check, memory = summary["per_check"], summary["memory"]
+    per_check, memory, budgets = summary["per_check"], summary["memory"], summary["budgets"]
     span = f"K = {per_check['k_low']} to {per_check['k_high']}"
     system = f"{host['system']} {host['kernel']}, {host['machine']}, {host['cpus']} CPUs"
 
@@ -1237,22 +1325,22 @@ def render_markdown(summary, verified):
             [
                 f"`{name}`",
                 f"<= {b['limit']}",
-                display(b["observed"], b["limit"]),
+                display(exact_observed(b), b["limit"]),
                 f"**{b['status'] if verified else UNVERIFIED}**",
             ]
-            for name, b in ((name, summary["budgets"][name]) for name in BUDGETS)
+            for name, b in ((name, budgets[name]) for name in BUDGETS)
         ],
     )
     header = ["Series", "Pairs", "p50", "p50 95% CI", "p95", "p95 95% CI", "IQR"]
     out += [f"### Added time per run, supervised minus plain (ms){mark}", ""]
-    startup_limits = {"startup": BUDGETS["startup_p50_ms"]}
+    judged = {"startup": budgets["startup_p50_ms"]}
     out += table(
         header,
-        [series_row(name, block["diff_ms"], startup_limits.get(name)) for name, block in blocks],
+        [series_row(name, block["diff_ms"], judged.get(name)) for name, block in blocks],
     )
     out += [f"### Added time per gated call (ms){mark}", ""]
-    limits = BUDGETS["per_check_p50_ms"], BUDGETS["per_check_p95_ms"]
-    out += table(header, [series_row(span, per_check["ms"], *limits)])
+    judged = budgets["per_check_p50_ms"], budgets["per_check_p95_ms"]
+    out += table(header, [series_row(span, per_check["ms"], *judged)])
     out += [
         f"Least squares slope over all K: {per_check['ols_ms']:.2f} "
         f"(95% CI {interval(per_check['ols_ms_ci95'])}).",
@@ -1453,7 +1541,8 @@ def command_bench(args):
     with open(args.out / SUMMARY_NAME, "x", encoding="utf-8") as handle:
         handle.write(canonical_json(summary))
     for name, budget in summary["budgets"].items():
-        progress(f"{name}: {budget['observed']} (limit {budget['limit']}) {budget['status']}")
+        shown = precise(exact_observed(budget), budget["limit"])
+        progress(f"{name}: {shown} (limit {budget['limit']}) {budget['status']}")
     for warning in summary["warnings"]:
         progress(f"warning: {warning}")
     return 0
