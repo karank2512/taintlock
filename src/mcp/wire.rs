@@ -7,6 +7,8 @@ use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visi
 use serde_json::{Map, Number, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+use crate::lockfile::canonical_json_string;
+
 /// One step of reading lines from a peer.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Line {
@@ -196,7 +198,7 @@ impl<'de> Visitor<'de> for StrictValue<'_> {
 pub(super) enum ServerMessage<'a> {
     Request,
     Notification { method: &'a str },
-    Response { id: &'a Value },
+    Response { id: &'a Value, has_result: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,8 +218,45 @@ pub(super) fn classify_server_message(msg: &Value) -> Result<ServerMessage<'_>, 
             Some(_) => ServerMessage::Request,
             None => ServerMessage::Notification { method },
         }),
-        (None, Some(id)) if has_result != has_error => Ok(ServerMessage::Response { id }),
+        (None, Some(id)) if has_result != has_error => {
+            Ok(ServerMessage::Response { id, has_result })
+        }
         _ => Err(ShapeError::InvalidShape),
+    }
+}
+
+/// Key under which a request waits for its response. Two spellings of one integer, such as `7`
+/// and `7.0`, have the same key. A string never has the key of a number.
+pub(super) fn id_key(id: &Value) -> String {
+    match id {
+        Value::String(text) => format!("s:{text}"),
+        Value::Number(number) => integer_digits(number)
+            .map_or_else(|| format!("j:{number}"), |digits| format!("n:{digits}")),
+        other => {
+            let text = canonical_json_string(other).unwrap_or_else(|_| other.to_string());
+            format!("j:{text}")
+        }
+    }
+}
+
+/// Decimal digits of a number that is an integer in value. A float counts only up to 2^53, where
+/// every integer has its own float.
+fn integer_digits(number: &Number) -> Option<String> {
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    if number.is_i64() || number.is_u64() {
+        return Some(number.to_string());
+    }
+    let float = number.as_f64()?;
+    (float.fract() == 0.0 && float.abs() <= MAX_EXACT).then(|| (float as i64).to_string())
+}
+
+/// What an id is, for a record that must not repeat the id itself.
+pub(super) fn id_type(id: &Value) -> &'static str {
+    match id {
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Null => "null",
+        _ => "other",
     }
 }
 
@@ -545,7 +584,10 @@ mod tests {
                     }
                     (true, false, true, false) | (true, false, false, true) => {
                         kinds[2] += 1;
-                        Ok(ServerMessage::Response { id: &msg["id"] })
+                        Ok(ServerMessage::Response {
+                            id: &msg["id"],
+                            has_result: result,
+                        })
                     }
                     _ => {
                         kinds[3] += 1;
@@ -569,6 +611,71 @@ mod tests {
                 Err(ShapeError::NotAnObject),
                 "{other}"
             );
+        }
+    }
+
+    fn key(id: &str) -> String {
+        id_key(&serde_json::from_str(id).unwrap())
+    }
+
+    #[test]
+    fn an_id_has_one_key_for_all_spellings_of_its_value() {
+        for (left, right) in [
+            ("7", "7.0"),
+            ("7", "7e0"),
+            ("7", "70e-1"),
+            ("7", "7.00"),
+            ("0", "-0"),
+            ("0", "-0.0"),
+            ("-12", "-1.2e1"),
+            ("9007199254740992", "9007199254740992.0"),
+            ("-9007199254740992", "-9007199254740992.0"),
+            (r#""a""#, r#""\u0061""#),
+        ] {
+            assert_eq!(key(left), key(right), "{left} {right}");
+        }
+
+        let different = [
+            "7",
+            "-7",
+            "7.5",
+            r#""7""#,
+            r#""7.0""#,
+            r#""n:7""#,
+            r#""s:7""#,
+            r#""j:null""#,
+            "null",
+            r#""null""#,
+            "true",
+            "false",
+            "[7]",
+            "[]",
+            "{}",
+            r#"{"a":7}"#,
+            "9007199254740992",
+            "9007199254740993",
+            "18446744073709551615",
+            "18446744073709551614",
+            "18446744073709551616",
+            "1e300",
+        ];
+        let keys: std::collections::BTreeSet<_> = different.iter().map(|id| key(id)).collect();
+        assert_eq!(keys.len(), different.len(), "{keys:?}");
+        assert_eq!(key("18446744073709551615"), "n:18446744073709551615");
+    }
+
+    #[test]
+    fn an_id_type_is_one_of_four_words() {
+        for (id, expected) in [
+            (json!(7), "number"),
+            (json!(7.5), "number"),
+            (json!("7"), "string"),
+            (Value::Null, "null"),
+            (json!(true), "other"),
+            (json!([7]), "other"),
+            (json!({}), "other"),
+        ] {
+            assert_eq!(id_type(&id), expected, "{id}");
         }
     }
 }

@@ -27,7 +27,7 @@ use crate::provenance::{
 };
 use crate::scrubber::ScrubRuleSet;
 use crate::taint::{SinkAction, SinkKind};
-use wire::{BoundedLines, Line, ParseError, ServerMessage, ShapeError};
+use wire::{id_key, BoundedLines, Line, ParseError, ServerMessage, ShapeError};
 
 pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
 pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
@@ -645,7 +645,7 @@ where
 
     // Reusing an id that is still in flight would make responses attributable to the wrong read.
     if let Some(id) = &raw_id {
-        if pending.contains_key(&id_map_key(id)) {
+        if pending.contains_key(&id_key(id)) {
             write_jsonrpc_error(
                 client_out,
                 id.clone(),
@@ -661,7 +661,7 @@ where
     match method {
         Some("tools/list") => {
             if let Some(id) = raw_id {
-                let key = id_map_key(&id);
+                let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsList { raw_id: id });
             }
             write_raw_line(child_stdin, raw_line).await?;
@@ -808,7 +808,7 @@ where
             }
 
             if let Some(id) = raw_id {
-                let key = id_map_key(&id);
+                let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsCall { tool_name });
             }
             write_raw_line(child_stdin, line_to_forward.as_deref().unwrap_or(raw_line)).await?;
@@ -816,13 +816,13 @@ where
         Some("resources/read") => {
             if let Some(id) = raw_id {
                 let uri = msg.pointer("/params/uri").cloned().unwrap_or(Value::Null);
-                pending.insert(id_map_key(&id), PendingCall::ResourcesRead { uri });
+                pending.insert(id_key(&id), PendingCall::ResourcesRead { uri });
             }
             write_raw_line(child_stdin, raw_line).await?;
         }
         _ => {
             if let Some(id) = raw_id {
-                pending.insert(id_map_key(&id), PendingCall::Other);
+                pending.insert(id_key(&id), PendingCall::Other);
             }
             write_raw_line(child_stdin, raw_line).await?;
         }
@@ -912,7 +912,7 @@ where
     }
 
     if let Some(id) = raw_id {
-        let key = id_map_key(&id);
+        let key = id_key(&id);
         pending.insert(key, PendingCall::ToolsCall { tool_name });
     }
     write_raw_line(child_stdin, &outbound_line).await
@@ -931,14 +931,14 @@ fn matching_cancel_request_id(raw_line: &str) -> Option<String> {
     if req_id.is_null() {
         return None;
     }
-    Some(id_map_key(req_id))
+    Some(id_key(req_id))
 }
 
 fn is_matching_cancel(raw_line: &str, pending_raw_id: Option<&Value>) -> bool {
     let Some(pending_id) = pending_raw_id else {
         return false;
     };
-    matching_cancel_request_id(raw_line).as_deref() == Some(id_map_key(pending_id).as_str())
+    matching_cancel_request_id(raw_line).as_deref() == Some(id_key(pending_id).as_str())
 }
 
 fn find_matching_cancel(
@@ -946,7 +946,7 @@ fn find_matching_cancel(
     pending_raw_id: Option<&Value>,
 ) -> Option<usize> {
     let pending_id = pending_raw_id?;
-    let target_key = id_map_key(pending_id);
+    let target_key = id_key(pending_id);
     queued
         .iter()
         .position(|line| matching_cancel_request_id(line).as_deref() == Some(target_key.as_str()))
@@ -992,7 +992,7 @@ where
         },
     })?;
 
-    let id = match message {
+    let (id, has_result) = match message {
         // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
         ServerMessage::Notification {
             method: "notifications/tools/list_changed",
@@ -1018,9 +1018,8 @@ where
             write_raw_line(client_out, &outbound).await?;
             return Ok(());
         }
-        ServerMessage::Response { id } => id,
+        ServerMessage::Response { id, has_result } => (id, has_result),
     };
-    let id_key = id_map_key(id);
 
     // Handle responses to our internal anti-rug-pull verification probes.
     if let Some(id_str) = id.as_str() {
@@ -1044,7 +1043,7 @@ where
         }
     }
 
-    match pending.remove(&id_key) {
+    match pending.remove(&id_key(id)) {
         Some(PendingCall::ToolsList { raw_id }) => {
             if msg.get("error").is_some() {
                 write_raw_line(client_out, raw_line).await?;
@@ -1073,10 +1072,29 @@ where
             let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
-        Some(PendingCall::Other) | None => {
+        Some(PendingCall::Other) => {
             let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
+        // JSON-RPC 2.0 section 5: an error has a null id when the server could not read the id
+        // of a request. It answers no read and carries no result.
+        None if id.is_null() && !has_result => {
+            let outbound = maybe_scrub_line(raw_line, options)?;
+            write_raw_line(client_out, &outbound).await?;
+        }
+        // The client may match ids by other rules than the proxy does. A response that the proxy
+        // cannot match was not classified, so it is not forwarded.
+        None => record_audit(
+            options,
+            "mcp_unsolicited_response_dropped",
+            OwaspTag::Asi04,
+            AuditDecision::Deny,
+            json!({
+                "server": options.server_name,
+                "reason": "no_matching_request",
+                "id_type": wire::id_type(id)
+            }),
+        )?,
     }
 
     Ok(())
@@ -1370,10 +1388,6 @@ fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> Result<String>
     } else {
         Ok(raw_line.to_string())
     }
-}
-
-fn id_map_key(id: &Value) -> String {
-    canonical_json_string(id).unwrap_or_else(|_| id.to_string())
 }
 
 async fn write_raw_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {

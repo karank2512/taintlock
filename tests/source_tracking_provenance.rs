@@ -1437,3 +1437,98 @@ impl Session {
         fs::read_to_string(self.root().join("received")).unwrap()
     }
 }
+
+/// Each `id_type` in the records of dropped responses, after checking the rest of the record.
+fn dropped(s: &Session) -> Vec<String> {
+    s.records("mcp_unsolicited_response_dropped")
+        .iter()
+        .map(|record| {
+            assert_eq!(record["decision"], "deny");
+            let id_type = &record["details"]["id_type"];
+            assert_eq!(
+                record["details"],
+                json!({"server": "docs", "reason": "no_matching_request", "id_type": id_type})
+            );
+            id_type.as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+fn answer_with_id(id: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{TRUSTED_RESULT}}}"#) + "\n"
+}
+
+/// The server sends `stray` lines and the answer to request 7 in the given order. Only the
+/// answer may arrive, and every stray line must be recorded.
+async fn assert_only_the_answer_arrives(before: &[&str], after: &[String], id_types: &[&str]) {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let answer = answer_with_id("7");
+    let stray: String = before.iter().map(|id| answer_with_id(id)).collect();
+    let sent = format!("{stray}{answer}{}", after.concat());
+    let request = call(7, "read_document", "k").to_string();
+    let seen = s.exchange(&[request], &[step(sent)], false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+    assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+    assert_eq!(dropped(&s), id_types);
+    let reads = s.reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["classification"], "trusted");
+    assert!(s.push_allowed().await);
+}
+
+#[tokio::test]
+async fn a_response_whose_id_has_another_type_is_dropped() {
+    assert_only_the_answer_arrives(&[r#""7""#], &[], &["string"]).await;
+}
+
+#[tokio::test]
+async fn a_response_without_a_request_is_dropped() {
+    let ids = ["8", "7.5", "[7]", "true", "null"];
+    let id_types = ["number", "number", "other", "other", "null"];
+    assert_only_the_answer_arrives(&ids, &[], &id_types).await;
+}
+
+#[tokio::test]
+async fn a_second_response_to_one_request_is_dropped() {
+    let second = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#.to_string() + "\n";
+    assert_only_the_answer_arrives(&[], &[second], &["number"]).await;
+}
+
+#[tokio::test]
+async fn an_id_is_matched_by_value_not_by_spelling() {
+    let mut wrong = Vec::new();
+    for id in ["7.0", "7e0", "70e-1"] {
+        let s = Session::start("trusted", "").await;
+        let answer = answer_with_id(id);
+        let request = call(7, "read_issue", "k").to_string();
+        let seen = s.exchange(&[request], &[step(&answer)], false).await;
+        assert!(seen.succeeded(), "{id}: {:?}", seen.ended);
+        assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+        let classes: Vec<_> = s
+            .reads()
+            .iter()
+            .map(|read| read["classification"].clone())
+            .collect();
+        let allowed = s.push_allowed().await;
+        if classes != ["untrusted"] || allowed {
+            wrong.push(format!("{id}: reads {classes:?}, push allowed {allowed}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn an_error_without_a_request_id_is_delivered() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let error = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"x"}}"#;
+    let request = call(7, "read_document", "k").to_string();
+    let steps = [step(format!("{error}\n"))];
+    let seen = s.exchange(&[request], &steps, false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+    assert_eq!(
+        String::from_utf8(seen.delivered).unwrap(),
+        format!("{error}\n")
+    );
+    assert!(s.reads().is_empty());
+    assert!(dropped(&s).is_empty());
+}
