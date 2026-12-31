@@ -3,8 +3,9 @@
 Builds and tests an **UNSIGNED** TaintLock preview bundle for the machine it runs on. Nothing
 here signs, tags, uploads or needs root. On macOS 27.2.1 (Apple silicon), the builder tests
 (22/22), bundle build, clean-install verifier (30/30) and local tarball installation via the
-root `install.sh` passed; live GitHub downloads and redirects, browser Gatekeeper behavior and
-two-clone reproducibility on macOS remain **UNVERIFIED**. The latest published bundles are on the
+root `install.sh` passed. The live download of v0.1.1 passed on [one hosted macOS 15.8.3
+runner](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477). Browser Gatekeeper behavior
+and two-clone reproducibility on macOS remain **UNVERIFIED**. The latest published bundles are on the
 [v0.1.1 release](https://github.com/karank2512/taintlock/releases/tag/v0.1.1). See
 [docs/VERSIONING.md](../../docs/VERSIONING.md) for version labels.
 
@@ -150,8 +151,10 @@ The manifest is not edited after the build. The verifier writes a separate repor
 ## Known gaps
 
 * On macOS 27.2.1 (Apple silicon), the arm64 bundle build, clean-install verifier (30/30) and local
-  tarball installation via the root `install.sh` passed; live GitHub downloads and redirects,
-  browser quarantine/Gatekeeper prompts and two-clone reproducibility on macOS remain UNVERIFIED.
+  tarball installation via the root `install.sh` passed, and so did the live download of v0.1.1 on
+  [one hosted macOS 15.8.3 runner](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477).
+  Browser quarantine/Gatekeeper prompts and two-clone reproducibility
+  on macOS remain UNVERIFIED.
 * The bundled `README.md` is the repository's own file with its links to files outside the bundle
   pointed at GitHub, at the bundle's source commit. They resolve only once that commit is on GitHub,
   and need a network connection. The published v0.1.0 bundles were built before this change, so the

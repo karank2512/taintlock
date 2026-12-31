@@ -239,6 +239,7 @@ Live model testing is limited to one Claude Code test and one Codex test, both o
   not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
   Ubuntu 24.04).
 * **macOS arm64:** checked on macOS 27.2.1, from source and with a locally built bundle. The
-  download of the published binary is UNVERIFIED on a Mac. The home-directory and sibling-directory
+  download of the published v0.1.1 binary was checked on [one GitHub-hosted macOS 15.8.3
+  runner](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477) only. The home-directory and sibling-directory
   restrictions above are Linux behaviour: Seatbelt uses a deny-list for reads.
 * **Windows:** not supported.
