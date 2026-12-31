@@ -5,51 +5,68 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
-Not part of the published v0.1.0 binaries. Builds from `main` still report `0.1.0`; see
-[docs/VERSIONING.md](docs/VERSIONING.md#first-public-release).
+Nothing yet.
 
-### Changed
+## [0.1.1] - 2026-12-31
 
-* `taintlock mcp-proxy` started outside `taintlock run` (with no supervisor IPC attached) now
-  fails closed for MCP tools classified as `external_write` or `exec`: it refuses those calls with
-  JSON-RPC error `-32002` and a message directing the user to start the client under
-  `taintlock run`, and records `mcp_sink_denied`. Previously, unsupervised `mcp-proxy` runs let
-  `external_write` and `exec` tools through without gating. Schema pinning (`tools/list`) and
-  read-only tools (`sink: none`, `sink: local_read`) still run standalone.
-* `taintlock mcp-wrap` now prints a note reminding users to start their MCP client under
-  `taintlock run` for taint tracking and write gating, and that `external_write` and `exec` tools
-  are refused outside `taintlock run`.
+Unsigned, experimental prerelease. **Upgrade if you run `taintlock mcp-proxy` or use `mcp-wrap`.** In
+v0.1.0, an MCP proxy started outside `taintlock run` lets external writes through.
+
+### Security
+
+* `taintlock mcp-proxy` started outside `taintlock run` (with no supervisor IPC attached) now fails
+  closed for MCP tools classified as `external_write` or `exec`. It refuses those calls with JSON-RPC
+  error `-32002` and a message directing the user to start the client under `taintlock run`, and
+  records `mcp_sink_denied`. v0.1.0 let these calls through without gating. Schema pinning
+  (`tools/list`) and read-only tools (`sink: none`, `sink: local_read`) still run standalone. (#30)
 
 ### Added
 
+* The terminal prompt for a gated MCP write shows the arguments of the call. Vaulted and
+  secret-shaped values are masked, control characters are escaped, and long values are shortened
+  with a note and can be shown in full. (#29)
+* `taintlock mcp-proxy --allow-unsupervised-no-protection`: explicit opt-out of the refusal above, with
+  no write protection. It prints a startup warning to standard error and records
+  `mcp_unsupervised_no_protection` in the audit log. (#30)
 * `taintlock demo --same-tool`: an offline comparison in which one MCP tool returns the same text
   from a trusted origin, from an untrusted origin and with no origin reported. The policy and the
   proposed command are the same in every session. `--retain` keeps a redacted, read-only snapshot of
-  the held session. Plain `taintlock demo` is unchanged.
-* `taintlock mcp-proxy --allow-unsupervised-no-protection`: explicit opt-out for running
-  `external_write` and `exec` MCP tools without a supervisor session (no write protection). Prints
-  a startup warning to standard error and records `mcp_unsupervised_no_protection` in the audit
-  log.
-* The terminal prompt for a gated MCP write shows the arguments of the call. Vaulted and
-  secret-shaped values are masked, control characters are escaped, and long values are shortened
-  with a note and can be shown in full.
+  the held session. Plain `taintlock demo` is unchanged. (#33)
+* A `taintlock replay` comparison starts with the impact of the candidate policy: how many decisions are
+  unchanged, tightened, relaxed or uncertain, and the net change in verdicts that need a person, as a
+  range where the trace does not settle it. Each changed decision lists the inputs that differ and
+  whether its evidence is complete. The JSON has this as `comparison.impact`. (#34)
+
+### Changed
+
+* `taintlock replay` no longer takes a read without a recorded class as trusted, and no longer claims a
+  divergence at a call that only may be gated. Decisions that depend on either are now unknown, so a
+  comparison can report more unknown decisions than v0.1.0 did for the same trace. (#34)
+* The Python [replay reader](scripts/replay_reader/README.md) recomputes the impact and compares every
+  field of a decision or read. It still accepts exports of 0.1.0, with a note where their results may be
+  too certain. The reader that came with v0.1.0 refuses new exports. (#34)
+* `taintlock mcp-wrap` prints a note reminding users to start their MCP client under `taintlock run`
+  for taint tracking and write gating, and that `external_write` and `exec` tools are refused outside
+  it. (#30)
+* Hosted CI runs 16 of the 23 integration targets on Linux and macOS, up from 4 and 6.
+  [docs/TESTING.md](docs/TESTING.md) lists them, and why the others are left out. (#32)
 
 ### Fixed
 
 * If the MCP client disconnects or cancels a call while its approval prompt is open, the proxy drops
-  the call. A later answer neither forwards it nor clears taint.
+  the call. A later answer neither forwards it nor clears taint. (#29)
 * The `README.md` in a preview bundle links to GitHub instead of to files that the bundle does not
-  contain.
+  contain. (#32)
+* The benchmark harness no longer copies bytes quadratically when it reads a descriptor. Development
+  tool only, not in the binary. (#31)
 
 ### Documentation
 
-* The README has a shorter compatibility table, says how `main` differs from v0.1.0, and covers the
-  fail-closed MCP proxy and its limits.
+* The README has a shorter compatibility table, says how v0.1.0 differs from this version, and covers
+  the fail-closed MCP proxy and its limits. (#28, #30, #32)
 * Recorded one live test of `--require-hooks codex` (Codex CLI 0.179.0 with `gpt-6.2-sol`, Linux, mock
-  tracker, no injected instructions). See the README for its limits.
-* The roadmap, workflow, versioning and package pages no longer say that nothing is published.
-* Hosted CI runs 16 of the 22 integration targets on Linux and macOS, up from 4 and 6.
-  [docs/TESTING.md](docs/TESTING.md) lists them, and why the others are left out.
+  tracker, no injected instructions). See the README for its limits. (#27)
+* The roadmap, workflow, versioning and package pages no longer say that nothing is published. (#27, #32)
 
 ## [0.1.0] - 2026-12-29
 

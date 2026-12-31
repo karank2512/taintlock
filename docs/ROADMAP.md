@@ -3,8 +3,8 @@
 There are no dates here. An item moves up only when there is evidence for it. TaintLock is in
 `0.1.x` development. The first release,
 [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0), is an unsigned, experimental
-prerelease for Linux x86_64 and macOS arm64, published on 29 December 2026. `main` is ahead of it:
-see `[Unreleased]` in the [changelog](../CHANGELOG.md).
+prerelease for Linux x86_64 and macOS arm64, published on 29 December 2026. The source is at
+`0.1.1`, which fixes unguarded writes in `mcp-proxy`: see the [changelog](../CHANGELOG.md).
 
 ## Works locally today
 

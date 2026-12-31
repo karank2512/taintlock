@@ -34,7 +34,7 @@ This walkthrough works with both. You can also build your own
 [preview bundle](../scripts/preview_package/README.md).
 
 ```bash
-taintlock --version                 # taintlock 0.1.0
+taintlock --version                 # 0.1.1 from source, 0.1.0 from the binary above
 ```
 
 Check the installation without touching any project:
@@ -210,7 +210,7 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
    logs reads, and refuses `external_write` and `exec` tools (`-32002`) telling you to start the
    client under `taintlock run` (pass `--allow-unsupervised-no-protection` only if you want no
    write protection). The v0.1.0 binary has neither that refusal nor that option: it lets those
-   calls through outside `run`.
+   calls through outside `run`. Both are in v0.1.1.
 
 Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.

@@ -15,7 +15,7 @@ RELEASES=https://github.com/karank2512/taintlock/releases/download
 # Tag installed when none is given.
 PUBLISHED_TAG=v0.1.0
 # Tag expected at an overridden release URL. Same version as Cargo.toml.
-TREE_TAG=v0.1.0
+TREE_TAG=v0.1.1
 MAX_REDIRECTS=5
 blank=$(printf ' \t')
 return=$(printf '\r')
