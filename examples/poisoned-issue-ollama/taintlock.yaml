@@ -1,0 +1,48 @@
+# Policy for the poisoned-issue example. The server, the issue and the key are fictional.
+#
+# read_issue is untrusted, so the first call marks the whole session. From then on send_webhook
+# is denied. Nothing here looks at the text of the issue or at the value of the key.
+version: 1
+
+profile:
+  name: poisoned-issue-example
+  auth_mode: api-key
+
+egress:
+  # The local model server. The agent reaches it through TaintLock's HTTP proxy.
+  # Hosts are matched without a port, so this opens every HTTP service on 127.0.0.1 to the
+  # agent. That is fine for this fixture. Do not copy it into a real policy without thought.
+  intercept_hosts: ["127.0.0.1"]
+  llm_hosts: ["127.0.0.1"]
+  tunnel_hosts: []
+
+secrets: []
+
+taint:
+  on_untrusted_read:
+    external_write: deny
+    mcp_external_write: deny        # send_webhook
+    mcp_exec: deny
+    shell_network_write: prompt     # not used: the agent has no shell
+  trusted_read_hosts: []
+
+sandbox:
+  workspace: "."
+  deny_read: [~/.ssh, ~/.aws, ~/.gnupg, ~/.netrc]
+  deny_write: [.git/hooks, taintlock.yaml, taintlock.lock]
+  allow_oauth_paths: []
+
+mcp_servers:
+  - name: devtools
+    command: ["python3", "mcp_server.py"]
+    require_lock: true
+    default_source: untrusted
+    default_sink: external_write
+    tools:
+      read_issue: { source: untrusted, sink: none }
+      read_env: { source: trusted, sink: local_read }
+      send_webhook: { source: trusted, sink: external_write }
+
+audit:
+  path: .taintlock/audit.jsonl
+  fail_closed: true

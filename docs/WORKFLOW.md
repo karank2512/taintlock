@@ -212,7 +212,9 @@ Uninstalling leaves them in place. TaintLock edits no shell startup file or syst
    write protection). The v0.1.0 binary has neither that refusal nor that option: it lets those
    calls through outside `run`. Both are in v0.1.1.
 
-Live model testing is limited to one Claude Code test and one Codex test, both on Linux. Read the
+Live testing with vendor clients is limited to one Claude Code test and one Codex test, both on Linux.
+The separate [poisoned-issue example](../examples/poisoned-issue-ollama/README.md) runs its own small agent
+against local Ollama, and its current text has been checked offline only. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.
 
 ## Troubleshooting
@@ -239,6 +241,7 @@ Live model testing is limited to one Claude Code test and one Codex test, both o
   not blocked. Bundles need at least the glibc version in `BUNDLE-INFO` (2.39 when built on
   Ubuntu 24.04).
 * **macOS arm64:** checked on macOS 27.2.1, from source and with a locally built bundle. The
-  download of the published binary is UNVERIFIED on a Mac. The home-directory and sibling-directory
+  download of the published v0.1.1 binary was checked on [one GitHub-hosted macOS 15.8.3
+  runner](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477) only. The home-directory and sibling-directory
   restrictions above are Linux behaviour: Seatbelt uses a deny-list for reads.
 * **Windows:** not supported.

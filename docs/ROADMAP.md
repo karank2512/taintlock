@@ -53,8 +53,8 @@ Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8). What was checked on macOS arm
 ## Still open after v0.1.1
 
 * A dedicated confinement test of the installed package on Linux.
-* On macOS arm64: the live download with `install.sh`, Gatekeeper prompts for a file downloaded with a
-  browser, and a reproducibility check from two clones.
+* On macOS arm64: Gatekeeper prompts for a file downloaded with a browser, and a reproducibility check
+  from two clones.
 * For a pilot, at least one person other than the author completing [WORKFLOW.md](WORKFLOW.md) on
   their own machine and reporting what broke.
 
