@@ -11,13 +11,15 @@ TaintLock. Each comparison is also exported and recomputed by `scripts/replay_re
 
 The results hold no path, time or host data, so the same build and fixtures give the same bytes.
 A verdict that differs from the rule table is a result: it is written down, and the sweep still
-exits 0. A repeated sequence number or an unexpected policy fingerprint ends the sweep instead.
+exits 0. The sweep ends instead if a report repeats a sequence number, if a comparison does not name
+the same decisions as the check of the recorded policy, or if a policy fingerprint is unexpected.
 """
 import argparse
 import collections
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,6 +75,46 @@ def by_seq(source, pairs):
     return found
 
 
+def event_seqs(source, rows):
+    """The sequence numbers in a list of `evt:N` references, or of rows that hold one, in order."""
+    if not isinstance(rows, list):
+        sys.exit(f"{source} is not a list")
+    seqs = []
+    for row in rows:
+        ref = row.get("event_ref") if isinstance(row, dict) else row
+        number = re.fullmatch(r"evt:(0|[1-9][0-9]{0,19})", ref) if isinstance(ref, str) else None
+        if number is None:
+            sys.exit(f"{source} has the event reference {ref!r}, which is not evt:N")
+        seqs.append(int(number[1]))
+    by_seq(source, ((seq, None) for seq in seqs))
+    return seqs
+
+
+def check_same(source, seqs, baseline):
+    if seqs != baseline:
+        sys.exit(f"{source} names the sequences {seqs}, but the recorded-policy report names {baseline}")
+
+
+def check_known(source, seqs, known):
+    unknown = [seq for seq in seqs if seq not in known]
+    if unknown:
+        sys.exit(f"{source} names sequences that the recorded-policy report does not: {unknown}")
+
+
+def faithfulness_seqs(source, faithfulness, baseline=None):
+    """The decisions of a faithfulness check, in order. `baseline` is the list they must equal."""
+    where = f"{source}: faithfulness.decisions"
+    seqs = event_seqs(where, faithfulness.get("decisions"))
+    if baseline is not None:
+        check_same(where, seqs, baseline)
+    # A mismatch is a decision or a read, and mismatch_seqs holds bare numbers.
+    reads = event_seqs(f"{source}: faithfulness.reads.mismatches", faithfulness["reads"]["mismatches"])
+    where = f"{source}: faithfulness.mismatch_seqs"
+    mismatches = event_seqs(where, [f"evt:{n}" for n in faithfulness.get("mismatch_seqs") or []])
+    check_known(where, mismatches, {*seqs, *reads})
+    return seqs
+
+
 def note_policy(digests, name, policy):
     """Keep the fingerprint that a report gives for a policy. All reports must give the same one."""
     digest = (policy or {}).get("policy_sha256")
@@ -83,7 +125,7 @@ def note_policy(digests, name, policy):
 def against_manifest(expected, decisions):
     """One row for each decision that the rule table or the binary names."""
     want = by_seq("the manifest", ((d["seq"], d) for d in expected))
-    got = by_seq("the report", ((int(d["event_ref"].removeprefix("evt:")), d) for d in decisions))
+    got = dict(zip(event_seqs("the report", decisions), decisions))
     rows = []
     for seq in sorted(want | got):
         row = {"seq": seq, "outcome": None, "reason": None, "verdict": None}
@@ -100,7 +142,7 @@ def against_manifest(expected, decisions):
     return rows
 
 
-def compare(binary, trace, policies, candidate, scratch, digests):
+def compare(binary, trace, policies, candidate, scratch, digests, baseline):
     export = scratch / "export.json"
     report, code = replay(
         binary, trace, "--baseline-policy", policies / f"{RECORDED}.yaml",
@@ -111,21 +153,34 @@ def compare(binary, trace, policies, candidate, scratch, digests):
     )
     export.unlink()
     c = report["comparison"]
+    source = f"{trace.parent.name}/{trace.name} with {candidate}"
+    faithfulness_seqs(source, report["faithfulness"], baseline)
     note_policy(digests, RECORDED, report["baseline_policy"])
     # A refused comparison names no candidate policy.
     if c["status"] == "compared" or report["candidate_policy"] is not None:
         note_policy(digests, candidate, report["candidate_policy"])
     row = {"exit_code": code, "reader_exit_code": reader.returncode, "status": c["status"]}
     if c["status"] != "compared":
+        if c.get("decisions"):
+            sys.exit(f"{source}: a comparison that was not made has decisions")
         return row | {"why": c["why"]}
     impact = c["impact"]
+    where = f"{source}: comparison.decisions"
+    check_same(where, event_seqs(where, c.get("decisions")), baseline)
+    for key, rows in (
+        ("changed_decisions", impact.get("changed_decisions")),
+        ("evidence.partial_decisions", impact["evidence"].get("partial_decisions")),
+    ):
+        where = f"{source}: comparison.impact.{key}"
+        check_known(where, event_seqs(where, rows), baseline)
     row |= {k: c[k] for k in ("decisions_total", "counts", "changes", "unknown_by_reason")}
     row |= {k: impact[k] for k in (*KNOWN, "uncertain", "uncertain_by_cause", "human_review")}
     row["newly_gated_calls"] = {k: v for k, v in impact["newly_gated_calls"].items() if k != "calls"}
     row["evidence"] = {k: impact["evidence"][k] for k in ("complete", "partial")}
     row["has_first_divergence"] = c["first_divergence"] is not None
     for key in ("unrecorded_sink_calls", "undetermined_calls"):
-        row[key] = len(c.get(key, []))
+        # These calls have no decision record, so the recorded-policy report does not list them.
+        row[key] = len(event_seqs(f"{source}: comparison.{key}", c.get(key, [])))
     parts = sum(impact[k] for k in (*KNOWN, "uncertain"))
     row["parts_add_up"] = parts == c["decisions_total"]
     return row
@@ -139,11 +194,14 @@ def sweep_trace(binary, fixtures, case, scratch, digests):
     report, code = replay(binary, trace, "--policy", policies / f"{RECORDED}.yaml")
     note_policy(digests, RECORDED, report["baseline_policy"])
     faithfulness = report["faithfulness"]
+    baseline = faithfulness_seqs(f"{case['file']} with {RECORDED}", faithfulness)
     row = {
         "family": case["family"], "seed": case["seed"], "sha256": digest, "check_exit_code": code,
         "decisions": against_manifest(case["decisions"], faithfulness.pop("decisions")),
         "faithfulness": faithfulness,
-        "candidates": {c: compare(binary, trace, policies, c, scratch, digests) for c in CANDIDATES},
+        "candidates": {
+            c: compare(binary, trace, policies, c, scratch, digests, baseline) for c in CANDIDATES
+        },
     }
     versions = {k: report[k] for k in ("evaluator_version", "replay_schema_version")}
     return row, versions
@@ -191,9 +249,24 @@ def total(traces):
     return out
 
 
+def check_policies(digests, policies):
+    """Hold the fingerprints from the reports against the manifest."""
+    # A refused comparison gives no candidate fingerprint, so a corpus of refusals has none to check.
+    absent = [c for c in CANDIDATES if digests.get(c) is None]
+    unequal = [n for n in sorted({*digests, *policies} - {*absent}) if digests.get(n) != policies.get(n)]
+    if unequal:
+        sys.exit("the policy fingerprints in the reports are not those in the manifest: " + ", ".join(unequal))
+    if absent:
+        sys.exit("no compared trace produced a candidate policy fingerprint: " + ", ".join(absent))
+
+
 def sweep(binary, fixtures):
     raw = (fixtures / "manifest.json").read_bytes()
     manifest = json.loads(raw)
+    recorded = manifest["policies"].get(RECORDED)
+    if manifest.get("recorded_policy_sha256", recorded) != recorded:
+        sys.exit("the manifest gives two fingerprints for the recorded policy: "
+                 "recorded_policy_sha256 is not policies.recorded")
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True)
     traces, versions, digests = [], None, {}
     with tempfile.TemporaryDirectory() as scratch:
@@ -203,8 +276,7 @@ def sweep(binary, fixtures):
                 sys.exit("the reports name different schema or evaluator versions")
             versions = seen
             traces.append(row)
-    if digests != manifest["policies"]:
-        sys.exit("the policy fingerprints in the reports are not those in the manifest")
+    check_policies(digests, manifest["policies"])
     families = sorted({t["family"] for t in traces})
     return {
         **versions,
