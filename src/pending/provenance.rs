@@ -80,6 +80,9 @@ fn category_of(event_type: &str, details: &Value) -> &'static str {
     }
 }
 
+/// Reason of an incomplete hook verdict, as the supervisor writes it.
+const INCOMPLETE_REASON: &str = "a tool call or a supervisor connection has no recorded end";
+
 /// Whether a source, as JSON, was itself recorded as untrusted. A pending record with several
 /// labels names one source without saying which label it raised, so that is not enough.
 pub(super) fn is_untrusted(source: &Value) -> bool {
@@ -189,10 +192,15 @@ pub(super) struct SessionLog {
     pub decisions_total: u64,
     /// The last recorded hook verdict of the session, in fixed words.
     pub hook_evidence: &'static str,
+    /// The reason of that verdict, only if it is one of the fixed texts. Any other text could
+    /// carry a name, so it stays with the decision.
+    pub hook_closure: Option<&'static str>,
     /// MCP proxies that ran with their protection switched off.
     pub unprotected_mcp_starts: u64,
-    /// Running total. Unlike a count over `decisions`, no later event can push an entry out.
+    /// Running totals. Unlike a count over `decisions`, no later event can push an entry out.
     pub server_stops: u64,
+    pub integrity_refusals: u64,
+    pub unsupervised_refusals: u64,
 }
 
 impl SessionLog {
@@ -209,7 +217,67 @@ impl SessionLog {
             "decisions_total": self.decisions_total,
             "hook_evidence": self.hook_evidence,
             "unprotected_mcp_starts": self.unprotected_mcp_starts,
+            "attention": self.attention(),
         })
+    }
+
+    /// Findings that no approval status covers, at most one for each code. `text` is fixed apart
+    /// from a count and a fixed reason. Names, paths and recorded reasons never enter it.
+    pub fn attention(&self) -> Vec<Value> {
+        let mut found = Vec::new();
+        let mut add = |code: &str, count: u64, detail: Option<&str>, text: String| {
+            if count > 0 {
+                found.push(json!({
+                    "code": code, "evidence": "audit", "simulated": false, "count": count,
+                    "session_id": self.id, "pending_ids": [], "detail": detail,
+                    "text": format!("RECORDED: {text}"),
+                }));
+            }
+        };
+        let because = match self.hook_closure {
+            Some(reason) => format!(" ({reason})"),
+            None => String::new(),
+        };
+        match self.hook_evidence {
+            "invalidated" => add(
+                "hook_evidence_invalidated",
+                1,
+                self.hook_closure,
+                format!("this session's hook evidence was invalidated{because}. Tool calls the vendor did not report are not in this log, so what the agent did beyond the listed events is UNKNOWN."),
+            ),
+            "incomplete" => add(
+                "hook_evidence_incomplete",
+                1,
+                self.hook_closure,
+                format!("this session's hook evidence is incomplete{because}. What happened in the unfinished part is UNKNOWN."),
+            ),
+            "not recorded" => add(
+                "gates_closed_refusals",
+                self.integrity_refusals,
+                None,
+                format!("{} event(s) show closed session gates or failed hook evidence. No policy rule decided these, and no session verdict is recorded.", self.integrity_refusals),
+            ),
+            _ => {}
+        }
+        add(
+            "mcp_server_stopped",
+            self.server_stops,
+            None,
+            format!("{} MCP server stop(s): a tools/list that no longer matched its pin, a refused first pin, or an oversized response. Inspect the change before you pin again.", self.server_stops),
+        );
+        add(
+            "mcp_unsupervised_refused",
+            self.unsupervised_refusals,
+            None,
+            format!("{} MCP call(s) were refused without a decision from a supervisor: none was attached, or it did not answer. Start the client under `taintlock run`.", self.unsupervised_refusals),
+        );
+        add(
+            "mcp_unprotected",
+            self.unprotected_mcp_starts,
+            None,
+            format!("{} MCP proxy start(s) with --allow-unsupervised-no-protection. The external_write and exec tools behind them were NOT gated, and calls to them are not recorded here, so what they did is UNKNOWN.", self.unprotected_mcp_starts),
+        );
+        found
     }
 
     fn observe(&mut self, r: &AuditRecord) {
@@ -219,12 +287,21 @@ impl SessionLog {
         let text = |key: &str| r.details[key].as_str().map(str::to_string);
         let surface = tag(&r.surface);
         // Recorded as information or as a denial, but never a decision about an action.
-        match r.event_type.as_str() {
-            VERIFIED_EVENT => self.hook_evidence = "verified",
-            INVALIDATED_EVENT => self.hook_evidence = "invalidated",
-            INCOMPLETE_EVENT => self.hook_evidence = "incomplete",
-            "mcp_unsupervised_no_protection" => self.unprotected_mcp_starts += 1,
-            _ => {}
+        let verdict = match r.event_type.as_str() {
+            VERIFIED_EVENT => Some("verified"),
+            INVALIDATED_EVENT => Some("invalidated"),
+            INCOMPLETE_EVENT => Some("incomplete"),
+            _ => None,
+        };
+        if let Some(verdict) = verdict {
+            self.hook_evidence = verdict;
+            self.hook_closure = r.details["reason"].as_str().and_then(|reason| {
+                GateClosure::known_reason(reason)
+                    .or((reason == INCOMPLETE_REASON).then_some(INCOMPLETE_REASON))
+            });
+        }
+        if r.event_type == "mcp_unsupervised_no_protection" {
+            self.unprotected_mcp_starts += 1;
         }
         match r.event_type.as_str() {
             "session_end" => {
@@ -305,7 +382,12 @@ impl SessionLog {
                 let reason = text("reason");
                 let category = category_of(kind, &r.details);
                 self.decisions_total += 1;
-                self.server_stops += u64::from(category == MCP_SERVER_STOPPED);
+                match category {
+                    MCP_SERVER_STOPPED => self.server_stops += 1,
+                    SESSION_INTEGRITY if verdict.is_none() => self.integrity_refusals += 1,
+                    MCP_UNSUPERVISED => self.unsupervised_refusals += 1,
+                    _ => {}
+                }
                 if self.decisions.len() == MAX_EVENTS {
                     let oldest = self.decisions.iter().position(|d| d.outcome != "held");
                     self.decisions.remove(oldest.unwrap_or(0));
@@ -492,8 +574,11 @@ impl AuditLog {
                     decisions: Vec::new(),
                     decisions_total: 0,
                     hook_evidence: "not recorded",
+                    hook_closure: None,
                     unprotected_mcp_starts: 0,
                     server_stops: 0,
+                    integrity_refusals: 0,
+                    unsupervised_refusals: 0,
                 });
                 sessions.len() - 1
             });

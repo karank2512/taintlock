@@ -26,6 +26,9 @@ const MAX_TEXT_SESSIONS: usize = 5;
 const MAX_LIST_SOURCES: usize = 3;
 /// Characters printed of the summary of what needs a person.
 const MAX_SUMMARY: usize = 2048;
+/// Waiting items named by one attention entry, and by its line in the text.
+const MAX_WAITING_IDS: usize = 10;
+const MAX_TEXT_WAITING_IDS: usize = 3;
 const OMITTED: &str = "[redacted]";
 const HANDOFF_KIND: &str = "taintlock.review-handoff";
 const SENSITIVE_READ: &str = "SENSITIVE_READ";
@@ -682,7 +685,37 @@ fn absent_holds(sessions: &[&SessionLog], ids: &[String]) -> usize {
         .len()
 }
 
+/// Point from a selected item that needs nobody to others that do. `rows` are newest first.
+fn items_waiting(rows: &[Value]) -> Option<Value> {
+    let waiting: Vec<&Value> = rows.iter().filter(|r| r["needs_person"] == true).collect();
+    if waiting.is_empty() {
+        return None;
+    }
+    let n = waiting.len();
+    let ids: Vec<&Value> = waiting
+        .iter()
+        .take(MAX_WAITING_IDS)
+        .map(|r| &r["pending_id"])
+        .collect();
+    // Fixed-width UTC text, so text order is time order.
+    let soonest = waiting
+        .iter()
+        .filter_map(|r| r["expires_at"].as_str())
+        .min();
+    Some(json!({
+        "code": "items_waiting", "evidence": "pending_store", "simulated": true, "count": n,
+        "session_id": null, "pending_ids": ids, "detail": null, "soonest_expires_at": soonest,
+        "text": format!("SIMULATED: {n} other item(s) are waiting for you. Open one with --id."),
+    }))
+}
+
+/// Attach the sessions of a view, and what they recorded outside the approval workflow.
 fn attach_audit(v: &mut Value, audit: &AuditLog, sessions: &[&SessionLog], limit: usize) {
+    v["attention"] = sessions
+        .iter()
+        .take(limit)
+        .flat_map(|s| s.attention())
+        .collect();
     v["audit"] = json!({
         "status": audit.chain_status(), "record_count": audit.records(),
         "sessions_total": sessions.len(),
@@ -866,6 +899,13 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
                     .filter(|s| v["session_id"] == s.id.as_str())
                     .collect();
                 attach_audit(&mut v, &audit, &own, 1);
+                if !v["status"].as_str().is_some_and(needs_person) {
+                    if let (Some(waiting), Some(found)) =
+                        (items_waiting(&others), v["attention"].as_array_mut())
+                    {
+                        found.insert(0, waiting);
+                    }
+                }
                 v
             }
             _ => no_item(&req, &audit, &sessions, store.is_some(), &ids)?,
@@ -1936,12 +1976,16 @@ fn push_sessions(out: &mut Vec<String>, audit: &Value) {
     let sessions = array(&audit["sessions"]);
     for s in sessions.iter().take(MAX_TEXT_SESSIONS) {
         out.push(format!(
-            "SESSION  {} | {} | {} events | {} -> {}",
+            "SESSION  {} | {} | {} events | {} -> {}{}",
             shown(&s["session_id"]),
             shown(&s["ended"]),
             s["events"],
             shown(&s["started_at"]),
-            shown(&s["last_event_at"])
+            shown(&s["last_event_at"]),
+            match s["hook_evidence"].as_str() {
+                None | Some("not recorded") => String::new(),
+                Some(verdict) => format!(" | hooks {verdict}"),
+            }
         ));
         push_sources(out, s);
         let decisions = array(&s["decisions"]);
@@ -1983,6 +2027,42 @@ fn push_sessions(out: &mut Vec<String>, audit: &Value) {
     }
 }
 
+/// What the status line does not cover. Prints nothing when there is no finding.
+fn push_attention(out: &mut Vec<String>, attention: &Value) {
+    let found = array(attention);
+    if found.is_empty() {
+        return;
+    }
+    out.push(format!(
+        "ATTENTION {} finding(s) the status line does not cover",
+        found.len()
+    ));
+    for f in found.iter().take(MAX_TEXT_ROWS) {
+        let text = f["text"].as_str().unwrap_or_default();
+        if f["code"] == "items_waiting" {
+            let ids = array(&f["pending_ids"]).iter();
+            let ids: Vec<String> = ids.take(MAX_TEXT_WAITING_IDS).map(shown).collect();
+            let more = match f["count"].as_u64().unwrap_or(0) as usize {
+                n if n > ids.len() => format!(" and {} more (use --list)", n - ids.len()),
+                _ => String::new(),
+            };
+            out.push(format!(
+                " ! SIMULATED pending store: {} other item(s) are waiting for you. Soonest window closes {}. Open one with --id: {}{more}",
+                f["count"],
+                shown(&f["soonest_expires_at"]),
+                ids.join(", ")
+            ));
+        } else {
+            out.push(format!(
+                " ! RECORDED audit, session {}: {}",
+                shown(&f["session_id"]),
+                display(text.strip_prefix("RECORDED: ").unwrap_or(text))
+            ));
+        }
+    }
+    push_more(out, found.len());
+}
+
 fn push_lines(out: &mut Vec<String>, lines: &Value) {
     for line in array(lines) {
         out.push(format!("   - {}", shown(line)));
@@ -2001,6 +2081,7 @@ pub(crate) fn render_text(v: &Value) -> String {
     if v["pending_store"] == "not found" {
         out.push("STORE    the supplied pending store was not found".to_string());
     }
+    push_attention(out, &v["attention"]);
     if v["view"] == "list" {
         for row in array(&v["items"]) {
             out.push(format!(
@@ -2109,6 +2190,12 @@ pub(crate) fn render_text(v: &Value) -> String {
         yes_no(&needs["needed"]),
         summary(&needs["text"])
     ));
+    let findings = array(&v["attention"]).len();
+    if findings > 0 {
+        out.push(format!(
+            "   See ATTENTION above: {findings} finding(s) outside the approval workflow."
+        ));
+    }
     if !item.is_null() {
         push_sources(out, &v["provenance"]);
         push_unnamed_source(out, &v["provenance"]);
