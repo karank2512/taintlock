@@ -5,7 +5,10 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+* A [benchmark harness](research/perf-bench/README.md) for the runtime overhead of `taintlock run`. It has
+  no timing results yet. Development tool only, not in the binary. (#37)
 
 ## [0.1.1] - 2026-12-31
 

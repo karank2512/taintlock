@@ -51,10 +51,11 @@ cargo run -q -- replay --trace fixtures/replay-v1/F2/2003.jsonl \
 python3 -I -S scripts/replay_reader/inspect_replay.py ../replay-2003.json
 ```
 
-The last two lines should be:
+The last three lines should be:
 
 ```text
 Of 5 decisions: changed 1, unchanged 2, hypothetical 0, unknown 2
+Impact: tightened 1, relaxed 0, uncertain 2; human review net change -1; known results with partial evidence 0
 Independent check: agrees with the bundle
 ```
 

@@ -50,7 +50,7 @@ Checked on Linux x86_64 (Ubuntu 24.04, Linux 6.8). What was checked on macOS arm
    exact commit.
 3. A clear unsigned label on every artifact, as in v0.1.0, or a maintainer decision about signing.
 
-## Still open after v0.1.0
+## Still open after v0.1.1
 
 * A dedicated confinement test of the installed package on Linux.
 * On macOS arm64: the live download with `install.sh`, Gatekeeper prompts for a file downloaded with a
