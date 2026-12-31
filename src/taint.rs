@@ -58,6 +58,22 @@ impl GateClosure {
         }
     }
 
+    /// The fixed text of a closure, if `text` is exactly one. Lets a reader of the audit log
+    /// recognise a closure without copying a recorded reason. List every variant here.
+    pub(crate) fn known_reason(text: &str) -> Option<&'static str> {
+        [
+            Self::AwaitingSessionStart,
+            Self::SessionStartMissing,
+            Self::AuditFailed,
+            Self::OrphanCompletion,
+            Self::HookConfigChanged,
+            Self::UnsandboxedShell,
+        ]
+        .into_iter()
+        .map(Self::as_str)
+        .find(|known| *known == text)
+    }
+
     /// Whether the session is invalidated. Only waiting for the first receipt can end.
     pub fn is_final(self) -> bool {
         self != Self::AwaitingSessionStart

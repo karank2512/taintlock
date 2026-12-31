@@ -4,8 +4,9 @@
 //! State always comes from [`review::project`]. This module selects records, adds verified
 //! audit provenance and renders. It never opens an AuditLogger or writes any file.
 use super::provenance::{
-    is_untrusted, rule_for, untrusted_only, AuditLog, SessionLog, RULE_IDS, SCOPE_NOTE,
-    TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
+    is_untrusted, rule_for, untrusted_only, AuditLog, SessionLog, BOUNDARY, MCP_UNSUPERVISED,
+    OTHER, POLICY, RULE_IDS, SCOPE_NOTE, SESSION_INTEGRITY, TRUSTED_OBSERVED,
+    UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
 };
 use super::*;
 use crate::provenance::READ_INTENT_LABEL;
@@ -23,6 +24,8 @@ const MAX_TEXT_ROWS: usize = 10;
 const MAX_TEXT_SESSIONS: usize = 5;
 /// Untrusted sources named on one line of the list, which counts the rest.
 const MAX_LIST_SOURCES: usize = 3;
+/// Characters printed of the summary of what needs a person.
+const MAX_SUMMARY: usize = 2048;
 const OMITTED: &str = "[redacted]";
 const HANDOFF_KIND: &str = "taintlock.review-handoff";
 const SENSITIVE_READ: &str = "SENSITIVE_READ";
@@ -941,14 +944,20 @@ fn no_item(
     let late = decisions()
         .filter(|d| d.event_type == LATE_APPROVAL_EVENT)
         .count();
-    // How many other refusals carry this pre-human verdict on this basis.
+    let refused = |category: &'static str| {
+        decisions().filter(move |d| d.refuses_action() && d.category == category)
+    };
+    // How many other policy refusals carry this pre-human verdict on this basis.
     let refused_by = |basis: &str, value: &str| {
-        decisions()
-            .filter(|d| matches!(d.outcome, "denied" | "killed"))
+        refused(POLICY)
             .filter(|d| d.event_type != LATE_APPROVAL_EVENT)
             .filter(|d| d.rule["basis"] == basis && (value.is_empty() || d.rule["value"] == value))
             .count()
     };
+    // The proxy's own record of a call that the supervisor judged under another record.
+    let unnamed_rule = refused(POLICY)
+        .filter(|d| d.event_type != LATE_APPROVAL_EVENT && d.rule.is_null())
+        .count();
     let denial_text = |total: usize| {
         let mut text = format!(
             "{total} action(s) were denied. A denial is final; it is not waiting for approval."
@@ -967,12 +976,38 @@ fn no_item(
                 refused_by("inferred", ""),
                 "refused by a deny rule or an unapproved prompt; the audit does not record which.",
             ),
+            (
+                unnamed_rule,
+                "refused by the MCP proxy; its record does not name the policy rule.",
+            ),
+            (
+                refused(SESSION_INTEGRITY).count(),
+                "refused because the session's gates were closed, or recorded because its hook evidence failed. No policy rule decided these.",
+            ),
+            (
+                refused(MCP_UNSUPERVISED).count(),
+                "refused because the MCP proxy had no decision from a supervisor.",
+            ),
+            (
+                refused(BOUNDARY).count(),
+                "refused at a network, secret, file, control or hook boundary, before any taint rule applied.",
+            ),
+            (
+                refused(OTHER).count(),
+                "refused for a reason this review does not classify.",
+            ),
         ] {
             if n > 0 {
                 text.push_str(&format!(" {n} of them: {why}"));
             }
         }
         text
+    };
+    let refusals = decisions().filter(|d| d.refuses_action()).count();
+    let stops: u64 = sessions.iter().take(limit).map(|s| s.server_stops).sum();
+    let stop_text = match stops {
+        0 => String::new(),
+        n => format!(" {n} MCP server stop(s) were recorded. A stop ends that server for the session; it is not an action waiting for approval."),
     };
     let approved_once = count("approved_once_in_session");
     let undelivered = match count("approval_not_delivered") {
@@ -1008,11 +1043,11 @@ fn no_item(
             },
             "needs_review": {
                 "needed": if absent > 0 { Value::Null } else { json!(false) },
-                "text": match (absent > 0, sessions.is_empty(), count("denied") + count("killed")) {
+                "text": match (absent > 0, sessions.is_empty(), refusals) {
                     (true, _, _) => "A held action may still be waiting. Its pending record was not found here.".to_string(),
                     (_, true, _) => "No held action was found.".to_string(),
-                    (_, _, 0) => "No action was denied in the sessions shown.".to_string(),
-                    (_, _, n) => denial_text(n),
+                    (_, _, 0) => format!("No action was denied in the sessions shown.{stop_text}"),
+                    (_, _, n) => format!("{}{stop_text}", denial_text(n)),
                 },
             },
             "after_approval": {
@@ -1674,6 +1709,17 @@ fn shown(v: &Value) -> String {
     }
 }
 
+/// The summary of what needs a person, escaped like any other value. It grows with each kind of
+/// refusal, so the length limit of one value applies to each sentence, and `MAX_SUMMARY` to all.
+fn summary(v: &Value) -> String {
+    match v.as_str() {
+        Some(text) if text.chars().count() <= MAX_SUMMARY => {
+            text.split_inclusive(". ").map(display).collect()
+        }
+        _ => shown(v),
+    }
+}
+
 fn command_text(tool: &Value, argv: &Value) -> String {
     let mut out = shown(tool);
     for arg in argv.as_array().into_iter().flatten() {
@@ -1872,6 +1918,20 @@ fn push_rule(out: &mut Vec<String>, rule: &Value) {
     }
 }
 
+/// Say why an action was refused when no policy rule explains it. Other rows get a line only for
+/// a reason that was recorded.
+fn push_why(out: &mut Vec<String>, d: &Value) {
+    let refused = d["outcome"] == "denied" || d["outcome"] == "killed";
+    let reason = d["reason"].as_str().filter(|r| !r.is_empty());
+    if d["policy_rule"].is_null() && (refused || reason.is_some()) {
+        out.push(format!(
+            "   Why       {}: {}",
+            shown(&d["category"]),
+            reason.map_or_else(|| "reason not recorded".to_string(), display)
+        ));
+    }
+}
+
 fn push_sessions(out: &mut Vec<String>, audit: &Value) {
     let sessions = array(&audit["sessions"]);
     for s in sessions.iter().take(MAX_TEXT_SESSIONS) {
@@ -1900,6 +1960,7 @@ fn push_sessions(out: &mut Vec<String>, audit: &Value) {
                 shown(&d["timestamp"])
             ));
             push_rule(out, &d["policy_rule"]);
+            push_why(out, d);
         }
         push_more(out, decisions.len());
         if array(&s["observed_sources"])
@@ -2046,7 +2107,7 @@ pub(crate) fn render_text(v: &Value) -> String {
     out.push(format!(
         "   {} {}",
         yes_no(&needs["needed"]),
-        shown(&needs["text"])
+        summary(&needs["text"])
     ));
     if !item.is_null() {
         push_sources(out, &v["provenance"]);
@@ -2145,7 +2206,7 @@ fn render_handoff_text_with_note(h: &Value, snapshot_note: Option<&str>) -> Stri
     out.push(format!(
         "   {} {}",
         yes_no(&needs["needed"]),
-        shown(&needs["text"])
+        summary(&needs["text"])
     ));
     push_sources(out, needs);
     push_rule(out, &needs["policy_rule"]);

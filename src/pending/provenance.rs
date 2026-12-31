@@ -4,8 +4,11 @@
 //! session-wide, so an observed source is never presented as the cause of a decision.
 use super::*;
 use crate::audit::{scan_audit_reader, AuditDecision, AuditRecord};
+use crate::hook_policy::{INCOMPLETE_EVENT, INVALIDATED_EVENT, VERIFIED_EVENT};
 use crate::provenance::{HOOK_CHANNEL, READ_INTENT_LABEL, READ_INTENT_STAGE, SOURCE_READ_EVENT};
-use crate::taint::{GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
+use crate::taint::{
+    GateClosure, GATES_CLOSED_RULE, LATE_APPROVAL_EVENT, UNDELIVERED_APPROVAL_EVENT,
+};
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
 /// Bound on the trusted reads, and on the decisions, listed per session. Reads that were not
@@ -18,6 +21,64 @@ pub(super) const UNTRUSTED_OBSERVED: &str = "UNTRUSTED_OBSERVED";
 pub(super) const UNCLASSIFIED_OBSERVED: &str = "UNCLASSIFIED_OBSERVED";
 /// An untrusted mark on the session.
 pub(super) const UNTRUSTED_READ: &str = "UNTRUSTED_READ";
+
+/// Why an event was recorded: fixed vocabulary for `DecisionEvent::category`.
+pub(super) const POLICY: &str = "policy";
+pub(super) const SESSION_INTEGRITY: &str = "session_integrity";
+pub(super) const MCP_SERVER_STOPPED: &str = "mcp_server_stopped";
+pub(super) const MCP_UNSUPERVISED: &str = "mcp_unsupervised";
+pub(super) const BOUNDARY: &str = "boundary";
+pub(super) const OTHER: &str = "other";
+
+/// The category of a recorded event. It is read from fixed names only, never from free text:
+/// a `reason` counts only when it is exactly one of the `GateClosure` texts.
+fn category_of(event_type: &str, details: &Value) -> &'static str {
+    let closure = || {
+        details["reason"]
+            .as_str()
+            .and_then(GateClosure::known_reason)
+    };
+    // Closed gates come first, because the event name alone would read as a policy decision.
+    if details["policy_rule"] == GATES_CLOSED_RULE
+        || (event_type == "egress_denied" && closure().is_some())
+    {
+        return SESSION_INTEGRITY;
+    }
+    match event_type {
+        INVALIDATED_EVENT
+        | INCOMPLETE_EVENT
+        | "hook_unsandboxed_shell"
+        | "hook_orphan_completion"
+        | "hook_call_conflict" => SESSION_INTEGRITY,
+        "mcp_rug_pull_killed" | "mcp_schema_pin_denied" | "mcp_oversized_response_killed" => {
+            MCP_SERVER_STOPPED
+        }
+        "mcp_sink_denied" if details["evaluation_record"] == "unavailable" => MCP_UNSUPERVISED,
+        HELD_EVENT_TYPE
+        | "taint_sink_approved_once"
+        | "taint_sink_allowed"
+        | "taint_sink_denied"
+        | LATE_APPROVAL_EVENT
+        | UNDELIVERED_APPROVAL_EVENT
+        | "taint_cleared_by_human"
+        | "taint_cleared_by_admin"
+        | "mcp_sink_denied" => POLICY,
+        "egress_denied"
+        | "shell_egress_denied"
+        | "shell_socks_refused"
+        | "shell_socks_refused_more"
+        | "http_upgrade_denied"
+        | "http_body_too_large"
+        | "secret_injection_denied"
+        | "plaintext_secret_denied"
+        | "ipc_auth_denied"
+        | "taint_clear_denied"
+        | "local_read_refused"
+        | "hook_tool_denied"
+        | "hook_sink_refused" => BOUNDARY,
+        _ => OTHER,
+    }
+}
 
 /// Whether a source, as JSON, was itself recorded as untrusted. A pending record with several
 /// labels names one source without saying which label it raised, so that is not enough.
@@ -73,6 +134,7 @@ pub(super) struct DecisionEvent {
     pub surface: String,
     pub event_type: String,
     pub outcome: &'static str,
+    pub category: &'static str,
     pub pending_id: Option<String>,
     pub proposal_sha256: Option<String>,
     pub action_sha256: Option<String>,
@@ -90,13 +152,25 @@ pub(super) struct DecisionEvent {
 impl DecisionEvent {
     pub fn to_json(&self) -> Value {
         json!({
-            "event_type": self.event_type, "outcome": self.outcome, "surface": self.surface,
+            "event_type": self.event_type, "outcome": self.outcome, "category": self.category,
+            "surface": self.surface,
             "timestamp": self.timestamp, "audit_seq": self.seq, "pending_id": self.pending_id,
             "proposal_sha256": self.proposal_sha256, "action_sha256": self.action_sha256,
             "target": self.target, "method": self.method, "path": self.path,
             "reason": self.reason, "policy_rule": self.rule,
             "observed_source_seqs": self.source_seqs,
         })
+    }
+
+    /// Whether this records the refusal of one action. The hook verdict of a session and the stop
+    /// of an MCP server are recorded as denials too, but neither refuses an action.
+    pub fn refuses_action(&self) -> bool {
+        matches!(self.outcome, "denied" | "killed")
+            && self.category != MCP_SERVER_STOPPED
+            && !matches!(
+                self.event_type.as_str(),
+                INVALIDATED_EVENT | INCOMPLETE_EVENT
+            )
     }
 }
 
@@ -113,6 +187,12 @@ pub(super) struct SessionLog {
     pub trusted_reads: u64,
     pub decisions: Vec<DecisionEvent>,
     pub decisions_total: u64,
+    /// The last recorded hook verdict of the session, in fixed words.
+    pub hook_evidence: &'static str,
+    /// MCP proxies that ran with their protection switched off.
+    pub unprotected_mcp_starts: u64,
+    /// Running total. Unlike a count over `decisions`, no later event can push an entry out.
+    pub server_stops: u64,
 }
 
 impl SessionLog {
@@ -127,6 +207,8 @@ impl SessionLog {
             "observed_sources_total": self.sources_total,
             "decisions": self.decisions.iter().map(DecisionEvent::to_json).collect::<Vec<_>>(),
             "decisions_total": self.decisions_total,
+            "hook_evidence": self.hook_evidence,
+            "unprotected_mcp_starts": self.unprotected_mcp_starts,
         })
     }
 
@@ -136,6 +218,14 @@ impl SessionLog {
         self.events += 1;
         let text = |key: &str| r.details[key].as_str().map(str::to_string);
         let surface = tag(&r.surface);
+        // Recorded as information or as a denial, but never a decision about an action.
+        match r.event_type.as_str() {
+            VERIFIED_EVENT => self.hook_evidence = "verified",
+            INVALIDATED_EVENT => self.hook_evidence = "invalidated",
+            INCOMPLETE_EVENT => self.hook_evidence = "incomplete",
+            "mcp_unsupervised_no_protection" => self.unprotected_mcp_starts += 1,
+            _ => {}
+        }
         match r.event_type.as_str() {
             "session_end" => {
                 self.ended = match (
@@ -145,6 +235,13 @@ impl SessionLog {
                     (Some(code), _) => format!("command exited with code {code}"),
                     (_, Some("timed_out")) => "command timed out".to_string(),
                     (_, Some("output_unavailable")) => "output became unavailable".to_string(),
+                    (_, Some("hooks_invalidated")) => {
+                        "stopped: the session's hook evidence was invalidated".to_string()
+                    }
+                    (_, Some("hooks_incomplete")) => {
+                        "ended with incomplete hook evidence".to_string()
+                    }
+                    (_, Some("worker_error")) => "stopped by a supervisor error".to_string(),
                     _ => "ended without an exit code".to_string(),
                 }
             }
@@ -206,7 +303,9 @@ impl SessionLog {
                     return;
                 }
                 let reason = text("reason");
+                let category = category_of(kind, &r.details);
                 self.decisions_total += 1;
+                self.server_stops += u64::from(category == MCP_SERVER_STOPPED);
                 if self.decisions.len() == MAX_EVENTS {
                     let oldest = self.decisions.iter().position(|d| d.outcome != "held");
                     self.decisions.remove(oldest.unwrap_or(0));
@@ -219,6 +318,7 @@ impl SessionLog {
                     surface,
                     event_type: kind.to_string(),
                     outcome,
+                    category,
                     pending_id: text("pending_id"),
                     proposal_sha256: text("proposal_sha256"),
                     action_sha256: text("action_sha256"),
@@ -391,6 +491,9 @@ impl AuditLog {
                     trusted_reads: 0,
                     decisions: Vec::new(),
                     decisions_total: 0,
+                    hook_evidence: "not recorded",
+                    unprotected_mcp_starts: 0,
+                    server_stops: 0,
                 });
                 sessions.len() - 1
             });
