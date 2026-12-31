@@ -47,6 +47,9 @@ A credible measurement should:
 * name the platform, kernel, storage, load and build profile, and never pool machines;
 * say whether caches were warm.
 
+The [benchmark harness](../research/perf-bench/README.md) is a start on this. It has no results yet, and
+its page lists its limits.
+
 ### 4. How far do origin labels carry?
 
 `resource_rules` classify by the origin an MCP server reports. This is only as good as the
@@ -111,8 +114,8 @@ python3 fixtures/replay-v1/generate.py --out ../holdout --seed F3:70012 --seed F
 * A changed verdict is not an avoided incident, saved time or better work.
 * Taint is about order, not cause. An observed source may have influenced nothing.
 * Reads outside TaintLock are missing from every trace, so real exposure can be higher.
-* Local checks ran on one Linux x86_64 configuration. They say nothing about other platforms or
-  live vendor clients.
+* The fixture check ran on Linux x86_64 and macOS arm64 only ([where](TESTING.md)). It says nothing about
+  other platforms or live vendor clients.
 
 ## Contributing evidence
 

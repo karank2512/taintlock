@@ -57,8 +57,8 @@ The differences on macOS:
 
 The four after `demo_same_tool` are kept out on purpose: CI runs functional checks, not attack
 simulations. The last two fail without their tools instead of skipping, and compile to nothing on
-macOS. The benchmark (`bench/run.sh`) and the Python test suites in `scripts/` are not in hosted CI
-either.
+macOS. The benchmark (`bench/run.sh`) and the Python test suites in `scripts/` and `research/` are
+not in hosted CI either.
 
 Run the targets nearest to your change by hand, for example:
 
