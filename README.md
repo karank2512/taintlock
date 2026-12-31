@@ -272,6 +272,11 @@ taintlock review --pending-store ../pending --audit .taintlock/audit.jsonl --wor
 happened after approval, and which evidence is missing. `--handoff` prints a redacted version
 for a teammate.
 
+An `ATTENTION` block below the status line lists what the approval status does not cover: older items
+that still wait, invalid or incomplete hook evidence, stopped MCP servers, and MCP proxies without a
+supervisor or without protection. It shows only what the audit log or the pending store holds.
+[What it cannot show](docs/WORKFLOW.md#what-attention-cannot-show).
+
 The workflow is **simulated** from end to end:
 
 * `approved — NO completion evidence` means a decision was recorded. Approval alone sends nothing.
@@ -298,8 +303,8 @@ that is unknown, and the report says so. The Python
 
 | Platform | Install | Checked | Not verified |
 | :--- | :--- | :--- | :--- |
-| **Linux x86_64** | v0.1.1 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [16 of 23 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | v0.1.1 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 16 targets](docs/TESTING.md) on macOS 15, less seven tests. On one clean GitHub-hosted macOS 15.8.3 arm64 runner, `install.sh --version v0.1.1` [downloaded the release](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477), verified its SHA-256 and installed it, and `demo` and `demo --same-tool` passed. | Other macOS versions, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
+| **Linux x86_64** | v0.1.1 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [17 of 24 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **macOS arm64** | v0.1.1 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 17 targets](docs/TESTING.md) on macOS 15, less seven tests. On one clean GitHub-hosted macOS 15.8.3 arm64 runner, `install.sh --version v0.1.1` [downloaded the release](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477), verified its SHA-256 and installed it, and `demo` and `demo --same-tool` passed. | Other macOS versions, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
 | **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
 | Client or mode | Status | Tested offline | Tested with a live model |

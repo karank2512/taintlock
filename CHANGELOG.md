@@ -5,7 +5,32 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+* `taintlock review` shows an `ATTENTION` block below the status line, and an `attention` list in the
+  JSON of the list, item and session views. It names what the approval status does not cover: older
+  items that still wait, invalid or incomplete hook evidence, refusals behind closed gates, stopped MCP
+  servers, and MCP proxies without a supervisor or without protection.
+  [docs/WORKFLOW.md](docs/WORKFLOW.md#6-review) lists the codes and what the block cannot show. Handoffs
+  and snapshots do not contain it.
+* In the review JSON, each decision has a `category`, and each session has `hook_evidence`,
+  `unprotected_mcp_starts` and its own `attention`. `review_schema_version` stays `1`.
+* The review prints why an action was refused (`Why`) when no policy rule explains it.
+
+### Changed
+
+* The denial summary of `taintlock review`, also in a handoff, counts refused actions only. The hook
+  verdict of a session is no longer counted, and MCP server stops have their own sentence. Refusals that
+  no policy rule decided are now explained by cause. The text for a session with only policy decisions
+  is unchanged.
+* The review and the handoff name three more ways in which a session ended: invalidated hook evidence,
+  incomplete hook evidence and a supervisor error. All three read `ended without an exit code` before.
+* Hosted CI also runs the new `review_attention` target: 17 of 24 integration targets.
+
+### Fixed
+
+* `taintlock review` counted a refusal behind closed gates as "refused outright by a deny rule",
+  although no policy rule decided it.
 
 ## [0.1.2] - 2027-01-02
 

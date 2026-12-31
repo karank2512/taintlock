@@ -127,6 +127,31 @@ taintlock review --pending-store ../pending --list       # every item; * = waiti
 taintlock review --pending-store ../pending --handoff    # redacted summary for a teammate
 ```
 
+If the review has something to say that the approval status does not cover, an `ATTENTION` block
+follows the status line. Without one, there is no such block. Each entry is marked `RECORDED` (an audit
+event of the session) or `SIMULATED` (the pending workflow). In `--json` it is the `attention` list:
+
+| `code` | Meaning |
+| :--- | :--- |
+| `items_waiting` | The item shown needs nobody, but others wait. Names up to ten and the time the first window closes |
+| `hook_evidence_invalidated`, `hook_evidence_incomplete` | The hook evidence of the session does not hold. What else the agent did is unknown |
+| `gates_closed_refusals` | Refusals behind closed gates, or failed hook evidence, in a session without a recorded hook verdict |
+| `mcp_server_stopped` | A tool list changed against its pin, a first pin was refused, or a response was too large |
+| `mcp_unsupervised_refused` | MCP calls refused because the proxy had no decision from a supervisor |
+| `mcp_unprotected` | An MCP proxy ran with `--allow-unsupervised-no-protection`, so writes were not gated |
+
+The view of one item covers only that item's session. A finding changes neither the status nor the
+answer in section 2, which are about approvals only. `--handoff` leaves the `ATTENTION` block out.
+
+### What `ATTENTION` cannot show
+
+* **A tool call that the vendor never announced.** Without a hook event there is no record, so there is
+  no finding. An empty list does not show that nothing else happened.
+* **Which unsupervised proxy a finding belongs to.** Every `taintlock mcp-proxy` outside `taintlock run`
+  writes under the session ID `mcp-session`, so all of them in one audit log appear as one session.
+* **A forged or shortened log.** The chain check covers internal consistency only, not who wrote the log
+  or whether its end is missing.
+
 ## 7. Decide
 
 Copy the ID and `proposal_sha256` from the review.
