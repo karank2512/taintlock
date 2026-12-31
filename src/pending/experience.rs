@@ -4,9 +4,9 @@
 //! State always comes from [`review::project`]. This module selects records, adds verified
 //! audit provenance and renders. It never opens an AuditLogger or writes any file.
 use super::provenance::{
-    is_untrusted, rule_for, untrusted_only, AuditLog, Refusal, SessionLog, APPROVED_ONCE,
-    ENDED_NAMED, ENDED_UNNAMED, NOT_DELIVERED, RULE_IDS, SCOPE_NOTE, TRUSTED_OBSERVED,
-    UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
+    has_foreign_reason, is_untrusted, rule_for, untrusted_only, AuditLog, Refusal, SessionLog,
+    APPROVED_ONCE, ENDED_NAMED, ENDED_UNNAMED, NOT_DELIVERED, RULE_IDS, SCOPE_NOTE,
+    TRUSTED_OBSERVED, UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
 };
 use super::*;
 use crate::provenance::READ_INTENT_LABEL;
@@ -30,6 +30,8 @@ const MAX_SUMMARY: usize = 2048;
 const MAX_WAITING_IDS: usize = 10;
 const MAX_TEXT_WAITING_IDS: usize = 3;
 const OMITTED: &str = "[redacted]";
+/// Printed instead of a reason that contradicts the verdict it was recorded with.
+const FOREIGN_REASON: &str = "what is missing is UNKNOWN; the recorded reason contradicts an incomplete verdict (see the JSON output)";
 const HANDOFF_KIND: &str = "taintlock.review-handoff";
 const SENSITIVE_READ: &str = "SENSITIVE_READ";
 
@@ -2081,7 +2083,7 @@ fn push_rule(out: &mut Vec<String>, rule: &Value) {
 }
 
 /// Say why an action was refused when no policy rule explains it. Other rows get a line only for
-/// a reason that was recorded.
+/// a reason that was recorded. A reason that contradicts its verdict stays in the JSON output.
 fn push_why(out: &mut Vec<String>, d: &Value) {
     let refused = d["outcome"] == "denied" || d["outcome"] == "killed";
     let reason = d["reason"].as_str().filter(|r| !r.is_empty());
@@ -2089,7 +2091,11 @@ fn push_why(out: &mut Vec<String>, d: &Value) {
         out.push(format!(
             "   Why       {}: {}",
             shown(&d["category"]),
-            reason.map_or_else(|| "reason not recorded".to_string(), display)
+            match reason {
+                Some(_) if has_foreign_reason(d) => FOREIGN_REASON.to_string(),
+                Some(reason) => display(reason),
+                None => "reason not recorded".to_string(),
+            }
         ));
     }
 }
@@ -2546,9 +2552,12 @@ mod tests {
         );
     }
 
-    use super::super::provenance::tests::{deny, one_of_each, record, verified, Event};
+    use super::super::provenance::{
+        tests::{deny, one_of_each, record, verified, Event},
+        CLOSURES,
+    };
     use crate::audit::{AuditDecision, AuditRecord};
-    use crate::taint::{GateClosure, GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
+    use crate::taint::{GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
 
     const FINAL: &str = "A denial is final; it is not waiting for approval.";
 
@@ -2737,14 +2746,7 @@ mod tests {
 
     #[test]
     fn only_an_invalidated_verdict_publishes_a_gate_closure() {
-        for closure in [
-            GateClosure::AwaitingSessionStart,
-            GateClosure::SessionStartMissing,
-            GateClosure::AuditFailed,
-            GateClosure::OrphanCompletion,
-            GateClosure::HookConfigChanged,
-            GateClosure::UnsandboxedShell,
-        ] {
+        for closure in CLOSURES {
             let reason = closure.as_str();
             for (kind, code, detail) in [
                 (
@@ -2773,6 +2775,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_screen_explains_an_incomplete_verdict_with_a_gate_closure() {
+        const INCOMPLETE: &str = "a tool call or a supervisor connection has no recorded end";
+        let ended = || info("session_end", json!({"outcome": "hooks_incomplete"}));
+        let review = |kind, reason: &str| {
+            let verdict = deny(AuditSurface::Supervisor, kind, json!({"reason": reason}));
+            review_of(&records(&[verdict, ended()]))
+        };
+        let why = |screen: &str| -> Vec<String> {
+            let lines = screen.lines().filter(|l| l.starts_with("   Why "));
+            lines.map(str::to_string).collect()
+        };
+        let line = |text: &str| vec![format!("   Why       session_integrity: {text}")];
+        let row = |review: &Review| review["audit"]["sessions"][0]["decisions"][0].clone();
+        for closure in CLOSURES.map(|c| c.as_str()) {
+            let near = format!("{closure} today");
+            for reason in [closure, &near] {
+                let incomplete = review("hook_session_incomplete", reason);
+                let handoff = render_handoff_text(&handoff(&incomplete));
+                let screen = render_text(&incomplete);
+                for text in [&screen, &handoff] {
+                    let named = CLOSURES.iter().find(|c| text.contains(c.as_str()));
+                    assert_eq!(named, None, "{text}");
+                }
+                assert_eq!(why(&screen), line(FOREIGN_REASON), "{screen}");
+                assert!(screen.contains("hook evidence is incomplete. What happened"));
+                // The record itself is reported as it is.
+                assert_eq!(row(&incomplete)["reason"], reason);
+                assert_eq!(row(&incomplete)["category"], "session_integrity");
+            }
+
+            let invalidated = review("hook_session_invalidated", closure);
+            let screen = render_text(&invalidated);
+            assert_eq!(why(&screen), line(closure), "{screen}");
+            assert!(screen.contains(&format!("was invalidated ({closure}).")));
+            assert_eq!(row(&invalidated)["reason"], closure);
+
+            // An action refused before that verdict keeps the reason recorded for it.
+            let refused = deny(
+                AuditSurface::Http,
+                "egress_denied",
+                json!({"reason": closure}),
+            );
+            let verdict = deny(
+                AuditSurface::Supervisor,
+                "hook_session_incomplete",
+                json!({"reason": closure}),
+            );
+            let screen = render_text(&review_of(&records(&[refused, verdict])));
+            assert_eq!(why(&screen), [line(closure), line(FOREIGN_REASON)].concat());
+        }
+
+        // Any other reason of an incomplete verdict is still shown.
+        for reason in [INCOMPLETE, "fictional reason"] {
+            let incomplete = review("hook_session_incomplete", reason);
+            let screen = render_text(&incomplete);
+            assert_eq!(why(&screen), line(reason), "{screen}");
+            assert_eq!(row(&incomplete)["reason"], reason);
+            let finding = format!("hook evidence is incomplete ({reason}).");
+            assert_eq!(screen.contains(&finding), reason == INCOMPLETE);
+        }
+        let silent = deny(
+            AuditSurface::Supervisor,
+            "hook_session_incomplete",
+            json!({}),
+        );
+        let screen = render_text(&review_of(&records(&[silent])));
+        assert_eq!(why(&screen), line("reason not recorded"));
     }
 
     /// A session that marked `rows` reads of one source, the first `pad` of them with one more
