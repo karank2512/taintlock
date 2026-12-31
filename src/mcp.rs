@@ -623,8 +623,14 @@ where
     W1: AsyncWrite + Unpin,
     W2: AsyncWrite + Unpin,
 {
-    let msg: Value = match serde_json::from_str::<Value>(raw_line) {
-        Ok(v) if v.is_object() => v,
+    // A repeated member counts with its last value. The server might read another one, so it gets
+    // the message as it was read here instead of the raw line.
+    let (parsed, has_repeat) = match wire::parse_strict(raw_line) {
+        Err(ParseError::RepeatedMember) => (serde_json::from_str(raw_line).ok(), true),
+        other => (other.ok(), false),
+    };
+    let msg: Value = match parsed {
+        Some(v @ Value::Object(_)) => v,
         _ => {
             write_jsonrpc_error(
                 client_out,
@@ -637,6 +643,12 @@ where
             return Ok(ClientMessageOutcome::Done);
         }
     };
+    let as_read = if has_repeat {
+        Some(canonical_json_string(&msg)?)
+    } else {
+        None
+    };
+    let client_line = as_read.as_deref().unwrap_or(raw_line);
 
     let method = msg.get("method").and_then(Value::as_str);
     // Only requests expect a response. A client's reply to a server request also has an id and
@@ -664,7 +676,7 @@ where
                 let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsList { raw_id: id });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
         Some("tools/call") => {
             let tool_name = msg
@@ -811,20 +823,24 @@ where
                 let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsCall { tool_name });
             }
-            write_raw_line(child_stdin, line_to_forward.as_deref().unwrap_or(raw_line)).await?;
+            write_raw_line(
+                child_stdin,
+                line_to_forward.as_deref().unwrap_or(client_line),
+            )
+            .await?;
         }
         Some("resources/read") => {
             if let Some(id) = raw_id {
                 let uri = msg.pointer("/params/uri").cloned().unwrap_or(Value::Null);
                 pending.insert(id_key(&id), PendingCall::ResourcesRead { uri });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
         _ => {
             if let Some(id) = raw_id {
                 pending.insert(id_key(&id), PendingCall::Other);
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
     }
 

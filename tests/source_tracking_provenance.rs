@@ -1647,3 +1647,56 @@ fn a_rule_origin_with_a_needless_escape_does_not_load() {
     assert!(load("fixture://handbook/a%20b/").is_ok());
     assert!(load("fixture://handbook/a%2Cb/").is_err());
 }
+
+// --- client lines with repeated members -----------------------------------------------------
+
+#[tokio::test]
+async fn a_client_line_with_a_repeated_member_is_forwarded_as_it_was_read() {
+    let resource = r#"{"contents":[{"uri":"fixture://handbook/a","text":"x"}]}"#;
+    let mut wrong = Vec::new();
+    // The last value counts: it decides which read is recorded, if any.
+    for (line, result, read) in [
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_note"},"method":"ping"}"#,
+            "{}",
+            None,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_issue"},"params":{"name":"read_note"}}"#,
+            TRUSTED_RESULT,
+            Some("read_note"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"fixture://inbox/7","uri":"fixture://handbook/a"}}"#,
+            resource,
+            Some("resources/read"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"ping","method":"tools/list"}"#,
+            r#"{"tools":[]}"#,
+            None,
+        ),
+    ] {
+        let s = Session::start("trusted", ORIGIN_RULES).await;
+        let answer = format!(r#"{{"jsonrpc":"2.0","id":9,"result":{result}}}"#) + "\n";
+        let seen = s
+            .exchange(&[line.to_string()], &[step(&answer)], false)
+            .await;
+        assert!(seen.succeeded(), "{line}: {:?}", seen.ended);
+        assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+        let reads = s.reads();
+        let tools: Vec<_> = reads
+            .iter()
+            .map(|r| r["tool_or_method"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, Vec::from_iter(read), "{line}");
+        assert!(s.push_allowed().await, "{line}");
+
+        let as_read: Value = serde_json::from_str(line).unwrap();
+        let expected = taintlock::lockfile::canonical_json_string(&as_read).unwrap() + "\n";
+        if s.received() != expected {
+            wrong.push(s.received());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
