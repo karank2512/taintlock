@@ -11,8 +11,10 @@ supervised first, and so on):
   `taintlock run --config C --enable-shims --non-interactive deny -- sh -c ...`
 
 Every pair is written to a raw JSONL file, warm-ups and noisy pairs included. The summary is a pure
-function of those files and of the metadata it carries, so `--check` can compute it again. See
-README.md for the method, the budgets and the limitations.
+function of those files and of the metadata it carries, so `--check` and `--markdown` compute it
+again before they accept it. That shows that the files agree with each other. It cannot show that
+the metadata, such as the binary digest, is true. See README.md for the method, the budgets and the
+limitations.
 
 Exit codes: 0 done (budgets may still FAIL, read the summary), 1 run or check failed, 2 usage,
 3 refused because the host is too busy.
@@ -35,6 +37,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 SCHEMA = "taintlock.perf_bench.v1"
@@ -47,6 +50,14 @@ DEFAULT_STARTUP_PAIRS = 200
 DEFAULT_STEADY_PAIRS = 60
 MAX_K = 10_000
 RUN_LIMIT_S = 300
+# No accepted number is larger, so no statistic can overflow. A duration is far below its own bound,
+# since a command is stopped after RUN_LIMIT_S.
+MAX_NUMBER = 2**53
+MAX_MS = 1_000_000
+MAX_JSON_DEPTH = 32
+# No line of an audit log is shorter.
+MIN_RECORD_BYTES = len('{"event_type":"x"}\n')
+UNVERIFIED = "UNVERIFIED (raw files absent)"
 
 EXIT_FAILED = 1
 EXIT_BUSY = 3
@@ -108,49 +119,69 @@ class HostBusy(HarnessError):
 # Statistics
 
 
+# The point estimates are exact fractions until they are stored, so no rounding can move a value
+# across a budget. The bootstrap uses floats, since no budget depends on it.
+
+
+def exact_ms(value):
+    """A stored duration or difference as the whole number of nanoseconds that was measured."""
+    return Fraction(round(value * 1e6), 10**6)
+
+
+def added_ms(plain_ms, supervised_ms):
+    return float(exact_ms(supervised_ms) - exact_ms(plain_ms))
+
+
 def percentile(values, p):
-    """Percentile `p` with linear interpolation between the closest ranks."""
+    """Percentile `p`, in steps of 0.1, with linear interpolation between the closest ranks."""
     ordered = sorted(values)
-    position = (p / 100.0) * (len(ordered) - 1)
-    low, high = math.floor(position), math.ceil(position)
-    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+    # In whole numbers, so that fractions stay exact and floats stay fast.
+    rank, thousandths = divmod(round(p * 10) * (len(ordered) - 1), 1000)
+    if thousandths == 0:
+        return ordered[rank]
+    low, high = ordered[rank], ordered[rank + 1]
+    # The bounds matter for floats only, where the last digit could fall outside.
+    return min(max(low + (high - low) * thousandths / 1000, low), high)
 
 
 def bootstrap_ci(values, statistic, label):
     """Percentile bootstrap 95% interval. The seed depends on nothing but `label`."""
     rng = random.Random(f"{BOOTSTRAP_SEED}:{label}")
+    values = [float(value) for value in values]
     n = len(values)
     # `random()` is the one method whose sequence Python keeps the same across versions.
     estimates = [
         statistic([values[int(rng.random() * n)] for _ in range(n)])
         for _ in range(BOOTSTRAP_RESAMPLES)
     ]
-    return [round(percentile(estimates, 2.5), 4), round(percentile(estimates, 97.5), 4)]
+    return [percentile(estimates, 2.5), percentile(estimates, 97.5)]
 
 
 def summarize(values, label):
-    p25, p50, p75, p95 = (round(percentile(values, p), 4) for p in (25, 50, 75, 95))
+    """Statistics of exact values. Nothing is rounded beyond the storage as a float."""
+    p25, p50, p75, p95 = (percentile(values, p) for p in (25, 50, 75, 95))
     return {
         "n": len(values),
-        "min": round(min(values), 4),
-        "p25": p25,
-        "p50": p50,
+        "min": float(min(values)),
+        "p25": float(p25),
+        "p50": float(p50),
         "p50_ci95": bootstrap_ci(values, lambda v: percentile(v, 50), f"{label}:p50"),
-        "p75": p75,
-        "iqr": round(p75 - p25, 4),
-        "p95": p95,
+        "p75": float(p75),
+        "iqr": float(p75 - p25),
+        "p95": float(p95),
         "p95_ci95": bootstrap_ci(values, lambda v: percentile(v, 95), f"{label}:p95"),
-        "max": round(max(values), 4),
-        "mean": round(statistics.fmean(values), 4),
+        "max": float(max(values)),
+        "mean": float(sum(values) / Fraction(len(values))),
     }
 
 
 def ols_slope(xs, ys):
-    mean_x, mean_y = statistics.fmean(xs), statistics.fmean(ys)
-    spread = math.fsum((x - mean_x) ** 2 for x in xs)
+    """Least squares slope as an exact fraction."""
+    xs, ys, n = [Fraction(x) for x in xs], [Fraction(y) for y in ys], len(xs)
+    spread = n * sum(x * x for x in xs) - sum(xs) ** 2
     if spread == 0:
         raise HarnessError("cannot fit a slope: every run has the same count")
-    return math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread
+    return (n * sum(x * y for x, y in zip(xs, ys)) - sum(xs) * sum(ys)) / spread
 
 
 # Host
@@ -158,23 +189,26 @@ def ols_slope(xs, ys):
 
 def read_load1m():
     try:
-        return round(os.getloadavg()[0], 3)
+        return os.getloadavg()[0]
     except OSError as err:
         raise HarnessError("the 1-minute load average is not available on this host") from err
 
 
 def rss_to_kib(ru_maxrss, system):
-    """`ru_maxrss` is in bytes on macOS and in KiB on Linux."""
-    return ru_maxrss // 1024 if system == "Darwin" else ru_maxrss
+    """`ru_maxrss` is in bytes on macOS and in KiB on Linux. A part of a KiB counts as one."""
+    return -(-ru_maxrss // 1024) if system == "Darwin" else ru_maxrss
 
 
 def filesystem_type(path):
-    """Type of the file system under `path`, since each audit record is synced to it. Linux only."""
+    """Type of the file system under `path`, since each audit record is synced to it. Linux only.
+
+    A type that is not in the fixed list is `unknown`, because a FUSE type can hold any text.
+    """
     try:
         mounts = Path("/proc/self/mounts").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return "unknown"
-    best, kind = "", "unknown"
+        return UNKNOWN
+    best, kind = "", UNKNOWN
     for line in mounts:
         fields = line.split()
         if len(fields) < 3:
@@ -183,7 +217,36 @@ def filesystem_type(path):
         inside = mount == "/" or path == mount or path.startswith(mount + "/")
         if inside and len(mount) >= len(best):
             best, kind = mount, fields[2]
-    return kind
+    return kind if kind in FILESYSTEMS else UNKNOWN
+
+
+# The only host metadata a summary may hold. Anything else becomes UNKNOWN before it is stored.
+UNKNOWN = "unknown"
+SYSTEMS = ("Linux", "Darwin", UNKNOWN)
+MACHINES = (
+    "x86_64", "amd64", "aarch64", "arm64", "armv6l", "armv7l", "i386", "i686", "riscv64",
+    "ppc64le", "s390x", "loongarch64", UNKNOWN,
+)  # fmt: skip
+FILESYSTEMS = (
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "jfs", "tmpfs", "ramfs",
+    "overlay", "nfs", "nfs4", "cifs", "9p", "virtiofs", "fuse", "fuseblk", "apfs", "hfs", "vfat",
+    "exfat", "ntfs3", UNKNOWN,
+)  # fmt: skip
+
+
+def host_metadata(root):
+    """What the summary says about the host, reduced to values that identify nobody."""
+    system, machine = platform.system(), platform.machine()
+    # The rest of a release string is free text: a distribution, a build host or a custom suffix.
+    kernel = re.match(r"[0-9]{1,5}\.[0-9]{1,5}(?:\.[0-9]{1,5})?", platform.release())
+    return {
+        "system": system if system in SYSTEMS else UNKNOWN,
+        "kernel": kernel.group() if kernel else UNKNOWN,
+        "machine": machine if machine in MACHINES else UNKNOWN,
+        "cpus": os.cpu_count() or 0,
+        "python": "{}.{}.{}".format(*sys.version_info[:3]),
+        "scratch_filesystem": filesystem_type(root),
+    }
 
 
 def sha256_file(path):
@@ -220,7 +283,13 @@ def _stop(proc):
 
 
 def run_measured(argv, cwd, env):
-    """Run one command to its end. Raises if it fails, because a failed run has no duration."""
+    """Run one command to its end. Raises if it fails, because a failed run has no duration.
+
+    `max_rss_kib` is what `wait4` reports for the command: the largest resident size of any single
+    process it waited for, not a sum. On Linux it can include memory that the child held between
+    `fork` and `exec`, when it was still a copy of the harness. So it is an upper-bound estimate,
+    and the reading of the plain command shows about how large that inherited part is.
+    """
     previous = signal.signal(signal.SIGALRM, _over_time)
     try:
         with tempfile.TemporaryFile(dir=env["TMPDIR"]) as output:
@@ -252,7 +321,7 @@ def run_measured(argv, cwd, env):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     return {
-        "wall_ms": round((ended - started) / 1e6, 4),
+        "wall_ms": (ended - started) / 1e6,
         "max_rss_kib": rss_to_kib(usage.ru_maxrss, platform.system()),
     }
 
@@ -323,46 +392,80 @@ class Bench:
             run += ["--enable-shims", "--non-interactive", "deny"]
         return plain, [*run, "--", *plain]
 
+    def session_paths(self):
+        """What a session keeps: the audit directory, and `tl-*` if the supervisor left it."""
+        paths = [self.audit_dir, *self.root.glob("tl-*")]
+        return [path for path in paths if os.path.lexists(path)]
+
     def clear_session(self):
-        shutil.rmtree(self.audit_dir, ignore_errors=True)
-        for left_over in self.root.glob("tl-*"):
-            shutil.rmtree(left_over, ignore_errors=True)
+        """Remove what a session left and make sure it is gone, so no run starts with old state."""
+        for path in self.session_paths():
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as err:
+                raise HarnessError(f"cannot remove old session state: {err.strerror}") from err
+        if self.session_paths():
+            raise HarnessError("old session state is still there after its removal")
 
     def audit_cost(self, k):
-        """What the last session left on disk, after checking that it recorded what it should."""
+        """What the last session retained, after checking that it recorded what it should.
+
+        `session_dir_bytes` is the sum of the logical lengths of the retained files. It is neither
+        the disk space allocated for them nor the most that the session used while it ran.
+        """
         try:
             data = (self.audit_dir / "audit.jsonl").read_bytes()
-            events = [json.loads(line)["event_type"] for line in data.splitlines()]
+            events = [parse_json(line)["event_type"] for line in data.splitlines()]
         except (OSError, ValueError, KeyError, TypeError) as err:
             raise HarnessError(f"the audit log cannot be read: {err!r}") from err
-        sinks = events.count("taint_sink_allowed")
-        if sinks != (k or 0):
-            raise HarnessError(f"expected {k or 0} allowed sink records, found {sinks}")
-        left = [self.audit_dir, *self.root.glob("tl-*")]
-        return {
+        sinks = [i for i, event in enumerate(events) if event == "taint_sink_allowed"]
+        if len(sinks) != (k or 0):
+            raise HarnessError(f"expected {k or 0} allowed sink records, found {len(sinks)}")
+        if events.count("session_start") != 1 or events.count("session_end") != 1:
+            raise HarnessError("the audit log needs one session_start and one session_end")
+        # Other event types are allowed anywhere. Only the boundary and the sinks have an order.
+        order = [events.index("session_start"), *sinks, events.index("session_end")]
+        if order != sorted(order):
+            raise HarnessError("the audit log has a sink record outside of the session")
+        cost = {
             "audit_bytes": len(data),
             "audit_records": len(events),
-            "sink_records": sinks,
+            "sink_records": len(sinks),
             "session_dir_bytes": sum(
                 file.lstat().st_size
-                for directory in left
+                for directory in self.session_paths()
                 for file in directory.rglob("*")
                 if file.is_file()
             ),
         }
+        impossible = cost_problems(cost, k)
+        if impossible:
+            raise HarnessError(f"the audit log is impossible: {'; '.join(impossible)}")
+        return cost
+
+    def run_arm(self, argv, k, supervised):
+        """Run one command from a clean state. Read what a session cost, then remove its state."""
+        self.clear_session()
+        result = run_measured(argv, self.workspace, self.env)
+        cost = self.audit_cost(k) if supervised else {}
+        self.clear_session()
+        return result, cost
 
     def run_pair(self, index, warmup, k, max_load1m):
         """Run one pair. Even pairs run plain first, odd pairs supervised first."""
         plain_argv, supervised_argv = self.commands(k)
         plain_first = index % 2 == 0
-        self.clear_session()
         before = read_load1m()
         if plain_first:
-            plain = run_measured(plain_argv, self.workspace, self.env)
-            supervised = run_measured(supervised_argv, self.workspace, self.env)
-        else:
-            supervised = run_measured(supervised_argv, self.workspace, self.env)
-            plain = run_measured(plain_argv, self.workspace, self.env)
+            plain, _ = self.run_arm(plain_argv, k, False)
+        supervised, cost = self.run_arm(supervised_argv, k, True)
+        if not plain_first:
+            plain, _ = self.run_arm(plain_argv, k, False)
         after = read_load1m()
         return {
             "workload": "startup" if k is None else "steady",
@@ -375,10 +478,10 @@ class Bench:
             "high_load": max(before, after) > max_load1m,
             "plain_ms": plain["wall_ms"],
             "supervised_ms": supervised["wall_ms"],
-            "diff_ms": round(supervised["wall_ms"] - plain["wall_ms"], 4),
+            "diff_ms": added_ms(plain["wall_ms"], supervised["wall_ms"]),
             "plain_max_rss_kib": plain["max_rss_kib"],
             "supervised_max_rss_kib": supervised["max_rss_kib"],
-            **self.audit_cost(k),
+            **cost,
         }
 
 
@@ -396,19 +499,22 @@ def summarize_block(records, label):
     def column(key):
         return [r[key] for r in measured]
 
+    def times(key):
+        return summarize([exact_ms(value) for value in column(key)], f"{label}:{key[:-3]}")
+
     return {
         "pairs": len(measured),
         "plain_first_pairs": column("order").count("plain_first"),
         "high_load_pairs": sum(column("high_load")),
         "load1m_max": max(max(r["load1m_before"], r["load1m_after"]) for r in measured),
-        "diff_ms": summarize(column("diff_ms"), f"{label}:diff"),
-        "plain_ms": summarize(column("plain_ms"), f"{label}:plain"),
-        "supervised_ms": summarize(column("supervised_ms"), f"{label}:supervised"),
+        "diff_ms": times("diff_ms"),
+        "plain_ms": times("plain_ms"),
+        "supervised_ms": times("supervised_ms"),
         "plain_max_rss_kib": max(column("plain_max_rss_kib")),
         "supervised_max_rss_kib": max(column("supervised_max_rss_kib")),
-        "audit_records_p50": percentile(column("audit_records"), 50),
-        "audit_bytes_p50": percentile(column("audit_bytes"), 50),
-        "session_dir_bytes_p50": percentile(column("session_dir_bytes"), 50),
+        "audit_records_p50": float(percentile(column("audit_records"), 50)),
+        "audit_bytes_p50": float(percentile(column("audit_bytes"), 50)),
+        "session_dir_bytes_p50": float(percentile(column("session_dir_bytes"), 50)),
         "warmup_diff_ms": [r["diff_ms"] for r in warmups],
     }
 
@@ -451,14 +557,14 @@ def build_summary(meta, startup_records, steady_records):
 
     # Pair i of every K ran in the same round, so a round gives one estimate that is free of the
     # startup cost and close in time.
-    rounds = list(zip(*([r["diff_ms"] for r in measured[k]] for k in ks)))
+    rounds = list(zip(*([exact_ms(r["diff_ms"]) for r in measured[k]] for k in ks)))
     span = ks[-1] - ks[0]
     per_check = summarize([(r[-1] - r[0]) / span for r in rounds], "per_check")
     # Every round has the same K values, so the pooled OLS slope is the mean of the round slopes.
     round_slopes = [ols_slope(ks, r) for r in rounds]
     pooled = [r for k in ks for r in measured[k]]
-    audit_slope = round(
-        ols_slope([r["audit_records"] for r in pooled], [r["audit_bytes"] for r in pooled]), 2
+    audit_slope = float(
+        ols_slope([r["audit_records"] for r in pooled], [r["audit_bytes"] for r in pooled])
     )
 
     blocks = [startup, *steady]
@@ -479,7 +585,7 @@ def build_summary(meta, startup_records, steady_records):
             "k_low": ks[0],
             "k_high": ks[-1],
             "ms": per_check,
-            "ols_ms": round(statistics.fmean(round_slopes), 4),
+            "ols_ms": float(sum(round_slopes) / len(round_slopes)),
             "ols_ms_ci95": bootstrap_ci(round_slopes, statistics.fmean, "per_check:ols"),
         },
         "audit_bytes_per_record": audit_slope,
@@ -506,26 +612,77 @@ def canonical_json(value):
     return json.dumps(value, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True) + "\n"
 
 
+# Reading JSON
+
+
+def _refuse_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("a number is too large")
+    return value
+
+
+def _unique_keys(pairs):
+    # The key is not repeated in the message, since it can be anything.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("an object has the same key twice")
+    return result
+
+
+def parse_json(raw):
+    """The one way this file reads JSON. Raises ValueError and never repeats what it read."""
+    try:
+        value = json.loads(
+            raw,
+            parse_constant=_refuse_constant,
+            parse_float=_finite_float,
+            object_pairs_hook=_unique_keys,
+        )
+    except RecursionError:
+        raise ValueError("the JSON is nested too deeply") from None
+    level = [value]
+    for _ in range(MAX_JSON_DEPTH):
+        level = [
+            inner
+            for item in level
+            if isinstance(item, (dict, list))
+            for inner in (item.values() if isinstance(item, dict) else item)
+        ]
+    if level:
+        raise ValueError("the JSON is nested too deeply")
+    return value
+
+
 # Privacy
 
-# An absolute path, a home shortcut, a drive letter, a URL or an email address.
-LEAK = re.compile(
-    r"(?:^|[^A-Za-z0-9_./])/+[A-Za-z0-9._~-]|(?:^|[^A-Za-z0-9])~[A-Za-z0-9_-]*/"
-    r"|(?:^|[^A-Za-z0-9])[A-Za-z]:\\|\\\\|://|[^\s@]+@[^\s@]+\.[A-Za-z]{2,}"
-)
-# Names that identify nobody, and that a result may contain for other reasons.
-GENERIC_NAMES = {"root", "user", "runner", "localhost", "linux", "darwin", "ubuntu", "taintlock"}
+# A path, a home shortcut such as ~ or ~name, a URL, an email address or a dotted host name. No
+# value that the schema accepts has any of these, apart from the fixed texts in `is_fixed_text`.
+LEAK = re.compile(r"[/\\~@]|(?<![A-Za-z0-9])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+NAME_VARIABLES = ("LOGNAME", "USER", "LNAME", "USERNAME", "SUDO_USER", "HOSTNAME")
+# Every text the schema spells out, collected below.
+FIXED_TEXTS = set()
 
 
 def machine_names():
-    """The host and user names of this machine, as far as they identify anything."""
+    """The host and user names of this machine, except numbers."""
     node = platform.node()
     names = {node, node.split(".")[0], Path(os.path.expanduser("~")).name}
+    names.update(os.environ.get(variable, "") for variable in NAME_VARIABLES)
     try:
         names.add(getpass.getuser())
     except (KeyError, OSError, ImportError):
         pass
-    return {n.lower() for n in names if len(n) >= 3 and n.lower() not in GENERIC_NAMES}
+    return {name.lower() for name in names if re.search(r"[^\W\d_]", name)}
+
+
+def is_fixed_text(value):
+    """A text of the harness itself, allowed even on a host or for a user of the same name."""
+    return value in FIXED_TEXTS or IS_VERSION(value) or IS_RAW_NAME(value)
 
 
 def find_leaks(value, names, where="$"):
@@ -535,14 +692,14 @@ def find_leaks(value, names, where="$"):
         for key, item in value.items():
             if find_leaks(key, names):
                 found.append(f"{where}: private string in a key")
-            found += find_leaks(item, names, f"{where}.{key}" if key.isidentifier() else where)
+            found += find_leaks(item, names, f"{where}.{key}" if key in FIXED_TEXTS else where)
         return found
     if isinstance(value, list):
         return [f for i, v in enumerate(value) for f in find_leaks(v, names, f"{where}[{i}]")]
-    if not isinstance(value, str):
+    if not isinstance(value, str) or is_fixed_text(value):
         return []
     if LEAK.search(value):
-        return [f"{where}: absolute path, URL or address"]
+        return [f"{where}: path, home shortcut, URL, address or host name"]
     for name in names:
         if re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", value.lower()):
             return [f"{where}: host or user name of this machine"]
@@ -553,15 +710,31 @@ def find_leaks(value, names, where="$"):
 
 
 def is_count(value):
-    return type(value) is int and value >= 0
+    return type(value) is int and 0 <= value <= MAX_NUMBER
 
 
 def is_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    # False for NaN, for the infinities and for an integer that no float can hold.
+    return type(value) in (int, float) and -MAX_NUMBER <= value <= MAX_NUMBER
 
 
 def is_positive(value):
     return is_number(value) and value > 0
+
+
+def is_positive_count(value):
+    return is_count(value) and value > 0
+
+
+def is_whole_ns(value):
+    """Milliseconds from a clock that counts nanoseconds. Allows for the last digits of a float."""
+    return (
+        is_number(value) and abs(value) <= MAX_MS and abs(value * 1e6 - round(value * 1e6)) < 1e-3
+    )
+
+
+def is_duration(value):
+    return is_whole_ns(value) and round(value * 1e6) > 0
 
 
 def is_size(value):
@@ -597,15 +770,31 @@ def text(pattern):
     return lambda value: type(value) is str and compiled.fullmatch(value) is not None
 
 
+def is_time(value):
+    """A real UTC date and time in the one format that the harness writes."""
+    return IS_TIME_SHAPED(value) and parse_time(value) is not None
+
+
+def parse_time(value):
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
 def exactly(*allowed):
+    FIXED_TEXTS.update(a for a in allowed if type(a) is str)
     return lambda value: any(type(value) is type(a) and value == a for a in allowed)
 
 
-VERSION = r"taintlock [0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]{0,60}"
-IS_VERSION = text(VERSION)
-IS_WORD = text(r"[0-9A-Za-z._+~-]{1,80}")
+IS_VERSION = text(
+    r"taintlock [0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|dev|rc)(?:\.?[0-9]{1,5})?)?"
+)
+IS_KERNEL = text(rf"[0-9]{{1,5}}\.[0-9]{{1,5}}(?:\.[0-9]{{1,5}})?|{UNKNOWN}")
+IS_PYTHON = text(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
+IS_RAW_NAME = text(r"raw-startup\.jsonl|raw-steady-k[0-9]{1,5}\.jsonl")
 IS_SHA256 = text(r"[0-9a-f]{64}")
-IS_TIME = text(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+IS_TIME_SHAPED = text(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 SERIES_SCHEMA = {
     "n": is_count,
@@ -622,8 +811,8 @@ BLOCK_SCHEMA = {
     "diff_ms": SERIES_SCHEMA,
     "plain_ms": SERIES_SCHEMA,
     "supervised_ms": SERIES_SCHEMA,
-    "plain_max_rss_kib": is_count,
-    "supervised_max_rss_kib": is_count,
+    "plain_max_rss_kib": is_positive_count,
+    "supervised_max_rss_kib": is_positive_count,
     "audit_records_p50": is_size,
     "audit_bytes_p50": is_size,
     "session_dir_bytes_p50": is_size,
@@ -638,11 +827,11 @@ RAW_SCHEMA = {
     "load1m_before": is_size,
     "load1m_after": is_size,
     "high_load": is_bool,
-    "plain_ms": is_positive,
-    "supervised_ms": is_positive,
-    "diff_ms": is_number,
-    "plain_max_rss_kib": is_count,
-    "supervised_max_rss_kib": is_count,
+    "plain_ms": is_duration,
+    "supervised_ms": is_duration,
+    "diff_ms": is_whole_ns,
+    "plain_max_rss_kib": is_positive_count,
+    "supervised_max_rss_kib": is_positive_count,
     "audit_bytes": is_count,
     "audit_records": is_count,
     "sink_records": is_count,
@@ -652,15 +841,15 @@ SUMMARY_SCHEMA = {
     "schema": exactly(SCHEMA),
     "binary_sha256": IS_SHA256,
     "binary_version": IS_VERSION,
-    "started_at_utc": IS_TIME,
-    "finished_at_utc": IS_TIME,
+    "started_at_utc": is_time,
+    "finished_at_utc": is_time,
     "platform": {
-        "system": IS_WORD,
-        "kernel": IS_WORD,
-        "machine": IS_WORD,
+        "system": exactly(*SYSTEMS),
+        "kernel": IS_KERNEL,
+        "machine": exactly(*MACHINES),
         "cpus": is_count,
-        "python": IS_WORD,
-        "scratch_filesystem": IS_WORD,
+        "python": IS_PYTHON,
+        "scratch_filesystem": exactly(*FILESYSTEMS),
     },
     "protocol": {
         "pairing": exactly("ABBA"),
@@ -692,7 +881,7 @@ SUMMARY_SCHEMA = {
         "ols_ms_ci95": is_interval,
     },
     "audit_bytes_per_record": is_number,
-    "memory": {"supervisor_max_rss_kib": is_count, "harness_floor_kib": is_count},
+    "memory": {"supervisor_max_rss_kib": is_positive_count, "harness_floor_kib": is_positive_count},
     "budgets": {
         name: {
             "limit": exactly(limit),
@@ -713,6 +902,17 @@ SUMMARY_SCHEMA = {
     # File names are checked against the protocol, see `expected_raw`.
     "raw_files": lambda value: type(value) is dict,
 }
+
+
+def field_names(schema):
+    if isinstance(schema, list):
+        return field_names(schema[0])
+    if not isinstance(schema, dict):
+        return set()
+    return set(schema).union(*map(field_names, schema.values()))
+
+
+FIXED_TEXTS |= field_names(SUMMARY_SCHEMA) | field_names(RAW_SCHEMA)
 
 
 def shape_problems(value, schema, where="$"):
@@ -752,7 +952,8 @@ def series_problems(series, pairs, where):
     order = [series[key] for key in ("min", "p25", "p50", "p75", "p95", "max")]
     if order != sorted(order) or not series["min"] <= series["mean"] <= series["max"]:
         problems.append(f"{where}: percentiles are out of order")
-    if not math.isclose(series["iqr"], series["p75"] - series["p25"], abs_tol=1e-3):
+    noise = 1e-12 * max(1, abs(series["p25"]), abs(series["p75"]))
+    if abs(series["iqr"] - (series["p75"] - series["p25"])) > noise:
         problems.append(f"{where}.iqr: is not p75 - p25")
     return problems
 
@@ -772,13 +973,17 @@ def invariant_problems(summary):
         warmups, pairs = protocol[f"{kind}_warmups"], protocol[f"{kind}_pairs"]
         if block["pairs"] != pairs or len(block["warmup_diff_ms"]) != warmups:
             problems.append(f"{where}: pair counts do not match the protocol")
-        if block["plain_first_pairs"] != sum(i % 2 == 0 for i in range(warmups, warmups + pairs)):
+        # The even numbers from `warmups` up to `warmups + pairs`.
+        if block["plain_first_pairs"] != (warmups + pairs + 1) // 2 - (warmups + 1) // 2:
             problems.append(f"{where}.plain_first_pairs: is not ABBA order")
         noisy = block["high_load_pairs"]
         if noisy > block["pairs"] or (noisy > 0) != (block["load1m_max"] > load["max_load1m"]):
             problems.append(f"{where}.high_load_pairs: contradicts the load")
         for key in ("diff_ms", "plain_ms", "supervised_ms"):
             problems += series_problems(block[key], pairs, f"{where}.{key}")
+        sizes = ("audit_records", "audit_bytes", "session_dir_bytes")
+        cost = {key: block[f"{key}_p50"] for key in sizes}
+        problems += [f"{where}: {problem}" for problem in cost_problems(cost, block.get("k"))]
 
     all_blocks = [block for _, block, _ in blocks]
     per_check, memory = summary["per_check"], summary["memory"]
@@ -809,7 +1014,7 @@ def invariant_problems(summary):
         problems.append("$.load: a start above the limit needs --allow-high-load")
     if summary["warnings"] != warnings_due(protocol, load, noisy, memory):
         problems.append("$.warnings: does not list exactly the warnings that apply")
-    if summary["finished_at_utc"] < summary["started_at_utc"]:
+    if parse_time(summary["finished_at_utc"]) < parse_time(summary["started_at_utc"]):
         problems.append("$.finished_at_utc: is before the start")
 
     files = summary["raw_files"]
@@ -818,48 +1023,70 @@ def invariant_problems(summary):
     return problems
 
 
-def record_problems(records, k, warmups, pairs, max_load1m, name):
-    if len(records) != warmups + pairs:
-        return [f"{name}: has {len(records)} pairs, expected {warmups + pairs}"]
+def cost_problems(cost, k):
+    """Sizes and counts that no successful session can leave. `k` is None for startup."""
     problems = []
-    for index, record in enumerate(records):
-        where = f"{name}:{index + 1}"
-        shape = shape_problems(record, RAW_SCHEMA, where)
-        if shape:
-            problems += shape
-            continue
-        load = max(record["load1m_before"], record["load1m_after"])
-        expected = {
-            "workload": "startup" if k is None else "steady",
-            "k": k or 0,
-            "sink_records": k or 0,
-            "pair_index": index,
-            "warmup": index < warmups,
-            "order": "plain_first" if index % 2 == 0 else "supervised_first",
-            "high_load": load > max_load1m,
-            "diff_ms": round(record["supervised_ms"] - record["plain_ms"], 4),
-        }
-        problems += [f"{where}.{key}: unexpected" for key, v in expected.items() if record[key] != v]
+    if cost["audit_records"] < (k or 0) + 2:
+        problems.append("fewer audit records than the sinks, the start and the end")
+    if cost["audit_bytes"] < MIN_RECORD_BYTES * cost["audit_records"] or cost["audit_bytes"] <= 0:
+        problems.append("fewer audit bytes than its records need")
+    if cost["session_dir_bytes"] < cost["audit_bytes"]:
+        problems.append("fewer session bytes than audit bytes")
     return problems
 
 
+def one_record_problems(record, k, index, warmups, max_load1m, where):
+    """The rules for one raw row, measured or warm-up, when it is collected and when it is read."""
+    shape = shape_problems(record, RAW_SCHEMA, where)
+    if shape:
+        return shape
+    expected = {
+        "workload": "startup" if k is None else "steady",
+        "k": k or 0,
+        "sink_records": k or 0,
+        "pair_index": index,
+        "warmup": index < warmups,
+        "order": "plain_first" if index % 2 == 0 else "supervised_first",
+        "high_load": max(record["load1m_before"], record["load1m_after"]) > max_load1m,
+        "diff_ms": added_ms(record["plain_ms"], record["supervised_ms"]),
+    }
+    problems = [f"{where}.{key}: unexpected" for key, v in expected.items() if record[key] != v]
+    return problems + [f"{where}: {problem}" for problem in cost_problems(record, k)]
+
+
+def record_problems(records, k, warmups, pairs, max_load1m, name):
+    if len(records) != warmups + pairs:
+        return [f"{name}: has {len(records)} pairs, expected {warmups + pairs}"]
+    return [
+        problem
+        for index, record in enumerate(records)
+        for problem in one_record_problems(
+            record, k, index, warmups, max_load1m, f"{name}:{index + 1}"
+        )
+    ]
+
+
 def raw_problems(summary, directory):
-    """Recompute the summary from the raw files. Returns the problems and if it could be done."""
+    """Recompute the summary from the raw files. Returns problems and if every file is absent."""
     protocol, records, problems = summary["protocol"], {}, []
     names = expected_raw(protocol)
     present = [name for name in names if (directory / name).is_file()]
     if not present:
-        return [], False
+        return ["raw files: absent, so the summary cannot be verified"], True
     if len(present) < len(names):
         return ["raw files: some are missing next to the summary"], False
     for name, (k, warmups, pairs) in names.items():
-        data = (directory / name).read_bytes()
+        try:
+            data = (directory / name).read_bytes()
+        except OSError as err:
+            problems.append(f"{name}: cannot be read: {err.strerror}")
+            continue
         if hashlib.sha256(data).hexdigest() != summary["raw_files"][name]:
             problems.append(f"{name}: SHA-256 differs from the summary")
         try:
             records[k] = [parse_json(line) for line in data.decode("utf-8").splitlines()]
-        except ValueError:
-            problems.append(f"{name}: not JSON lines")
+        except ValueError as err:
+            problems.append(f"{name}: not JSON lines: {err}")
             continue
         limit = summary["load"]["max_load1m"]
         problems += record_problems(records[k], k, warmups, pairs, limit, name)
@@ -867,48 +1094,57 @@ def raw_problems(summary, directory):
         return problems, False
     startup = records.pop(None)
     meta = {key: summary[key] for key in META_KEYS}
-    if build_summary(meta, startup, records) != summary:
-        return ["the summary does not follow from the raw files"], True
-    return [], True
+    if canonical_json(build_summary(meta, startup, records)) != canonical_json(summary):
+        return ["the summary does not follow from the raw files"], False
+    return [], False
 
 
-def _refuse_constant(name):
-    raise ValueError(f"{name} is not JSON")
-
-
-def parse_json(raw):
-    return json.loads(raw, parse_constant=_refuse_constant)
-
-
-def load_summary(path):
-    """The summary at `path` and every problem that needs nothing but this file."""
-    try:
-        raw = path.read_text(encoding="utf-8")
-        summary = parse_json(raw)
-    except (OSError, ValueError, RecursionError) as err:
-        raise HarnessError(f"cannot read the summary: {err}") from err
+def summary_problems(summary):
+    """Every problem that needs nothing but the summary."""
     problems = find_leaks(summary, machine_names())
-    shape = shape_problems(summary, SUMMARY_SCHEMA)
-    problems += shape or invariant_problems(summary)
+    return problems + (shape_problems(summary, SUMMARY_SCHEMA) or invariant_problems(summary))
+
+
+def verify(path, allow_missing_raw):
+    """The one validation behind --check and --markdown.
+
+    Returns the summary, its problems, and if it was recomputed from its raw files. Without any raw
+    file that is a problem, unless the caller accepts an unverified summary.
+    """
+    try:
+        raw = path.read_bytes().decode("utf-8")
+        summary = parse_json(raw)
+    except OSError as err:
+        raise HarnessError(f"cannot read the summary: {err.strerror}") from err
+    except ValueError as err:
+        raise HarnessError(f"cannot read the summary: {err}") from err
+    problems = summary_problems(summary)
     if raw != canonical_json(summary):
         problems.append("$: not canonical JSON (sorted keys, two spaces, one final newline)")
-    return summary, problems
+    if problems:
+        return summary, problems, False
+    problems, absent = raw_problems(summary, path.parent)
+    if absent and allow_missing_raw:
+        return summary, [], False
+    return summary, problems, not problems
 
 
-def command_check(path):
-    summary, problems = load_summary(path)
-    recomputed = False
-    if not problems:
-        problems, recomputed = raw_problems(summary, path.parent)
+def command_check(path, allow_missing_raw):
+    summary, problems, verified = verify(path, allow_missing_raw)
     if problems:
         for problem in problems:
             print(f"problem: {problem}")
         print("check: FAIL")
+        progress(f"error: the check found {len(problems)} problem(s)")
         return EXIT_FAILED
     for name, budget in summary["budgets"].items():
-        print(f"budget: {name} {budget['status']} ({budget['observed']} <= {budget['limit']}?)")
-    print("raw files: " + ("statistics recomputed, equal" if recomputed else "absent, not checked"))
-    print("check: PASS (this says that the file is consistent, not that the budgets are met)")
+        status = budget["status"] if verified else UNVERIFIED
+        print(f"budget: {name} {status} ({budget['observed']} <= {budget['limit']}?)")
+    if verified:
+        print("raw files: statistics recomputed, equal")
+        print("check: PASS (this says that the files are consistent, not that the budgets are met)")
+    else:
+        print(f"check: {UNVERIFIED}. Nothing shows that these numbers were measured.")
     return 0
 
 
@@ -920,23 +1156,34 @@ def table(header, rows):
     return ["| " + " | ".join(str(cell) for cell in line) + " |" for line in lines] + [""]
 
 
+def display(value, limit=None):
+    """Two decimals, or every digit if two would hide on which side of its limit a value is."""
+    if type(value) is int:
+        return str(value)
+    short = f"{value:.2f}"
+    if limit is None or value == limit:
+        return short
+    same_side = float(short) > limit if value > limit else float(short) < limit
+    return short if same_side else repr(value)
+
+
 def interval(pair):
     return f"{pair[0]:.2f} to {pair[1]:.2f}"
 
 
-def series_row(name, series):
+def series_row(name, series, p50_limit=None, p95_limit=None):
     return [
         name,
         series["n"],
-        f"{series['p50']:.2f}",
+        display(series["p50"], p50_limit),
         interval(series["p50_ci95"]),
-        f"{series['p95']:.2f}",
+        display(series["p95"], p95_limit),
         interval(series["p95_ci95"]),
-        f"{series['iqr']:.2f}",
+        display(series["iqr"]),
     ]
 
 
-def render_markdown(summary):
+def render_markdown(summary, verified):
     host, protocol, load = summary["platform"], summary["protocol"], summary["load"]
     blocks = [("startup", summary["startup"])]
     blocks += [(f"K = {block['k']}", block) for block in summary["steady"]]
@@ -944,10 +1191,21 @@ def render_markdown(summary):
     span = f"K = {per_check['k_low']} to {per_check['k_high']}"
     system = f"{host['system']} {host['kernel']}, {host['machine']}, {host['cpus']} CPUs"
 
+    start, end = (display(load[key], load["max_load1m"]) for key in ("load1m_start", "load1m_end"))
+
     def counts(kind):
         return f"{protocol[f'{kind}_pairs']} + {protocol[f'{kind}_warmups']} warm-ups"
 
-    out = ["### Setup", ""]
+    # Every heading has the mark, so a table that is copied with its heading keeps it.
+    mark = "" if verified else f" [{UNVERIFIED}]"
+    if verified:
+        out = ["Every statistic was computed again from the raw files before this was printed."]
+    else:
+        out = [
+            f"**{UNVERIFIED}.** These are the claims of a summary without its raw files. Nothing "
+            "here shows that they were measured, and no budget is judged."
+        ]
+    out += ["", f"### Setup{mark}", ""]
     out += table(
         ["Item", "Value"],
         [
@@ -959,26 +1217,42 @@ def render_markdown(summary):
             ["Run (UTC)", f"{summary['started_at_utc']} to {summary['finished_at_utc']}"],
             ["Startup pairs", counts("startup")],
             ["Steady pairs per K", counts("steady")],
-            ["1-minute load", f"{load['load1m_start']} at start, {load['load1m_end']} at end"],
+            ["1-minute load", f"{start} at start, {end} at end"],
             ["Load limit", f"{load['max_load1m']}, high load allowed: "
                            f"{'yes' if load['high_load_allowed'] else 'no'}"],
             ["Measured pairs above the limit", f"{load['high_load_pairs']} (kept in every number)"],
             ["Warnings", ", ".join(summary["warnings"]) or "none"],
         ],
     )
-    out += ["### Budgets, fixed before the run", ""]
+    out += [
+        "The binary, the platform, the times and the load at the start and the end are statements "
+        "of the producer. The raw files cannot confirm them.",
+        "",
+        f"### Budgets, fixed before the run{mark}",
+        "",
+    ]
     out += table(
         ["Budget", "Limit", "Observed", "Result"],
         [
-            [f"`{name}`", f"<= {b['limit']}", b["observed"], f"**{b['status']}**"]
+            [
+                f"`{name}`",
+                f"<= {b['limit']}",
+                display(b["observed"], b["limit"]),
+                f"**{b['status'] if verified else UNVERIFIED}**",
+            ]
             for name, b in ((name, summary["budgets"][name]) for name in BUDGETS)
         ],
     )
     header = ["Series", "Pairs", "p50", "p50 95% CI", "p95", "p95 95% CI", "IQR"]
-    out += ["### Added time per run, supervised minus plain (ms)", ""]
-    out += table(header, [series_row(name, block["diff_ms"]) for name, block in blocks])
-    out += ["### Added time per gated call (ms)", ""]
-    out += table(header, [series_row(span, per_check["ms"])])
+    out += [f"### Added time per run, supervised minus plain (ms){mark}", ""]
+    startup_limits = {"startup": BUDGETS["startup_p50_ms"]}
+    out += table(
+        header,
+        [series_row(name, block["diff_ms"], startup_limits.get(name)) for name, block in blocks],
+    )
+    out += [f"### Added time per gated call (ms){mark}", ""]
+    limits = BUDGETS["per_check_p50_ms"], BUDGETS["per_check_p95_ms"]
+    out += table(header, [series_row(span, per_check["ms"], *limits)])
     out += [
         f"Least squares slope over all K: {per_check['ols_ms']:.2f} "
         f"(95% CI {interval(per_check['ols_ms_ci95'])}).",
@@ -986,13 +1260,13 @@ def render_markdown(summary):
         "Each value is the mean cost of a call within one round, so p95 is over rounds, not over "
         "single calls.",
         "",
-        "### Run time, disk and memory",
+        f"### Run time, retained files and memory{mark}",
         "",
     ]
     out += table(
         [
             "Series", "Plain p50 / p95 (ms)", "Supervised p50 / p95 (ms)", "Audit records",
-            "Audit bytes", "Session bytes on disk", "Max RSS (KiB)", "Highest load",
+            "Audit bytes", "Retained session bytes", "Max RSS (KiB)", "Highest load",
             "Pairs above limit",
         ],
         [
@@ -1004,27 +1278,32 @@ def render_markdown(summary):
                 f"{b['audit_bytes_p50']:.0f}",
                 f"{b['session_dir_bytes_p50']:.0f}",
                 b["supervised_max_rss_kib"],
-                b["load1m_max"],
+                display(b["load1m_max"], load["max_load1m"]),
                 b["high_load_pairs"],
             ]
             for name, b in blocks
         ],
     )
     out += [
-        "Max RSS is an upper bound: the plain command reads up to "
-        f"{memory['harness_floor_kib']} KiB through the same call, which is the harness itself.",
+        "Counts and sizes are medians. Retained session bytes are the logical lengths of the files "
+        "a session left behind, not allocated disk blocks and not the peak use during the run.",
         "",
-        "Warm page cache only. Cold page-cache state is uncontrolled without root and was not "
-        "measured. Results hold for this host and these stub commands.",
+        "Max RSS is an upper-bound estimate for the largest single process, not a sum over "
+        "processes. On Linux it can include memory inherited from the harness between fork and "
+        f"exec. The plain commands read up to {memory['harness_floor_kib']} KiB the same way, "
+        "which is a baseline for that part and not the lifetime peak of the harness.",
+        "",
+        "The page cache is uncontrolled without root, so no result is for a known warm or cold "
+        "cache. Results hold for this host and these stub commands.",
     ]
     return "\n".join(out) + "\n"
 
 
-def command_markdown(path):
-    summary, problems = load_summary(path)
+def command_markdown(path, allow_missing_raw):
+    summary, problems, verified = verify(path, allow_missing_raw)
     if problems:
-        raise HarnessError("refusing to render, --check reports: " + "; ".join(problems))
-    sys.stdout.write(render_markdown(summary))
+        raise HarnessError("refusing to render: " + "; ".join(problems))
+    sys.stdout.write(render_markdown(summary, verified))
     return 0
 
 
@@ -1072,8 +1351,12 @@ def run_pairs(bench, args, out):
 
     def record(k, index, warmups, records):
         pair = bench.run_pair(index, index < warmups, k, args.max_load1m)
-        records.append(pair)
         name = STARTUP_RAW if k is None else steady_raw_name(k)
+        where = f"{name}:{index + 1}"
+        problems = one_record_problems(pair, k, index, warmups, args.max_load1m, where)
+        if problems:
+            raise HarnessError("a pair is not a valid result: " + "; ".join(problems))
+        records.append(pair)
         with open(out / name, "a", encoding="utf-8") as raw:
             raw.write(json.dumps(pair, sort_keys=True, allow_nan=False) + "\n")
 
@@ -1107,23 +1390,29 @@ def command_bench(args):
 
         if args.dry_run:
             for k in (None, args.k_values[0]):
-                bench.clear_session()
-                for argv in bench.commands(k):
-                    run_measured(argv, bench.workspace, bench.env)
-                bench.audit_cost(k)
-            print(f"binary_version: {version}")
-            print(f"binary_sha256: {digest}")
-            print(f"load1m: {load_start} (limit {args.max_load1m})")
-            print("dry run: PASS (policy valid, both workloads work, nothing timed or written)")
-            return 0
-
-        args.out.mkdir(parents=True, exist_ok=True)
-        started = utc_now()
-        startup, steady = run_pairs(bench, args, args.out)
-        finished = utc_now()
-        filesystem = filesystem_type(root)
+                plain_argv, supervised_argv = bench.commands(k)
+                bench.run_arm(plain_argv, k, False)
+                bench.run_arm(supervised_argv, k, True)
+        else:
+            args.out.mkdir(parents=True, exist_ok=True)
+            started = utc_now()
+            startup, steady = run_pairs(bench, args, args.out)
+            finished = utc_now()
+            host = host_metadata(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        left_over = os.path.lexists(root)
+        if left_over:
+            progress(f"error: cannot remove the temporary directory {os.path.basename(root)}")
+    if left_over:
+        raise HarnessError("stopped, because the temporary directory is still there")
+
+    if args.dry_run:
+        print(f"binary_version: {version}")
+        print(f"binary_sha256: {digest}")
+        print(f"load1m: {load_start} (limit {args.max_load1m})")
+        print("dry run: PASS (policy valid, each workload ran once, no measurement saved)")
+        return 0
 
     if sha256_file(binary) != digest:
         raise HarnessError("the binary changed during the run; the raw files are not a result")
@@ -1134,14 +1423,7 @@ def command_bench(args):
         "binary_version": version,
         "started_at_utc": started,
         "finished_at_utc": finished,
-        "platform": {
-            "system": platform.system(),
-            "kernel": platform.release(),
-            "machine": platform.machine(),
-            "cpus": os.cpu_count() or 0,
-            "python": platform.python_version(),
-            "scratch_filesystem": filesystem,
-        },
+        "platform": host,
         "protocol": {
             "pairing": "ABBA",
             "steady_schedule": "one pair of every K per round",
@@ -1164,7 +1446,8 @@ def command_bench(args):
         "raw_files": {name: sha256_file(args.out / name) for name in names},
     }
     summary = build_summary(meta, startup, steady)
-    problems = find_leaks(summary, machine_names()) + shape_problems(summary, SUMMARY_SCHEMA)
+    # What --check would refuse is not written.
+    problems = summary_problems(summary) or raw_problems(summary, args.out)[0]
     if problems:
         raise HarnessError("no summary written: " + "; ".join(problems))
     with open(args.out / SUMMARY_NAME, "x", encoding="utf-8") as handle:
@@ -1232,11 +1515,20 @@ def parse_args(argv):
         "--allow-high-load", action="store_true", help="run above the limit and record that"
     )
     parser.add_argument(
-        "--dry-run", action="store_true", help="check binary, policy and host, write no results"
+        "--dry-run",
+        action="store_true",
+        help="check binary, policy and host with one run per workload, save no measurement",
+    )
+    parser.add_argument(
+        "--allow-missing-raw",
+        action="store_true",
+        help="let --check and --markdown show a summary without raw files, marked as UNVERIFIED",
     )
     args = parser.parse_args(argv)
     if args.binary is None and (args.dry_run or args.out is not None):
         parser.error("--dry-run and --out need --binary")
+    if args.binary is not None and args.allow_missing_raw:
+        parser.error("--allow-missing-raw needs --check or --markdown")
     if args.binary is not None and args.out is None and not args.dry_run:
         parser.error("--binary needs --out, or --dry-run")
     return args
@@ -1248,9 +1540,9 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
     try:
         if args.check is not None:
-            return command_check(args.check)
+            return command_check(args.check, args.allow_missing_raw)
         if args.markdown is not None:
-            return command_markdown(args.markdown)
+            return command_markdown(args.markdown, args.allow_missing_raw)
         return command_bench(args)
     except HostBusy as err:
         progress(f"refused: {err}")

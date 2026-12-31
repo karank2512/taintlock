@@ -8,6 +8,7 @@ use, so these tests cover the harness and say nothing about the speed of anythin
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -32,7 +33,7 @@ _spec.loader.exec_module(bench)
 FAKE_TAINTLOCK = r"""#!/bin/sh
 set -eu
 case "${1-}" in
-  --version) echo "taintlock 0.0.0-fake"; exit 0 ;;
+  --version) echo "taintlock 0.0.0-dev"; exit 0 ;;
   validate) [ "$2" = --config ] && [ -f "$3" ]; exit 0 ;;
   run) shift ;;
   *) exit 2 ;;
@@ -78,9 +79,9 @@ SMALL = [
 ANY_LOAD = ["--max-load1m", "1000000"]
 
 
-def raw_record(index, warmups, k, diff, rss=6000, load=0.5, limit=2.0):
+def raw_record(index, warmups, k, diff, rss=6000, load=0.5, limit=2.0, per_call=600):
     """A raw record as `Bench.run_pair` returns it, with a plain run of exactly 2 ms."""
-    supervised = round(2.0 + diff, 4)
+    supervised = round(2.0 + diff, 6)
     return {
         "workload": "startup" if k is None else "steady",
         "k": k or 0,
@@ -92,26 +93,41 @@ def raw_record(index, warmups, k, diff, rss=6000, load=0.5, limit=2.0):
         "high_load": load > limit,
         "plain_ms": 2.0,
         "supervised_ms": supervised,
-        "diff_ms": round(supervised - 2.0, 4),
+        "diff_ms": round(supervised - 2.0, 6),
         "plain_max_rss_kib": 5000,
         "supervised_max_rss_kib": rss,
-        "audit_bytes": 900 + 600 * (k or 0),
+        "audit_bytes": 900 + per_call * (k or 0),
         "audit_records": 2 + (k or 0),
         "sink_records": k or 0,
-        "session_dir_bytes": 900 + 600 * (k or 0),
+        "session_dir_bytes": 900 + per_call * (k or 0),
     }
 
 
-def make_summary(startup_ms=30.0, call_ms=2.0, rss=6000, load=0.5):
-    """A summary of 1 + 4 startup pairs and 1 + 3 steady pairs per K, warm-ups far off."""
-    startup = [raw_record(i, 1, None, 9999.0 if i < 1 else startup_ms, rss, load) for i in range(5)]
-    steady = {
-        k: [
-            raw_record(i, 1, k, 9999.0 if i < 1 else startup_ms + k * (call_ms + i), rss, load)
-            for i in range(4)
-        ]
-        for k in (1, 11)
+def make_rows(startup_ms=30.0, call_ms=2.0, rss=6000, load=0.5, per_call=600):
+    """1 + 4 startup pairs and 1 + 3 steady pairs per K, warm-ups far off. None is startup."""
+
+    def row(i, k, diff):
+        return raw_record(i, 1, k, 9999.0 if i < 1 else diff, rss, load, per_call=per_call)
+
+    return {
+        None: [row(i, None, startup_ms) for i in range(5)],
+        1: [row(i, 1, startup_ms + call_ms + i) for i in range(4)],
+        11: [row(i, 11, startup_ms + 11 * (call_ms + i)) for i in range(4)],
     }
+
+
+def raw_texts(rows):
+    return {
+        "raw-startup.jsonl" if k is None else f"raw-steady-k{k}.jsonl": "".join(
+            json.dumps(row, sort_keys=True) + "\n" for row in records
+        )
+        for k, records in rows.items()
+    }
+
+
+def summary_of(rows):
+    """The summary of rows from `make_rows`, naming the digests that their raw files have."""
+    load = rows[None][0]["load1m_before"]
     meta = {
         "binary_sha256": "ab" * 32,
         "binary_version": "taintlock 0.1.1",
@@ -119,7 +135,7 @@ def make_summary(startup_ms=30.0, call_ms=2.0, rss=6000, load=0.5):
         "finished_at_utc": "2027-01-01T00:01:00Z",
         "platform": {
             "system": "Linux",
-            "kernel": "6.8.0-1-generic",
+            "kernel": "6.8.0",
             "machine": "x86_64",
             "cpus": 8,
             "python": "3.12.3",
@@ -145,11 +161,15 @@ def make_summary(startup_ms=30.0, call_ms=2.0, rss=6000, load=0.5):
             "load1m_end": load,
         },
         "raw_files": {
-            name: "cd" * 32
-            for name in ("raw-startup.jsonl", "raw-steady-k1.jsonl", "raw-steady-k11.jsonl")
+            name: hashlib.sha256(text.encode()).hexdigest()
+            for name, text in raw_texts(rows).items()
         },
     }
-    return bench.build_summary(meta, startup, steady)
+    return bench.build_summary(meta, rows[None], {k: rows[k] for k in rows if k is not None})
+
+
+def make_summary(**values):
+    return summary_of(make_rows(**values))
 
 
 class TempDirTest(unittest.TestCase):
@@ -204,6 +224,27 @@ class TempDirTest(unittest.TestCase):
                 code = stop.code
         return code, out.getvalue(), err.getvalue()
 
+    def write_result(self, summary, rows):
+        """Write a summary and the raw files of `rows` into `self.dir`. Returns the summary path."""
+        for name, text in raw_texts(rows).items():
+            (self.dir / name).write_text(text, encoding="utf-8")
+        path = self.dir / "summary.json"
+        path.write_text(bench.canonical_json(summary), encoding="utf-8")
+        return path
+
+    def assert_both_refuse(self, path, problem, *options):
+        """--check and --markdown go through one validation, so they have to refuse alike."""
+        code, out, err = self.main("--check", path, *options)
+        self.assertEqual(code, 1, out)
+        self.assertIn(problem, out + err)
+        self.assertNotIn("PASS", out)
+        self.assertNotIn("Traceback", out + err)
+        code, markdown, refusal = self.main("--markdown", path, *options)
+        self.assertEqual((code, markdown), (1, ""))
+        self.assertIn(problem, refusal)
+        self.assertNotIn("Traceback", refusal)
+        return out + err + refusal
+
     def read_raw(self, name):
         lines = (self.out / name).read_text(encoding="utf-8").splitlines()
         return [json.loads(line) for line in lines]
@@ -213,6 +254,71 @@ class TempDirTest(unittest.TestCase):
 
     def assert_scratch_empty(self):
         self.assertEqual(list(self.scratch.iterdir()), [])
+
+
+def write_log(subject, events, size=None):
+    """Write an audit log with these event types, padded to `size` bytes."""
+    lines = "".join(json.dumps({"event_type": event}) + "\n" for event in events)
+    if size is not None:
+        pad = size - len(lines) - len(', "pad": ""')
+        first = json.dumps({"event_type": events[0], "pad": "x" * pad}) + "\n"
+        lines = first + lines[lines.index("\n") + 1 :]
+        assert len(lines) == size
+    subject.audit_dir.mkdir(exist_ok=True)
+    (subject.audit_dir / "audit.jsonl").write_text(lines, encoding="utf-8")
+
+
+class AuditTest(TempDirTest):
+    def setUp(self):
+        super().setUp()
+        self.subject = bench.Bench(self.binary, self.scratch)
+
+    def test_valid_logs(self):
+        start, sink, end = "session_start", "taint_sink_allowed", "session_end"
+        cases = [
+            (None, [start, end], 2),
+            (2, [start, sink, sink, end], 4),
+            (2, ["other", start, "other", sink, "other", sink, end, "other"], 8),
+        ]
+        for k, events, records in cases:
+            with self.subTest(events=events):
+                write_log(self.subject, events)
+                cost = self.subject.audit_cost(k)
+                self.assertEqual((cost["audit_records"], cost["sink_records"]), (records, k or 0))
+                self.assertGreaterEqual(cost["session_dir_bytes"], cost["audit_bytes"])
+
+    def test_invalid_logs(self):
+        start, sink, end = "session_start", "taint_sink_allowed", "session_end"
+        cases = [
+            (None, []),
+            (None, [start]),
+            (None, [end]),
+            (None, [end, start]),
+            (None, [start, start, end]),
+            (None, [start, end, end]),
+            (None, [start, sink, end]),
+            (1, [sink]),
+            (1, [start, end]),
+            (1, [sink, start, end]),
+            (1, [start, end, sink]),
+            (1, [start, sink]),
+            (1, [sink, end]),
+            (2, [start, sink, end]),
+            (2, [start, sink, end, sink]),
+        ]
+        for k, events in cases:
+            with self.subTest(k=k, events=events):
+                write_log(self.subject, events)
+                with self.assertRaises(bench.HarnessError):
+                    self.subject.audit_cost(k)
+
+    def test_a_repeated_key_in_the_log_is_refused(self):
+        write_log(self.subject, ["session_start", "session_end"])
+        log = self.subject.audit_dir / "audit.jsonl"
+        log.write_text(log.read_text().replace("{", '{"event_type": "/home/someone", ', 1))
+        with self.assertRaisesRegex(bench.HarnessError, "same key twice") as caught:
+            self.subject.audit_cost(None)
+        self.assertNotIn("someone", str(caught.exception))
 
 
 class RunTest(TempDirTest):
@@ -236,7 +342,7 @@ class RunTest(TempDirTest):
         text = (self.out / "summary.json").read_text(encoding="utf-8")
         summary = json.loads(text)
         self.assertEqual(text, json.dumps(summary, indent=2, sort_keys=True) + "\n")
-        self.assertEqual(summary["binary_version"], "taintlock 0.0.0-fake")
+        self.assertEqual(summary["binary_version"], "taintlock 0.0.0-dev")
         self.assertEqual(summary["binary_sha256"], bench.sha256_file(self.binary))
         self.assertEqual(summary["protocol"]["k_values"], [1, 3])
         self.assertEqual(summary["startup"]["diff_ms"]["n"], 4)
@@ -259,6 +365,7 @@ class RunTest(TempDirTest):
         done = self.cli(*self.argv("--dry-run", *ANY_LOAD))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("dry run: PASS", done.stdout)
+        self.assertIn("no measurement saved", done.stdout)
         self.assertNotIn(" ms", done.stdout)
         self.assertFalse(self.out.exists())
         self.assert_scratch_empty()
@@ -277,12 +384,13 @@ class RunTest(TempDirTest):
 
     def test_failures_give_no_summary_and_leave_no_scratch(self):
         cases = {
-            "not a version": FAKE_TAINTLOCK.replace("taintlock 0.0.0-fake", "other 1.0"),
+            "not a version": FAKE_TAINTLOCK.replace("taintlock 0.0.0-dev", "other 1.0"),
             "invalid policy": FAKE_TAINTLOCK.replace('[ -f "$3" ]; exit 0', '[ -f "$3" ]; exit 1'),
             "run fails": FAKE_TAINTLOCK.replace('exit "$status"', "exit 9"),
             "sink not recorded": FAKE_TAINTLOCK.replace("taint_sink_allowed", "something_else"),
             "sink refused": FAKE_TAINTLOCK.replace('exec "$FAKE_GH" "$@"', "exit 126"),
             "no audit log": FAKE_TAINTLOCK.replace("exit \"$status\"", 'rm "$FAKE_LOG"'),
+            "no session end": FAKE_TAINTLOCK.replace('{"event_type":"session_end"}', "{}"),
         }
         for name, script in cases.items():
             for mode in ([], ["--dry-run"]):
@@ -357,6 +465,7 @@ class RunTest(TempDirTest):
             [*some, "--dry-run", "--steady-warmups", "-1"],
             [*some, "--dry-run", "--max-load1m", "nan"],
             [*some, "--dry-run", "--max-load1m", "0"],
+            [*some, "--dry-run", "--allow-missing-raw"],
         ]
         for args in cases:
             with self.subTest(args=args):
@@ -379,7 +488,7 @@ class OrderTest(TempDirTest):
             return {"wall_ms": 1.0, "max_rss_kib": 1}
 
         subject = bench.Bench(self.binary, self.scratch)
-        costs = {"audit_bytes": 1, "audit_records": 2, "sink_records": 0, "session_dir_bytes": 1}
+        costs = {"audit_bytes": 99, "audit_records": 2, "sink_records": 0, "session_dir_bytes": 99}
         for k in (None, 3):
             with self.subTest(k=k), mock.patch.object(bench, "run_measured", record):
                 ran.clear()
@@ -401,12 +510,77 @@ class OrderTest(TempDirTest):
         flags = ["--enable-shims", "--non-interactive", "deny", "--"]
         self.assertEqual(supervised, [str(self.binary), "run", "--config", config, *flags, *plain])
 
+    def test_every_arm_starts_without_session_state(self):
+        subject, seen = bench.Bench(self.binary, self.scratch), []
+
+        def record(argv, cwd, env):
+            supervised = argv[0] == str(self.binary)
+            seen.append((supervised, subject.session_paths()))
+            if supervised:
+                write_log(subject, ["session_start", "session_end"])
+                (self.scratch / "tl-left").mkdir()
+                (self.scratch / "tl-left" / "f").write_text("1234")
+            return {"wall_ms": 1.0, "max_rss_kib": 1}
+
+        with mock.patch.object(bench, "run_measured", record):
+            pairs = [subject.run_pair(i, False, None, 1e9) for i in range(4)]
+        self.assertEqual("".join("AB"[supervised] for supervised, _ in seen), "ABBAABBA")
+        self.assertEqual([state for _, state in seen], [[]] * 8)
+        self.assertEqual(subject.session_paths(), [])
+        for pair in pairs:
+            # The left-over directory is counted before it is removed.
+            self.assertEqual(pair["session_dir_bytes"], pair["audit_bytes"] + 4)
+
+    def test_state_that_cannot_be_removed_stops_the_run(self):
+        def denied(*_args, **_options):
+            raise PermissionError(13, "Permission denied", str(self.dir))
+
+        subject = bench.Bench(self.binary, self.scratch)
+        for name, rmtree in {"error": denied, "no effect": lambda *_a, **_o: None}.items():
+            with self.subTest(name):
+                ran = []
+
+                def record(argv, cwd, env):
+                    ran.append(argv[0] == str(self.binary))
+                    write_log(subject, ["session_start", "session_end"])
+                    return {"wall_ms": 1.0, "max_rss_kib": 1}
+
+                with mock.patch.object(bench, "run_measured", record):
+                    with mock.patch.object(bench.shutil, "rmtree", rmtree):
+                        with self.assertRaisesRegex(bench.HarnessError, "session state") as caught:
+                            subject.run_pair(1, False, None, 1e9)
+                self.assertEqual(ran, [True], "the plain arm ran next to old state")
+                self.assertNotIn(str(self.dir), str(caught.exception))
+                subject.clear_session()
+
+    def test_a_link_in_place_of_session_state_is_not_followed(self):
+        subject = bench.Bench(self.binary, self.scratch)
+        kept = self.dir / "kept"
+        kept.mkdir()
+        (kept / "f").write_text("x")
+        (self.scratch / "tl-link").symlink_to(kept)
+        subject.clear_session()
+        self.assertEqual(subject.session_paths(), [])
+        self.assertTrue((kept / "f").exists())
+
+    def test_a_temporary_directory_that_stays_is_an_error(self):
+        real = bench.shutil.rmtree
+
+        def keep_root(path, **options):
+            if not os.path.basename(path).startswith("pb-"):
+                real(path, **options)
+
+        with mock.patch.object(bench.shutil, "rmtree", keep_root):
+            code, out, err = self.main(*self.argv("--dry-run"), load=iter(lambda: 0.1, None))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("temporary directory", err)
+
     def test_steady_rounds_run_every_k_in_turn(self):
         seen = []
 
         def pair(_self, index, warmup, k, _limit):
             seen.append((index, k, warmup))
-            return {}
+            return raw_record(index, 1 if k is None else 2, k, 1.0)
 
         self.out.mkdir()
         args = bench.parse_args(self.argv())
@@ -477,6 +651,8 @@ class StatisticsTest(unittest.TestCase):
     def test_rss_units(self):
         self.assertEqual(bench.rss_to_kib(6144, "Linux"), 6144)
         self.assertEqual(bench.rss_to_kib(6291456, "Darwin"), 6144)
+        # A part of a KiB above the budget must not disappear.
+        self.assertEqual(bench.rss_to_kib(30720 * 1024 + 1, "Darwin"), 30721)
 
     def test_summary_numbers(self):
         # Startup adds 30 ms. In round i a gated call adds 2 + i ms, for i = 1, 2, 3.
@@ -502,7 +678,23 @@ class StatisticsTest(unittest.TestCase):
         status = {name: budget["status"] for name, budget in bad["budgets"].items()}
         self.assertEqual(status.pop("audit_bytes_per_record"), "PASS")
         self.assertEqual(set(status.values()), {"FAIL"})
-        self.assertIn("**FAIL**", bench.render_markdown(bad))
+        self.assertIn("**FAIL**", bench.render_markdown(bad, True))
+
+    def test_statistics_are_not_rounded(self):
+        series = bench.summarize([bench.exact_ms(v) for v in (0.000001, 0.000002, 0.000004)], "x")
+        self.assertEqual((series["min"], series["p50"], series["max"]), (1e-6, 2e-6, 4e-6))
+        self.assertEqual((series["p25"], series["p75"], series["iqr"]), (1.5e-6, 3e-6, 1.5e-6))
+        self.assertAlmostEqual(series["mean"], 7e-6 / 3, places=20)
+        self.assertEqual(bench.added_ms(0.1, 0.300001), 0.200001)
+
+    def test_display_shows_the_side_of_the_limit(self):
+        cases = [
+            (4.2, "4.20"), (5.0, "5.00"), (5.01, "5.01"), (5.000001, "5.000001"),
+            (4.9999, "4.9999"), (5.000000000000001, "5.000000000000001"), (7, "7"),
+        ]  # fmt: skip
+        for value, shown in cases:
+            self.assertEqual(bench.display(value, 5.0), shown)
+        self.assertEqual(bench.display(5.000001), "5.00")
 
     def test_reading_at_the_rss_floor_is_flagged(self):
         self.assertIn("rss_at_harness_floor", make_summary(rss=5000)["warnings"])
@@ -514,15 +706,84 @@ class StatisticsTest(unittest.TestCase):
         self.assertEqual({k: float(v) for k, v in stated.items()}, bench.BUDGETS)
 
 
+class LimitTest(TempDirTest):
+    """Values at and just above each limit, from the measurement to the printed table."""
+
+    def pipeline(self, added=(3.6, 3.6, 6.4, 22.4), startup=100.0, rss=30720, extra_byte=False):
+        """A whole run with made-up readings. `added` is the time per gated call in each round.
+
+        The defaults are at the limit of all five budgets.
+        """
+        steady = {1: [30.0] * len(added), 101: [30.0 + 100 * value for value in added]}
+        diffs = {k: iter([9999.0, *values]) for k, values in steady.items()}
+        diffs[None] = iter([9999.0] + [startup] * 4)
+        byte = iter([0, 1 if extra_byte else 0])
+
+        def reading(argv, cwd, env):
+            if argv[0] != str(self.binary):
+                return {"wall_ms": 2.0, "max_rss_kib": 5000}
+            called = re.search(r"-lt (\d+) ", argv[-1])
+            k = int(called.group(1)) if called else None
+            subject = mock.Mock(audit_dir=Path(cwd) / ".taintlock")
+            events = ["session_start", *["taint_sink_allowed"] * (k or 0), "session_end"]
+            write_log(subject, events, 900 + 1024 * (k or 0) + (next(byte, 0) if k == 101 else 0))
+            return {"wall_ms": round(2.0 + next(diffs[k]), 6), "max_rss_kib": rss}
+
+        counts = ["--startup-warmups", 1, "--startup-pairs", 4, "--steady-warmups", 1]
+        counts += ["--steady-pairs", len(added), "--k-values", "1,101"]
+        argv = ["--binary", self.binary, "--out", self.out, *counts]
+        with mock.patch.object(bench, "run_measured", reading):
+            code, _, err = self.main(*argv, load=iter(lambda: 0.5, None))
+        self.assertEqual(code, 0, err)
+        checked, report, _ = self.main("--check", self.out / "summary.json")
+        rendered, markdown, _ = self.main("--markdown", self.out / "summary.json")
+        self.assertEqual((checked, rendered), (0, 0), report)
+        return self.read_summary(), report, markdown
+
+    def test_every_value_at_its_limit_passes(self):
+        summary, report, markdown = self.pipeline()
+        observed = {name: budget["observed"] for name, budget in summary["budgets"].items()}
+        self.assertEqual(observed, bench.BUDGETS)
+        self.assertTrue(summary["all_budgets_met"])
+        self.assertNotIn("FAIL", report + markdown)
+        self.assertEqual(markdown.count("**PASS**"), 5)
+
+    def test_every_value_just_above_its_limit_fails(self):
+        close = (5.000001, 5.000001, 21.6667)
+        cases = [
+            ("per_check_p50_ms", {"added": close}, 5.000001, "5.000001"),
+            ("per_check_p95_ms", {"added": close}, 20.0000301, "20.0000301"),
+            ("audit_bytes_per_record", {"added": (1, 1, 1), "extra_byte": True}, 1024 + 1 / 300,
+             "1024.0033333333333"),
+            ("startup_p50_ms", {"startup": 100.000001}, 100.000001, "100.000001"),
+            ("supervisor_max_rss_kib", {"rss": 30721}, 30721, "30721"),
+        ]  # fmt: skip
+        for number, (name, values, observed, shown) in enumerate(cases):
+            with self.subTest(name):
+                self.out = self.dir / f"out{number}"
+                summary, report, markdown = self.pipeline(**values)
+                self.assertEqual(
+                    summary["budgets"][name],
+                    {"limit": bench.BUDGETS[name], "observed": observed, "status": "FAIL"},
+                )
+                self.assertFalse(summary["all_budgets_met"])
+                limit = bench.BUDGETS[name]
+                self.assertIn(f"budget: {name} FAIL ({shown} <= {limit}?)", report)
+                self.assertIn(f"| `{name}` | <= {limit} | {shown} | **FAIL** |", markdown)
+
+
 class CheckTest(TempDirTest):
     @classmethod
     def setUpClass(cls):
-        cls.base = make_summary()
+        cls.base_rows = make_rows()
+        cls.base = summary_of(cls.base_rows)
+
+    def write(self, summary):
+        """Write `summary` next to the raw files of the unedited one."""
+        return self.write_result(summary, self.base_rows)
 
     def check(self, summary):
-        path = self.dir / "summary.json"
-        path.write_text(bench.canonical_json(summary), encoding="utf-8")
-        return self.main("--check", path)
+        return self.main("--check", self.write(summary))
 
     def edited(self, where, value):
         summary = copy.deepcopy(self.base)
@@ -534,18 +795,68 @@ class CheckTest(TempDirTest):
         return summary
 
     def test_valid_summaries_pass(self):
-        code, out, _ = self.check(self.base)
-        self.assertEqual(code, 0, out)
-        self.assertIn("raw files: absent, not checked", out)
-        for summary in (make_summary(startup_ms=500.0, call_ms=50.0), make_summary(load=6.0)):
-            code, out, _ = self.check(summary)
+        for values in ({}, {"startup_ms": 500.0, "call_ms": 50.0}, {"load": 6.0}):
+            rows = make_rows(**values)
+            code, out, _ = self.main("--check", self.write_result(summary_of(rows), rows))
             self.assertEqual(code, 0, out)
+            self.assertIn("statistics recomputed, equal", out)
+            self.assertIn("check: PASS", out)
         self.assertIn("budget: startup_p50_ms PASS", out)
 
     def test_a_failed_budget_is_a_valid_result(self):
-        code, out, _ = self.check(make_summary(startup_ms=500.0))
+        rows = make_rows(startup_ms=500.0)
+        path = self.write_result(summary_of(rows), rows)
+        code, out, _ = self.main("--check", path)
         self.assertEqual(code, 0, out)
         self.assertIn("budget: startup_p50_ms FAIL (500.0 <= 100.0?)", out)
+        code, out, _ = self.main("--markdown", path)
+        self.assertEqual(code, 0)
+        self.assertIn("| `startup_p50_ms` | <= 100.0 | 500.00 | **FAIL** |", out)
+
+    def test_a_missed_budget_cannot_be_edited_into_a_pass(self):
+        rows = make_rows(per_call=1100)
+        summary = summary_of(rows)
+        self.assertEqual(summary["budgets"]["audit_bytes_per_record"]["status"], "FAIL")
+        summary["audit_bytes_per_record"] = 600.0
+        summary["budgets"]["audit_bytes_per_record"].update(observed=600.0, status="PASS")
+        summary["all_budgets_met"] = True
+        self.assertEqual(bench.summary_problems(summary), [], "only the raw files can disprove it")
+        path = self.write_result(summary, rows)
+        for options in ([], ["--allow-missing-raw"]):
+            self.assert_both_refuse(path, "does not follow from the raw files", *options)
+        for name in raw_texts(rows):
+            (self.dir / name).unlink()
+        self.assert_both_refuse(path, "raw files: absent")
+
+    def test_missing_raw_files_are_refused_or_marked(self):
+        path = self.write(self.base)
+        code, out, _ = self.main("--check", path, "--allow-missing-raw")
+        self.assertEqual(code, 0)
+        self.assertIn("check: PASS", out, "the option hides nothing if the files are there")
+
+        names = list(raw_texts(self.base_rows))
+        (self.dir / names[0]).unlink()
+        for options in ([], ["--allow-missing-raw"]):
+            self.assert_both_refuse(path, "raw files: some are missing", *options)
+
+        for name in names[1:]:
+            (self.dir / name).unlink()
+        self.assert_both_refuse(path, "raw files: absent")
+        mark = "UNVERIFIED (raw files absent)"
+        code, out, _ = self.main("--check", path, "--allow-missing-raw")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count(mark), 6)
+        self.assertNotIn("PASS", out)
+        code, out, _ = self.main("--markdown", path, "--allow-missing-raw")
+        self.assertEqual(code, 0)
+        self.assertNotIn("PASS", out)
+        self.assertEqual(out.count(f"**{mark}**"), 5)
+        self.assertTrue(out.startswith(f"**{mark}.**"))
+        for heading in re.findall(r"^#.*", out, re.M):
+            self.assertIn(mark, heading)
+
+        path.write_text(bench.canonical_json(self.edited(("all_budgets_met",), False)))
+        self.assert_both_refuse(path, "all_budgets_met", "--allow-missing-raw")
 
     def test_contradictions_fail(self):
         cases = {
@@ -581,10 +892,8 @@ class CheckTest(TempDirTest):
         }
         for where, value in cases.items():
             with self.subTest(where=where):
-                code, out, _ = self.check(self.edited(where, value))
-                self.assertEqual(code, 1)
-                self.assertIn("check: FAIL", out)
-                self.assertNotIn("Traceback", out)
+                path = self.write(self.edited(where, value))
+                self.assertIn("check: FAIL", self.assert_both_refuse(path, "$"))
 
     def test_missing_fields_fail(self):
         for key in self.base:
@@ -598,54 +907,204 @@ class CheckTest(TempDirTest):
         leaks = [
             "/Users/someone/taintlock", "taintlock 0.1.1 (/opt/x)", "~/bin", "~someone/bin",
             "C:\\Users\\someone", "file:///etc", "https://host.invalid/x", "someone@host.invalid",
-            "path=/var/tmp",
+            "path=/var/tmp", "~", "~someone", "6.8.0 ~someone", "buildbox.example.invalid",
         ]  # fmt: skip
         for leak in leaks:
             for where in (("binary_version",), ("platform", "kernel"), ("extra",)):
                 with self.subTest(leak=leak, where=where):
                     self.assertTrue(bench.find_leaks(leak, set()))
-                    code, out, _ = self.check(self.edited(where, leak))
-                    self.assertEqual(code, 1)
-                    self.assertIn("absolute path, URL or address", out)
-                    self.assertNotIn(leak, out)
-        code, out, _ = self.check({**self.base, "/Users/someone": 1})
-        self.assertEqual(code, 1)
-        self.assertIn("private string in a key", out)
-        self.assertNotIn("someone", out)
+                    path = self.write(self.edited(where, leak))
+                    said = self.assert_both_refuse(path, "path, home shortcut, URL, address")
+                    self.assertNotIn(leak, said)
+        for key in ("/Users/someone", "~someone", "someone.example.invalid"):
+            for value in (1, "/Users/someone"):
+                path = self.write({**self.base, key: value})
+                said = self.assert_both_refuse(path, "private string in a key")
+                self.assertNotIn("someone", said)
 
     def test_names_of_this_machine_fail(self):
-        with mock.patch.object(bench, "machine_names", lambda: {"build-box", "alex"}):
-            for value in ("6.8.0-build-box", "Alex", "6.1+alex.1"):
-                with self.subTest(value):
-                    code, out, _ = self.check(self.edited(("platform", "kernel"), value))
-                    self.assertEqual(code, 1)
-                    self.assertIn("host or user name", out)
-            code, out, _ = self.check(self.edited(("platform", "kernel"), "6.1-alexandria"))
-            self.assertEqual(code, 0, out)
+        with mock.patch.dict(os.environ, {"LOGNAME": "xy", "USER": "Alex"}):
+            with mock.patch.object(bench.platform, "node", lambda: "build-box.example.invalid"):
+                for value in ("6.8.0-build-box", "Alex", "6.1+alex.1", "xy", "XY"):
+                    with self.subTest(value):
+                        path = self.write(self.edited(("platform", "kernel"), value))
+                        said = self.assert_both_refuse(path, "host or user name")
+                        self.assertNotIn(value, said)
+                path = self.write({**self.base, "xy": "xy"})
+                self.assertNotIn("xy", self.assert_both_refuse(path, "private string in a key"))
+
+    def test_a_name_that_is_also_a_field_or_a_fixed_value_blocks_nothing(self):
+        for name in ("ext4", "startup", "linux", "taintlock", "raw", "8"):
+            with self.subTest(name), mock.patch.dict(os.environ, {"LOGNAME": name}):
+                code, out, _ = self.check(self.base)
+                self.assertEqual(code, 0, out)
 
     def test_machine_names(self):
         with mock.patch.object(bench.platform, "node", lambda: "Box7.example.invalid"):
-            with mock.patch.object(bench.getpass, "getuser", lambda: "root"):
+            variables = {"LOGNAME": "xy", "USER": "Someone", "HOSTNAME": "42"}
+            with mock.patch.dict(os.environ, variables):
                 names = bench.machine_names()
-        self.assertLessEqual({"box7", "box7.example.invalid"}, names)
-        self.assertNotIn("root", names)
+        self.assertLessEqual({"box7", "box7.example.invalid", "xy", "someone"}, names)
+        self.assertNotIn("42", names)
+        self.assertNotIn("", names)
+
+    def test_metadata_has_a_fixed_grammar(self):
+        cases = {
+            "system": (["Linux", "Darwin", "unknown"], ["linux", "buildbox", "", None]),
+            "kernel": (
+                ["6.8", "6.8.0", "24.1.0", "unknown"],
+                ["6", "6.8.0-1-generic", "6.8.0.1", "6.8.0\n", "someone99", "buildbox", "\u0666.8"],
+            ),
+            "machine": (["x86_64", "arm64", "aarch64", "unknown"], ["buildbox", "x86_64-box"]),
+            "python": (["3.9.0", "3.12.3"], ["3.12", "3.12.3+box", "someone99"]),
+            "scratch_filesystem": (["ext4", "apfs", "unknown"], ["fuse.someone", "someone99"]),
+        }
+        for field, (good, bad) in cases.items():
+            accepts = bench.SUMMARY_SCHEMA["platform"][field]
+            for value in good:
+                self.assertTrue(accepts(value), (field, value))
+            for value in bad:
+                with self.subTest(field=field, value=value):
+                    path = self.write(self.edited(("platform", field), value))
+                    said = self.assert_both_refuse(path, f"$.platform.{field}")
+                    if value:
+                        self.assertNotIn(value, said)
+        for value in ("taintlock 0.1.1-someone", "taintlock 0.1.1+buildbox", "taintlock 0.1"):
+            path = self.write(self.edited(("binary_version",), value))
+            self.assertNotIn(value, self.assert_both_refuse(path, "$.binary_version"))
+        for value in ("taintlock 0.1.1", "taintlock 1.20.3-rc.1", "taintlock 0.2.0-dev"):
+            self.assertTrue(bench.IS_VERSION(value), value)
+
+    def test_metadata_is_reduced_when_it_is_collected(self):
+        cases = [
+            ("Linux", "6.8.0-1-someone", "x86_64", ["Linux", "6.8.0", "x86_64"]),
+            ("Darwin", "24.1.0", "arm64", ["Darwin", "24.1.0", "arm64"]),
+            ("Linux", "6.12-buildbox", "aarch64", ["Linux", "6.12", "aarch64"]),
+            ("BoxOS", "buildbox-6.8.0", "someone99", ["unknown"] * 3),
+        ]
+        for system, release, machine, expected in cases:
+            with self.subTest(release):
+                patches = {"system": system, "release": release, "machine": machine}
+                with contextlib.ExitStack() as stack:
+                    for name, value in patches.items():
+                        stack.enter_context(
+                            mock.patch.object(bench.platform, name, lambda value=value: value)
+                        )
+                    host = bench.host_metadata("/")
+                self.assertEqual([host[key] for key in ("system", "kernel", "machine")], expected)
+                self.assertEqual(bench.shape_problems(host, bench.SUMMARY_SCHEMA["platform"]), [])
+        for kind, expected in (("ext4", "ext4"), ("fuse.someone", "unknown")):
+            with mock.patch.object(Path, "read_text", lambda *_a, **_o: f"dev / {kind} rw 0 0\n"):
+                self.assertEqual(bench.filesystem_type("/x"), expected)
+
+    def test_times_are_real_and_in_order(self):
+        impossible = [
+            "2026-99-99T99:99:99Z", "2027-02-29T00:00:00Z", "2027-01-01T24:00:00Z",
+            "2027-01-01T00:00:60Z", "0000-01-01T00:00:00Z", "2027-1-1T0:0:0Z",
+            "2027-01-01T00:00:00", "2027-01-01T00:00:00+00:00",
+        ]  # fmt: skip
+        for value in impossible:
+            for field in ("started_at_utc", "finished_at_utc"):
+                with self.subTest(value, field=field):
+                    path = self.write(self.edited((field,), value))
+                    self.assert_both_refuse(path, f"$.{field}")
+        path = self.write(self.edited(("started_at_utc",), "2027-01-01T00:01:01Z"))
+        self.assert_both_refuse(path, "is before the start")
+        self.assertTrue(bench.is_time("2028-02-29T23:59:59Z"))
+        same = self.edited(("started_at_utc",), self.base["finished_at_utc"])
+        self.assertEqual(self.check(same)[0], 0)
+
+    def test_numbers_that_are_not_finite_fail_cleanly(self):
+        good = bench.canonical_json(self.base)
+        path = self.write(self.base)
+        bad = ["1e999", "-1e999", "NaN", "Infinity", "-Infinity", "9" * 400, "9" * 5000, "1e300"]
+        for number in bad:
+            with self.subTest(number[:12]):
+                text = good.replace('"load1m_end": 0.5', f'"load1m_end": {number}')
+                self.assertNotEqual(text, good)
+                path.write_text(text)
+                self.assert_both_refuse(path, "")
+                raw = self.dir / "raw-startup.jsonl"
+                text = raw_texts(self.base_rows)[raw.name].replace(
+                    '"supervised_ms": 32.0', f'"supervised_ms": {number}', 1
+                )
+                raw.write_text(text)
+                summary = self.edited(("raw_files", raw.name), bench.sha256_file(raw))
+                path.write_text(bench.canonical_json(summary))
+                self.assert_both_refuse(path, "raw-startup.jsonl")
+        for value in (float("inf"), float("-inf"), float("nan"), 10**400, True, "1", None):
+            self.assertFalse(bench.is_number(value))
+
+    def test_deep_nesting_fails_cleanly(self):
+        path = self.dir / "summary.json"
+        for depth in (100, 100_000):
+            path.write_text("[" * depth + "]" * depth)
+            self.assert_both_refuse(path, "nested too deeply")
+
+    def test_a_key_that_appears_twice_fails(self):
+        path = self.write(self.base)
+        good = path.read_text()
+        for text in (
+            good.replace("{", '{\n  "/home/someone": 1,\n  "/home/someone": 2,', 1),
+            good.replace('"iqr"', '"iqr": 999,\n "iqr"', 1),
+        ):
+            path.write_text(text)
+            said = self.assert_both_refuse(path, "same key twice")
+            self.assertNotIn("someone", said)
+        raw = self.dir / "raw-startup.jsonl"
+        for value in ('"/home/someone"', "999"):
+            text = raw_texts(self.base_rows)[raw.name]
+            raw.write_text(text.replace('"plain_ms"', f'"plain_ms": {value}, "plain_ms"', 1))
+            summary = self.edited(("raw_files", raw.name), bench.sha256_file(raw))
+            path.write_text(bench.canonical_json(summary))
+            said = self.assert_both_refuse(path, "raw-startup.jsonl: not JSON lines")
+            self.assertIn("same key twice", said)
+            self.assertNotIn("someone", said)
+
+    def test_impossible_audit_data_fails(self):
+        cases = {
+            "no records": {"audit_records": 1, "audit_bytes": 0, "session_dir_bytes": 0},
+            "no boundary": {"audit_records": -1},
+            "no bytes": {"audit_bytes": 0},
+            "too few bytes": {"audit_bytes": 20},
+            "session below log": {"session_dir_bytes": -1},
+        }
+        # Startup and steady, each once in a warm-up and once in a measured pair.
+        for k, index in ((None, 0), (None, 2), (11, 0), (11, 3)):
+            for name, change in cases.items():
+                with self.subTest(name, k=k, index=index):
+                    rows = make_rows()
+                    row = rows[k][index]
+                    # A negative value is an offset from the smallest possible one.
+                    least = {"audit_records": (k or 0) + 2, "session_dir_bytes": row["audit_bytes"]}
+                    for key, value in change.items():
+                        row[key] = value if value >= 0 else least[key] + value
+                    path = self.write_result(summary_of(rows), rows)
+                    self.assert_both_refuse(path, f":{index + 1}: fewer")
+                    pair = lambda _self, i, _warmup, k, _limit: rows[k][i]  # noqa: E731
+                    with mock.patch.object(bench.Bench, "run_pair", pair):
+                        args = bench.parse_args([*self.argv(), "--k-values", "1,11"])
+                        args.steady_warmups = 1
+                        self.out.mkdir(exist_ok=True)
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            with self.assertRaisesRegex(bench.HarnessError, "fewer"):
+                                bench.run_pairs(bench.Bench.__new__(bench.Bench), args, self.out)
 
     def test_text_that_is_not_canonical_json_fails(self):
         path = self.dir / "summary.json"
         good = bench.canonical_json(self.base)
-        for text in (good + "\n", good.rstrip("\n"), json.dumps(self.base)):
-            path.write_text(text, encoding="utf-8")
-            code, out, _ = self.main("--check", path)
-            self.assertEqual(code, 1)
-            self.assertIn("not canonical JSON", out)
+        texts = (good + "\n", good.rstrip("\n"), good.replace("\n", "\r\n"), json.dumps(self.base))
+        for text in texts:
+            path.write_bytes(text.encode())
+            self.assert_both_refuse(path, "not canonical JSON")
         for text in ("", "{", good.replace("30.0", "NaN")):
             path.write_text(text, encoding="utf-8")
-            code, _, err = self.main("--check", path)
-            self.assertEqual(code, 1)
-            self.assertIn("cannot read the summary", err)
+            self.assert_both_refuse(path, "cannot read the summary")
         for text in ("[]", "null", "{}"):
             path.write_text(text + "\n", encoding="utf-8")
-            self.assertEqual(self.main("--check", path)[0], 1)
+            self.assert_both_refuse(path, "$")
+        path.unlink()
+        self.assertNotIn(str(self.dir), self.assert_both_refuse(path, "cannot read the summary"))
 
     def test_raw_files_are_recomputed(self):
         code, _, err = self.main(*self.argv(), load=iter(lambda: 0.5, None))
@@ -654,9 +1113,7 @@ class CheckTest(TempDirTest):
         good_summary, good_raw = summary_path.read_text(), raw_path.read_text()
 
         raw_path.write_text(good_raw + " ")
-        code, out, _ = self.main("--check", summary_path)
-        self.assertEqual(code, 1)
-        self.assertIn("SHA-256 differs", out)
+        self.assert_both_refuse(summary_path, "SHA-256 differs")
 
         def with_raw(edit):
             """Edit the raw records and make the summary name the new file."""
@@ -666,59 +1123,57 @@ class CheckTest(TempDirTest):
             summary = json.loads(good_summary)
             summary["raw_files"][raw_path.name] = bench.sha256_file(raw_path)
             summary_path.write_text(bench.canonical_json(summary))
-            return self.main("--check", summary_path)
 
         def slower(records):
-            records[2]["supervised_ms"] = round(records[2]["supervised_ms"] + 1000, 4)
+            records[2]["supervised_ms"] = round(records[2]["supervised_ms"] + 1000, 6)
             diff = records[2]["supervised_ms"] - records[2]["plain_ms"]
-            records[2]["diff_ms"] = round(diff, 4)
+            records[2]["diff_ms"] = round(diff, 6)
 
         cases = {
-            "nothing": (lambda records: None, None),
             "consistent pair with another time": (slower, "does not follow from the raw files"),
             "dropped pair": (lambda records: records.pop(), "expected 5"),
             "hidden load": (lambda records: records[1].update(high_load=True), "high_load"),
             "wrong order": (lambda records: records[1].update(order="plain_first"), "order"),
             "promoted warm-up": (lambda records: records[0].update(warmup=False), "warmup"),
+            "wrong index": (lambda records: records[1].update(pair_index=2), "pair_index"),
+            "wrong difference": (lambda records: records[1].update(diff_ms=0.0), "diff_ms"),
+            "smaller than a clock tick": (
+                lambda records: records[1].update(supervised_ms=1.00000001), "supervised_ms"
+            ),
             "extra field": (lambda records: records[0].update(note="x"), "not in the schema"),
         }
         for name, (edit, problem) in cases.items():
             with self.subTest(name):
-                code, out, _ = with_raw(edit)
-                self.assertEqual(code, 0 if problem is None else 1, out)
-                self.assertIn(problem or "statistics recomputed, equal", out)
-
-        summary_path.write_text(good_summary)
-        raw_path.unlink()
-        code, out, _ = self.main("--check", summary_path)
-        self.assertEqual(code, 1)
-        self.assertIn("some are missing", out)
+                with_raw(edit)
+                self.assert_both_refuse(summary_path, problem)
+        with_raw(lambda records: None)
+        self.assertEqual(self.main("--check", summary_path)[0], 0)
 
 
 class MarkdownTest(TempDirTest):
     def test_rendering(self):
-        path = self.dir / "summary.json"
-        path.write_text(bench.canonical_json(make_summary()), encoding="utf-8")
+        rows = make_rows()
+        path = self.write_result(summary_of(rows), rows)
         code, out, _ = self.main("--markdown", path)
         self.assertEqual(code, 0)
+        self.assertNotIn("UNVERIFIED", out)
         self.assertEqual(out, self.main("--markdown", path)[1])
         for name in bench.BUDGETS:
             self.assertIn(f"| `{name}` | <= {bench.BUDGETS[name]} |", out)
         row = "| startup | 4 | 30.00 | 30.00 to 30.00 | 30.00 | 30.00 to 30.00 | 0.00 |"
         self.assertIn(row, out)
-        self.assertIn("Cold page-cache state is uncontrolled", out)
+        self.assertIn("The page cache is uncontrolled", out)
         self.assertTrue(out.endswith("commands.\n"))
         rows = [line.count("|") for line in out.splitlines() if line.startswith("|")]
         self.assertGreater(min(rows), 2)
 
-    def test_an_invalid_summary_is_not_rendered(self):
-        summary = make_summary()
-        summary["all_budgets_met"] = False
-        path = self.dir / "summary.json"
-        path.write_text(bench.canonical_json(summary), encoding="utf-8")
-        code, out, err = self.main("--markdown", path)
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("refusing to render", err)
+    def test_wording_keeps_to_what_is_measured(self):
+        readme = (HERE / "README.md").read_text(encoding="utf-8")
+        for text in (readme, bench.render_markdown(make_summary(), True), SCRIPT.read_text()):
+            text = " ".join(text.split())
+            self.assertNotRegex(text, r"(?i)for a warm cache|warm page cache only|not a cold start")
+            self.assertNotRegex(text, r"(?i)bytes on disk|nothing timed|times and writes nothing")
+            self.assertIn("upper-bound estimate", text)
 
 
 if __name__ == "__main__":
