@@ -1,7 +1,7 @@
 # Research evidence
 
 The scripts and raw results behind the results sections of [docs/RESEARCH.md](../docs/RESEARCH.md).
-Every table there is the output of a script here, and every measured number is in a file here.
+The raw measurement tables in Result 1 come from the sweep script.
 
 | Directory | Result |
 | :--- | :--- |

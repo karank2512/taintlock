@@ -10,7 +10,8 @@ TaintLock. Each comparison is also exported and recomputed by `scripts/replay_re
   sweep_replay.py --markdown FILE                             print the tables of docs/RESEARCH.md
 
 The results hold no path, time or host data, so the same build and fixtures give the same bytes.
-A disagreement with the manifest is a result: it is written down, and the sweep still exits 0.
+A verdict that differs from the rule table is a result: it is written down, and the sweep still
+exits 0. A repeated sequence number or an unexpected policy fingerprint ends the sweep instead.
 """
 import argparse
 import collections
@@ -62,10 +63,27 @@ def replay(binary, trace, *args):
     return json.loads(done.stdout), done.returncode
 
 
+def by_seq(source, pairs):
+    """Index decisions by sequence number. A repeated number would hide a decision."""
+    found = {}
+    for seq, decision in pairs:
+        if seq in found:
+            sys.exit(f"{source} names sequence {seq} more than once")
+        found[seq] = decision
+    return found
+
+
+def note_policy(digests, name, policy):
+    """Keep the fingerprint that a report gives for a policy. All reports must give the same one."""
+    digest = (policy or {}).get("policy_sha256")
+    if digests.setdefault(name, digest) != digest:
+        sys.exit(f"the reports give different fingerprints for the policy {name}")
+
+
 def against_manifest(expected, decisions):
     """One row for each decision that the rule table or the binary names."""
-    want = {d["seq"]: d for d in expected}
-    got = {int(d["event_ref"].removeprefix("evt:")): d for d in decisions}
+    want = by_seq("the manifest", ((d["seq"], d) for d in expected))
+    got = by_seq("the report", ((int(d["event_ref"].removeprefix("evt:")), d) for d in decisions))
     rows = []
     for seq in sorted(want | got):
         row = {"seq": seq, "outcome": None, "reason": None, "verdict": None}
@@ -82,7 +100,7 @@ def against_manifest(expected, decisions):
     return rows
 
 
-def compare(binary, trace, policies, candidate, scratch):
+def compare(binary, trace, policies, candidate, scratch, digests):
     export = scratch / "export.json"
     report, code = replay(
         binary, trace, "--baseline-policy", policies / f"{RECORDED}.yaml",
@@ -93,6 +111,10 @@ def compare(binary, trace, policies, candidate, scratch):
     )
     export.unlink()
     c = report["comparison"]
+    note_policy(digests, RECORDED, report["baseline_policy"])
+    # A refused comparison names no candidate policy.
+    if c["status"] == "compared" or report["candidate_policy"] is not None:
+        note_policy(digests, candidate, report["candidate_policy"])
     row = {"exit_code": code, "reader_exit_code": reader.returncode, "status": c["status"]}
     if c["status"] != "compared":
         return row | {"why": c["why"]}
@@ -109,18 +131,19 @@ def compare(binary, trace, policies, candidate, scratch):
     return row
 
 
-def sweep_trace(binary, fixtures, case, scratch):
+def sweep_trace(binary, fixtures, case, scratch, digests):
     trace, policies = fixtures / case["file"], fixtures / "policies"
     digest = hashlib.sha256(trace.read_bytes()).hexdigest()
     if digest != case["sha256"]:
         sys.exit(f"{case['file']} is not the file that the manifest describes")
     report, code = replay(binary, trace, "--policy", policies / f"{RECORDED}.yaml")
+    note_policy(digests, RECORDED, report["baseline_policy"])
     faithfulness = report["faithfulness"]
     row = {
         "family": case["family"], "seed": case["seed"], "sha256": digest, "check_exit_code": code,
         "decisions": against_manifest(case["decisions"], faithfulness.pop("decisions")),
         "faithfulness": faithfulness,
-        "candidates": {c: compare(binary, trace, policies, c, scratch) for c in CANDIDATES},
+        "candidates": {c: compare(binary, trace, policies, c, scratch, digests) for c in CANDIDATES},
     }
     versions = {k: report[k] for k in ("evaluator_version", "replay_schema_version")}
     return row, versions
@@ -172,20 +195,22 @@ def sweep(binary, fixtures):
     raw = (fixtures / "manifest.json").read_bytes()
     manifest = json.loads(raw)
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True)
-    traces, versions = [], None
+    traces, versions, digests = [], None, {}
     with tempfile.TemporaryDirectory() as scratch:
         for case in manifest["fixtures"]:
-            row, seen = sweep_trace(binary, fixtures, case, pathlib.Path(scratch))
+            row, seen = sweep_trace(binary, fixtures, case, pathlib.Path(scratch), digests)
             if versions not in (None, seen):
                 sys.exit("the reports name different schema or evaluator versions")
             versions = seen
             traces.append(row)
+    if digests != manifest["policies"]:
+        sys.exit("the policy fingerprints in the reports are not those in the manifest")
     families = sorted({t["family"] for t in traces})
     return {
         **versions,
         "taintlock_version": version.stdout.strip(),
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-        "policies": manifest["policies"],
+        "policies": digests,
         "totals": total(traces),
         "totals_by_family": {f: total([t for t in traces if t["family"] == f]) for f in families},
         "traces": traces,
@@ -276,13 +301,14 @@ def main():
 
     text = render(sweep(args.binary, args.fixtures))
     if args.out:
-        args.out.write_text(text)
+        args.out.write_bytes(text.encode("utf-8"))
         print(f"wrote {len(json.loads(text)['traces'])} traces")
         return 0
-    old, new = args.check.read_text().splitlines(), text.splitlines()
-    if args.check.read_text() == text:
+    # Compare bytes: reading as text would hide changed line endings.
+    if args.check.read_bytes() == text.encode("utf-8"):
         print("results match")
         return 0
+    old, new = args.check.read_bytes().splitlines(), text.encode("utf-8").splitlines()
     lines = [n + 1 for n in range(max(len(old), len(new))) if old[n : n + 1] != new[n : n + 1]]
     print(f"results differ in line {', '.join(map(str, lines)) or 'endings'}")
     return 1

@@ -81,12 +81,13 @@ quoted as written and were not adjusted afterwards:
 "The 32 seeds below" are those in
 [fresh-seeds.txt](../research/replay-coverage/fresh-seeds.txt), four for each family.
 
-| | Outcome on the build above | Figure |
-| :--- | :--- | :--- |
-| H1a | Held, as a consistency check | 104 of 104 decisions, 0 mismatches |
-| H1b | Held, on fewer trace variants than intended (see "Unexpected") | 114 of 114 decisions, 0 mismatches |
-| H1c | Held | 32 of 80 comparable decisions (40.0%) |
-| H1d | Held | 4 traces against 17 |
+Scored on the build above:
+
+* **H1a held**, as a consistency check: 104 of 104 decisions, 0 mismatches.
+* **H1b held**, on fewer trace variants than intended: 114 of 114 decisions, 0 mismatches. All 32
+  seeds are odd (see "Unexpected").
+* **H1c held**: 32 of 80 comparable decisions (40.0%).
+* **H1d held**: `handbook-untrusted` changed a decision in 4 traces, `shell-deny` in 17.
 
 **Method.** [sweep_replay.py](../research/replay-coverage/sweep_replay.py) runs three replays for each
 trace: the check of the recorded policy, then a comparison with each candidate. `shell-deny` refuses
