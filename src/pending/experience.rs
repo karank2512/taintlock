@@ -4,8 +4,8 @@
 //! State always comes from [`review::project`]. This module selects records, adds verified
 //! audit provenance and renders. It never opens an AuditLogger or writes any file.
 use super::provenance::{
-    is_untrusted, rule_for, untrusted_only, AuditLog, SessionLog, BOUNDARY, MCP_UNSUPERVISED,
-    OTHER, POLICY, RULE_IDS, SCOPE_NOTE, SESSION_INTEGRITY, TRUSTED_OBSERVED,
+    is_untrusted, rule_for, untrusted_only, AuditLog, Refusal, SessionLog, APPROVED_ONCE,
+    ENDED_NAMED, ENDED_UNNAMED, NOT_DELIVERED, RULE_IDS, SCOPE_NOTE, TRUSTED_OBSERVED,
     UNCLASSIFIED_OBSERVED, UNTRUSTED_OBSERVED, UNTRUSTED_READ,
 };
 use super::*;
@@ -24,7 +24,7 @@ const MAX_TEXT_ROWS: usize = 10;
 const MAX_TEXT_SESSIONS: usize = 5;
 /// Untrusted sources named on one line of the list, which counts the rest.
 const MAX_LIST_SOURCES: usize = 3;
-/// Characters printed of the summary of what needs a person.
+/// Characters printed of the local summary of what needs a person.
 const MAX_SUMMARY: usize = 2048;
 /// Waiting items named by one attention entry, and by its line in the text.
 const MAX_WAITING_IDS: usize = 10;
@@ -223,6 +223,31 @@ impl Bundle {
     }
 }
 
+/// One review. It reads as the JSON document of the local review.
+#[derive(Debug)]
+pub(crate) struct Review {
+    view: Value,
+    export: Export,
+}
+
+impl std::ops::Deref for Review {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.view
+    }
+}
+
+/// What a handoff says differently from the local review. The local review counts and pairs the
+/// refusals more precisely. A handoff keeps its published wording, counts and decision rows.
+#[derive(Debug, Default)]
+struct Export {
+    /// Replace the answers `needs_review` and `after_approval` in a view without an item.
+    answers: Option<(String, String)>,
+    /// The decisions of each session that a handoff shows, in the order of the view.
+    decisions: Vec<Value>,
+}
+
 /// A record that verified, or the fixed reason why it did not.
 enum Entry {
     Verified {
@@ -234,6 +259,15 @@ enum Entry {
         id: String,
         reason: String,
     },
+}
+
+impl Entry {
+    fn proposal(&self) -> Option<&Value> {
+        match self {
+            Self::Verified { proposal, .. } => Some(proposal),
+            Self::Unverifiable { .. } => None,
+        }
+    }
 }
 
 /// Error detail that never carries a path.
@@ -674,19 +708,29 @@ fn matching_sessions<'a>(audit: &'a AuditLog, req: &Request, now: u64) -> Vec<&'
     sessions
 }
 
-/// Holds named by the audit whose pending record is not in the store that was read.
+/// Holds named by the audit whose pending record is not in the store that was read. This decides
+/// the approval status, so it uses the same rows as a handoff.
 fn absent_holds(sessions: &[&SessionLog], ids: &[String]) -> usize {
     sessions
         .iter()
-        .flat_map(|s| &s.decisions)
+        .flat_map(|s| &s.export_decisions)
         .filter_map(|d| d.pending_id.as_ref())
         .filter(|id| !ids.contains(id))
         .collect::<BTreeSet<_>>()
         .len()
 }
 
-/// Point from a selected item that needs nobody to others that do. `rows` are newest first.
-fn items_waiting(rows: &[Value]) -> Option<Value> {
+/// The displayed expiry of a proposal with its time, if it is the UTC text of that time. The two
+/// are recorded separately, and the text alone may be malformed or name another moment.
+fn usable_expiry(p: &Value) -> Option<(u64, &str)> {
+    let at = p["expires_unix_ms"].as_u64()?;
+    let text = p["expires_at"].as_str()?;
+    (text == rfc3339_ms(at)).then_some((at, text))
+}
+
+/// Point from a selected item that needs nobody to others that do. `rows` are newest first, and
+/// `proposals` are the verified proposals behind them.
+fn items_waiting(rows: &[Value], proposals: &[&Value]) -> Option<Value> {
     let waiting: Vec<&Value> = rows.iter().filter(|r| r["needs_person"] == true).collect();
     if waiting.is_empty() {
         return None;
@@ -697,11 +741,12 @@ fn items_waiting(rows: &[Value]) -> Option<Value> {
         .take(MAX_WAITING_IDS)
         .map(|r| &r["pending_id"])
         .collect();
-    // Fixed-width UTC text, so text order is time order.
-    let soonest = waiting
+    let soonest = proposals
         .iter()
-        .filter_map(|r| r["expires_at"].as_str())
-        .min();
+        .filter(|p| waiting.iter().any(|r| r["pending_id"] == p["pending_id"]))
+        .filter_map(|p| usable_expiry(p))
+        .min()
+        .map(|(_, text)| text);
     Some(json!({
         "code": "items_waiting", "evidence": "pending_store", "simulated": true, "count": n,
         "session_id": null, "pending_ids": ids, "detail": null, "soonest_expires_at": soonest,
@@ -709,8 +754,9 @@ fn items_waiting(rows: &[Value]) -> Option<Value> {
     }))
 }
 
-/// Attach the sessions of a view, and what they recorded outside the approval workflow.
-fn attach_audit(v: &mut Value, audit: &AuditLog, sessions: &[&SessionLog], limit: usize) {
+/// Attach the sessions of a view, and what they recorded outside the approval workflow. Returns
+/// what a handoff of the view lists instead.
+fn attach_audit(v: &mut Value, audit: &AuditLog, sessions: &[&SessionLog], limit: usize) -> Export {
     v["attention"] = sessions
         .iter()
         .take(limit)
@@ -722,6 +768,13 @@ fn attach_audit(v: &mut Value, audit: &AuditLog, sessions: &[&SessionLog], limit
         "sessions": sessions.iter().take(limit).map(|s| s.to_json()).collect::<Vec<_>>(),
         "note": "Chain checks cover internal consistency only, not authorship or a truncated tail.",
     });
+    let shown = sessions.iter().take(limit.min(MAX_TEXT_SESSIONS));
+    Export {
+        answers: None,
+        decisions: shown
+            .map(|s| s.export_decisions.iter().map(|d| d.to_json()).collect())
+            .collect(),
+    }
 }
 
 /// Contents of a `review-bundle.json` naming a handoff by relative path.
@@ -760,9 +813,12 @@ fn snapshot_view(mut handoff: Value, req: &Request) -> Result<Value> {
 }
 
 /// Build the whole review. Every input is only read.
-pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
+pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Review> {
     if let Some(handoff) = req.locate()? {
-        return snapshot_view(handoff, &req);
+        return Ok(Review {
+            view: snapshot_view(handoff, &req)?,
+            export: Export::default(),
+        });
     }
     let now = op.clock.now_unix_ms();
     let audit = AuditLog::load(req.audit.as_deref());
@@ -838,7 +894,7 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
     let rows: Vec<Value> = entries.iter().map(|e| list_row(e, &audit)).collect();
     let waiting = |rows: &[Value]| rows.iter().filter(|r| r["needs_person"] == true).count();
 
-    let mut v = if req.list {
+    let (mut v, export) = if req.list {
         let absent = absent_holds(&sessions, &ids);
         let mut headline = format!(
             "{} item(s), {} waiting for you, {unverifiable} unverified",
@@ -859,8 +915,8 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
         };
         let mut v = envelope("list", status, headline, Value::Null);
         v["items"] = json!(rows);
-        attach_audit(&mut v, &audit, &sessions, MAX_JSON_SESSIONS);
-        v
+        let export = attach_audit(&mut v, &audit, &sessions, MAX_JSON_SESSIONS);
+        (v, export)
     } else {
         let selected = match &req.id {
             Some(id) => Some(id.clone()),
@@ -898,15 +954,18 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
                     .iter()
                     .filter(|s| v["session_id"] == s.id.as_str())
                     .collect();
-                attach_audit(&mut v, &audit, &own, 1);
+                let export = attach_audit(&mut v, &audit, &own, 1);
                 if !v["status"].as_str().is_some_and(needs_person) {
-                    if let (Some(waiting), Some(found)) =
-                        (items_waiting(&others), v["attention"].as_array_mut())
-                    {
+                    let proposals: Vec<&Value> =
+                        entries.iter().filter_map(Entry::proposal).collect();
+                    if let (Some(waiting), Some(found)) = (
+                        items_waiting(&others, &proposals),
+                        v["attention"].as_array_mut(),
+                    ) {
                         found.insert(0, waiting);
                     }
                 }
-                v
+                (v, export)
             }
             _ => no_item(&req, &audit, &sessions, store.is_some(), &ids)?,
         }
@@ -921,7 +980,7 @@ pub(crate) fn build(mut req: Request, op: &Operator<'_>) -> Result<Value> {
         (None, Some(_)) => "not found",
         (None, None) => "not supplied",
     });
-    Ok(v)
+    Ok(Review { view: v, export })
 }
 
 fn audit_error(audit: &AuditLog) -> TaintLockError {
@@ -931,6 +990,83 @@ fn audit_error(audit: &AuditLog) -> TaintLockError {
     ))
 }
 
+/// The answer to what happened after approval, for sessions without a shown item.
+fn approval_text(approved_once: u64, undelivered: u64) -> String {
+    if approved_once == 0 {
+        return "No approval is recorded.".to_string();
+    }
+    let undelivered = match undelivered {
+        0 => String::new(),
+        n => format!(" {n} of these approvals could not be delivered: the caller had gone, so it did not act on it."),
+    };
+    format!("{approved_once} action(s) were approved once during the session.{undelivered} The audit records that permission, not the result.")
+}
+
+fn causes_text(causes: impl IntoIterator<Item = (u64, Refusal)>) -> String {
+    let mut text = String::new();
+    for (n, why) in causes {
+        if n > 0 {
+            text.push_str(&format!(" {n} of them: {}", why.text()));
+        }
+    }
+    text
+}
+
+/// What the sessions refused. The counts cover each whole session, not only its listed decisions,
+/// and every refusal is counted under exactly one cause.
+fn denial_summary(sessions: &[&SessionLog]) -> String {
+    let refused = |why| sessions.iter().map(|s| s.refused(why)).sum::<u64>();
+    let total: u64 = Refusal::ALL.into_iter().map(refused).sum();
+    let records = refused(Refusal::HookRecord);
+    let lead = match total {
+        0 => "No action was denied in the sessions shown.".to_string(),
+        // A hook record does not show that anything was prevented.
+        n if n == records => format!("{n} denial(s) were recorded."),
+        n if records > 0 => format!("{n} action(s) were denied or recorded as denials."),
+        n => format!("{n} action(s) were denied."),
+    };
+    let last = if total > 0 {
+        " A denial is final; it is not waiting for approval."
+    } else {
+        ""
+    };
+    let causes = causes_text(Refusal::ALL.map(|why| (refused(why), why)));
+    let stops = match sessions.iter().map(|s| s.server_stops).sum::<u64>() {
+        0 => String::new(),
+        n => format!(" {n} MCP server stop(s) were recorded. A stop ends that server for the session; it is not an action waiting for approval."),
+    };
+    format!("{lead}{last}{causes}{stops}")
+}
+
+/// The same two answers as a handoff has always given them: from the listed decisions, with every
+/// recorded denial counted as an action and only four causes named.
+fn export_answers(sessions: &[&SessionLog]) -> (String, String) {
+    let decisions = || sessions.iter().flat_map(|s| &s.export_decisions);
+    let count = |outcome: &str| decisions().filter(|d| d.outcome == outcome).count() as u64;
+    let late = decisions().filter(|d| d.event_type == LATE_APPROVAL_EVENT);
+    let refused_by = |basis: &str, value: &str| {
+        decisions()
+            .filter(|d| matches!(d.outcome, "denied" | "killed"))
+            .filter(|d| d.event_type != LATE_APPROVAL_EVENT)
+            .filter(|d| d.rule["basis"] == basis && (value.is_empty() || d.rule["value"] == value))
+            .count() as u64
+    };
+    let denials = match count("denied") + count("killed") {
+        0 => "No action was denied in the sessions shown.".to_string(),
+        total => format!(
+            "{total} action(s) were denied. A denial is final; it is not waiting for approval.{}",
+            causes_text([
+                (refused_by("recorded", "deny"), Refusal::DenyRule),
+                (refused_by("recorded", "prompt"), Refusal::PromptRule),
+                (late.count() as u64, Refusal::LateApproval),
+                (refused_by("inferred", ""), Refusal::DenyOrPrompt),
+            ])
+        ),
+    };
+    let approvals = approval_text(count(APPROVED_ONCE), count(NOT_DELIVERED));
+    (denials, approvals)
+}
+
 /// Useful empty state: explain the audited sessions without inventing a pending record.
 fn no_item(
     req: &Request,
@@ -938,14 +1074,13 @@ fn no_item(
     sessions: &[&SessionLog],
     store_read: bool,
     ids: &[String],
-) -> Result<Value> {
+) -> Result<(Value, Export)> {
     if req.audit.is_some() && audit.records().is_none() {
         return Err(audit_error(audit));
     }
     // Holds are checked in every matching session; counts describe only the sessions shown.
     let limit = if req.latest { 1 } else { MAX_JSON_SESSIONS };
-    let decisions = || sessions.iter().take(limit).flat_map(|s| &s.decisions);
-    let count = |outcome: &str| decisions().filter(|d| d.outcome == outcome).count();
+    let counted = &sessions[..limit.min(sessions.len())];
     let absent = absent_holds(sessions, ids);
     let (status, headline) = if absent > 0 {
         (
@@ -981,79 +1116,15 @@ fn no_item(
             ),
         )
     };
-    let late = decisions()
-        .filter(|d| d.event_type == LATE_APPROVAL_EVENT)
-        .count();
-    let refused = |category: &'static str| {
-        decisions().filter(move |d| d.refuses_action() && d.category == category)
-    };
-    // How many other policy refusals carry this pre-human verdict on this basis.
-    let refused_by = |basis: &str, value: &str| {
-        refused(POLICY)
-            .filter(|d| d.event_type != LATE_APPROVAL_EVENT)
-            .filter(|d| d.rule["basis"] == basis && (value.is_empty() || d.rule["value"] == value))
-            .count()
-    };
-    // The proxy's own record of a call that the supervisor judged under another record.
-    let unnamed_rule = refused(POLICY)
-        .filter(|d| d.event_type != LATE_APPROVAL_EVENT && d.rule.is_null())
-        .count();
-    let denial_text = |total: usize| {
-        let mut text = format!(
-            "{total} action(s) were denied. A denial is final; it is not waiting for approval."
-        );
-        for (n, why) in [
-            (refused_by("recorded", "deny"), "refused outright by a deny rule."),
-            (
-                refused_by("recorded", "prompt"),
-                "stopped by a prompt rule: the policy asked for a person, and no approval was given for them.",
-            ),
-            (
-                late,
-                "approved by a person only after the caller had stopped waiting, so that approval had no effect.",
-            ),
-            (
-                refused_by("inferred", ""),
-                "refused by a deny rule or an unapproved prompt; the audit does not record which.",
-            ),
-            (
-                unnamed_rule,
-                "refused by the MCP proxy; its record does not name the policy rule.",
-            ),
-            (
-                refused(SESSION_INTEGRITY).count(),
-                "refused because the session's gates were closed, or recorded because its hook evidence failed. No policy rule decided these.",
-            ),
-            (
-                refused(MCP_UNSUPERVISED).count(),
-                "refused because the MCP proxy had no decision from a supervisor.",
-            ),
-            (
-                refused(BOUNDARY).count(),
-                "refused at a network, secret, file, control or hook boundary, before any taint rule applied.",
-            ),
-            (
-                refused(OTHER).count(),
-                "refused for a reason this review does not classify.",
-            ),
-        ] {
-            if n > 0 {
-                text.push_str(&format!(" {n} of them: {why}"));
-            }
+    let (denials, approvals) = export_answers(counted);
+    let needs = |denials: String| match (absent > 0, sessions.is_empty()) {
+        (true, _) => {
+            "A held action may still be waiting. Its pending record was not found here.".to_string()
         }
-        text
+        (_, true) => "No held action was found.".to_string(),
+        _ => denials,
     };
-    let refusals = decisions().filter(|d| d.refuses_action()).count();
-    let stops: u64 = sessions.iter().take(limit).map(|s| s.server_stops).sum();
-    let stop_text = match stops {
-        0 => String::new(),
-        n => format!(" {n} MCP server stop(s) were recorded. A stop ends that server for the session; it is not an action waiting for approval."),
-    };
-    let approved_once = count("approved_once_in_session");
-    let undelivered = match count("approval_not_delivered") {
-        0 => String::new(),
-        n => format!(" {n} of these approvals could not be delivered: the caller had gone, so it did not act on it."),
-    };
+    let total = |of: fn(&SessionLog) -> u64| counted.iter().map(|s| of(s)).sum();
     let mut missing = Vec::new();
     if audit.records().is_none() {
         missing.push("Audit timeline: not supplied, so no session can be explained.");
@@ -1083,27 +1154,19 @@ fn no_item(
             },
             "needs_review": {
                 "needed": if absent > 0 { Value::Null } else { json!(false) },
-                "text": match (absent > 0, sessions.is_empty(), refusals) {
-                    (true, _, _) => "A held action may still be waiting. Its pending record was not found here.".to_string(),
-                    (_, true, _) => "No held action was found.".to_string(),
-                    (_, _, 0) => format!("No action was denied in the sessions shown.{stop_text}"),
-                    (_, _, n) => format!("{}{stop_text}", denial_text(n)),
-                },
+                "text": needs(denial_summary(counted)),
             },
             "after_approval": {
-                "text": if approved_once > 0 {
-                    format!("{approved_once} action(s) were approved once during the session.{undelivered} The audit records that permission, not the result.")
-                } else {
-                    "No approval is recorded.".to_string()
-                },
+                "text": approval_text(total(|s| s.approved_once), total(|s| s.undelivered)),
                 "completion_evidence": false,
             },
             "missing_evidence": missing, "next_steps": [next],
         }),
     );
-    attach_audit(&mut v, audit, sessions, limit);
+    let mut export = attach_audit(&mut v, audit, sessions, limit);
+    export.answers = Some((needs(denials), approvals));
     v["provenance"] = json!({ "scope": SCOPE_NOTE });
-    Ok(v)
+    Ok((v, export))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1345,7 +1408,8 @@ fn handoff_step(v: &Value) -> &'static str {
 }
 
 /// Minimal teammate summary. It carries no path to the store and no command to run.
-pub(crate) fn handoff(v: &Value) -> Value {
+pub(crate) fn handoff(review: &Review) -> Value {
+    let Review { view: v, export } = review;
     if v["view"] == SNAPSHOT_MODE {
         // An opened snapshot already passed the 1 MiB reader limit; preserve its evidence intact.
         // Only drop the reader-injected `snapshot_note` if adding it would push compact JSON over
@@ -1363,6 +1427,10 @@ pub(crate) fn handoff(v: &Value) -> Value {
     let changed = &a["what_changed"];
     let needs = &a["needs_review"];
     let after = &a["after_approval"];
+    let (needs_text, after_text) = match &export.answers {
+        Some((needs, after)) => (json!(needs), json!(after)),
+        None => (needs["text"].clone(), after["text"].clone()),
+    };
     let argv: Vec<&str> = needs["action"]["argv"]
         .as_array()
         .into_iter()
@@ -1397,8 +1465,8 @@ pub(crate) fn handoff(v: &Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .take(MAX_TEXT_SESSIONS)
-        .map(|s| {
+        .zip(&export.decisions)
+        .map(|(s, decisions)| {
             let sources = safe_sources(&s["observed_sources"]);
             json!({
                 "session_id": safe_session(&s["session_id"]), "ended": s["ended"],
@@ -1406,7 +1474,7 @@ pub(crate) fn handoff(v: &Value) -> Value {
                 "untrusted_sources": untrusted_only(&sources),
                 "trusted_read_count": s["trusted_read_count"].as_u64(),
                 "observed_sources": sources,
-                "decisions": s["decisions"].as_array().into_iter().flatten().map(safe_decision).collect::<Vec<_>>(),
+                "decisions": array(decisions).iter().map(safe_decision).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1424,7 +1492,7 @@ pub(crate) fn handoff(v: &Value) -> Value {
             "edited_paths": edits, "edits_total": changed["edits_total"],
         },
         "still_needs_review": {
-            "needed": needs["needed"], "text": needs["text"], "action": action,
+            "needed": needs["needed"], "text": needs_text, "action": action,
             "action_sha256": needs["action_sha256"].as_str().map(|_| safe_hash(&needs["action_sha256"])),
             "proposal_sha256": needs["proposal_sha256"].as_str().map(|_| safe_hash(&needs["proposal_sha256"])),
             "expires_at": safe_time(&needs["expires_at"]),
@@ -1435,15 +1503,68 @@ pub(crate) fn handoff(v: &Value) -> Value {
             "scope": v["provenance"]["scope"],
         },
         "after_approval": {
-            "text": after["text"], "approved_at": after["approved_at"],
+            "text": after_text, "approved_at": after["approved_at"],
             "completion_evidence": after["completion_evidence"],
         },
         "missing_evidence": missing, "audit_status": v["audit"]["status"],
         "sessions": sessions,
         "omitted": "File names, file contents, command arguments, URLs, paths, and the names of sources, servers, tools and hosts are left out. Labels such as file-01, source-<hash> and project-<hash> stand in for them; a short hash can confirm a name the reader already guesses.",
     });
+    // The size limit is applied with the shorter text that older versions wrote for every such
+    // end, so that naming the end decides nothing about rows or layout.
+    let ended: Vec<Value> = array(&doc["sessions"])
+        .iter()
+        .map(|s| s["ended"].clone())
+        .collect();
+    set_ended(&mut doc, |i| {
+        if ENDED_NAMED.iter().any(|named| ended[i] == *named) {
+            json!(ENDED_UNNAMED)
+        } else {
+            ended[i].clone()
+        }
+    });
     bound_handoff_snapshot(&mut doc);
-    doc
+    let mut named = doc.clone();
+    set_ended(&mut named, |i| ended[i].clone());
+    let layout = handoff_layout(&doc);
+    if layout != Layout::TooLarge && layout == handoff_layout(&named) {
+        named
+    } else {
+        doc
+    }
+}
+
+fn set_ended(doc: &mut Value, ended: impl Fn(usize) -> Value) {
+    for (i, s) in doc["sessions"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        s["ended"] = ended(i);
+    }
+}
+
+/// How `format_handoff_json` writes a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Pretty,
+    Compact,
+    /// Compact without the final newline, which would exceed the limit.
+    CompactUnterminated,
+    TooLarge,
+}
+
+fn handoff_layout(doc: &Value) -> Layout {
+    let limit = MAX_SNAPSHOT_BYTES as usize;
+    if pretty_json_len(doc) <= limit {
+        return Layout::Pretty;
+    }
+    match compact_json_len(doc) {
+        n if n < limit => Layout::Compact,
+        n if n == limit => Layout::CompactUnterminated,
+        _ => Layout::TooLarge,
+    }
 }
 
 fn pretty_json_len(v: &Value) -> usize {
@@ -1749,8 +1870,9 @@ fn shown(v: &Value) -> String {
     }
 }
 
-/// The summary of what needs a person, escaped like any other value. It grows with each kind of
-/// refusal, so the length limit of one value applies to each sentence, and `MAX_SUMMARY` to all.
+/// The summary that this review generated of what needs a person, escaped like any other value. It
+/// grows with each kind of refusal, so the length limit of one value applies to each sentence, and
+/// `MAX_SUMMARY` to all. Text of a handoff, which may come from a file, goes through `shown`.
 fn summary(v: &Value) -> String {
     match v.as_str() {
         Some(text) if text.chars().count() <= MAX_SUMMARY => {
@@ -2293,7 +2415,7 @@ fn render_handoff_text_with_note(h: &Value, snapshot_note: Option<&str>) -> Stri
     out.push(format!(
         "   {} {}",
         yes_no(&needs["needed"]),
-        summary(&needs["text"])
+        shown(&needs["text"])
     ));
     push_sources(out, needs);
     push_rule(out, &needs["policy_rule"]);
@@ -2422,5 +2544,305 @@ mod tests {
             lines,
             vec!["   This evidence does not name the untrusted source."]
         );
+    }
+
+    use super::super::provenance::tests::{deny, one_of_each, record, verified, Event};
+    use crate::audit::{AuditDecision, AuditRecord};
+    use crate::taint::{GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
+
+    const FINAL: &str = "A denial is final; it is not waiting for approval.";
+
+    fn review_of(records: &[AuditRecord]) -> Review {
+        let audit = verified(records);
+        let sessions = matching_sessions(&audit, &Request::default(), 0);
+        let (view, export) = no_item(&Request::default(), &audit, &sessions, false, &[]).unwrap();
+        Review { view, export }
+    }
+
+    fn records(events: &[Event]) -> Vec<AuditRecord> {
+        let numbered = (0..).zip(events);
+        numbered
+            .map(|(seq, event)| record("sess_fictional", seq, event))
+            .collect()
+    }
+
+    fn info(kind: &'static str, details: Value) -> Event {
+        (AuditSurface::Supervisor, kind, AuditDecision::Info, details)
+    }
+
+    fn local_text(review: &Review) -> &str {
+        review["answers"]["needs_review"]["text"].as_str().unwrap()
+    }
+
+    /// The total of a denial summary, and the sum of its parts.
+    fn totals(text: &str) -> (u64, u64) {
+        let number = |s: &str| s.split_whitespace().next_back().unwrap().parse::<u64>();
+        let parts = text.match_indices(" of them: ");
+        (
+            text.split(' ').next().unwrap().parse().unwrap(),
+            parts.map(|(i, _)| number(&text[..i]).unwrap()).sum(),
+        )
+    }
+
+    #[test]
+    fn a_handoff_keeps_the_published_denial_summary() {
+        let stop = || deny(AuditSurface::Mcp, "mcp_schema_pin_denied", json!({}));
+        let verdict = || {
+            deny(
+                AuditSurface::Supervisor,
+                "hook_session_invalidated",
+                json!({}),
+            )
+        };
+        let boundary = || deny(AuditSurface::Http, "egress_denied", json!({}));
+        let gate = || {
+            let details = json!({"policy_rule": GATES_CLOSED_RULE, "pre_human_verdict": "deny"});
+            deny(AuditSurface::Shell, "taint_sink_denied", details)
+        };
+        let sink = |details| deny(AuditSurface::Shell, "taint_sink_denied", details);
+        let deny_rule = "1 of them: refused outright by a deny rule.";
+        for (name, events, expected) in [
+            ("stop", vec![stop()], format!("1 action(s) were denied. {FINAL}")),
+            ("verdict", vec![verdict()], format!("1 action(s) were denied. {FINAL}")),
+            ("boundary", vec![boundary()], format!("1 action(s) were denied. {FINAL}")),
+            ("gate", vec![gate()], format!("1 action(s) were denied. {FINAL} {deny_rule}")),
+            (
+                "mixed",
+                vec![
+                    stop(),
+                    verdict(),
+                    boundary(),
+                    gate(),
+                    sink(json!({"pre_human_verdict": "prompt"})),
+                    sink(json!({})),
+                ],
+                format!("6 action(s) were denied. {FINAL} {deny_rule} 1 of them: stopped by a prompt rule: the policy asked for a person, and no approval was given for them. 1 of them: refused by a deny rule or an unapproved prompt; the audit does not record which."),
+            ),
+        ] {
+            let review = review_of(&records(&events));
+            let h = handoff(&review);
+            assert_eq!(h["still_needs_review"]["text"], expected, "{name}");
+            assert_eq!(h["still_needs_review"]["needed"], false);
+            assert_eq!(h["after_approval"]["text"], "No approval is recorded.");
+            assert_eq!(array(&h["sessions"][0]["decisions"]).len(), events.len());
+            assert!(render_handoff_text(&h).contains(&format!("   NO. {expected}\n")));
+            // The local answer to the same log is a different one.
+            assert_ne!(local_text(&review), expected, "{name}");
+        }
+        let policy = review_of(&records(&[sink(json!({"pre_human_verdict": "deny"}))]));
+        assert_eq!(
+            local_text(&policy),
+            handoff(&policy)["still_needs_review"]["text"]
+        );
+        let clean = review_of(&records(&[info("session_end", json!({"exit_code": 0}))]));
+        let text = "No action was denied in the sessions shown.";
+        assert_eq!(local_text(&clean), text);
+        assert_eq!(handoff(&clean)["still_needs_review"]["text"], text);
+    }
+
+    #[test]
+    fn a_handoff_keeps_the_published_rows_and_counts() {
+        let names = json!({"target": "abc", "method": "tool", "action_sha256": "a"});
+        let copy = json!({"server": "abc", "tool": "tool", "evaluation_record": "unavailable"});
+        let mut events = vec![
+            deny(AuditSurface::Mcp, "taint_sink_denied", names),
+            deny(AuditSurface::Mcp, "mcp_sink_denied", copy),
+        ];
+        let review = review_of(&records(&events));
+        assert_eq!(totals(local_text(&review)), (2, 2));
+        assert_eq!(array(&review["audit"]["sessions"][0]["decisions"]).len(), 2);
+        let h = handoff(&review);
+        assert_eq!(array(&h["sessions"][0]["decisions"]).len(), 1);
+        assert_eq!(
+            totals(h["still_needs_review"]["text"].as_str().unwrap()),
+            (1, 1)
+        );
+
+        // Past the cap, only the local review still knows of the first records.
+        events[0] = (
+            AuditSurface::Shell,
+            "taint_sink_approved_once",
+            AuditDecision::Allow,
+            json!({}),
+        );
+        events.extend(vec![
+            deny(AuditSurface::Http, "egress_denied", json!({}));
+            255
+        ]);
+        events.push(deny(
+            AuditSurface::Shell,
+            UNDELIVERED_APPROVAL_EVENT,
+            json!({}),
+        ));
+        let review = review_of(&records(&events));
+        assert_eq!(totals(local_text(&review)), (256, 256));
+        let after = review["answers"]["after_approval"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(after.starts_with("1 action(s) were approved once"));
+        assert!(after.contains("1 of these approvals could not be delivered"));
+        let h = handoff(&review);
+        assert_eq!(h["after_approval"]["text"], "No approval is recorded.");
+        assert_eq!(
+            h["still_needs_review"]["text"],
+            format!("255 action(s) were denied. {FINAL}")
+        );
+    }
+
+    #[test]
+    fn local_totals_cover_the_shown_sessions_and_the_whole_summary_is_printed() {
+        let each: Vec<Event> = one_of_each().into_iter().map(|(_, event)| event).collect();
+        let stop = deny(AuditSurface::Mcp, "mcp_schema_pin_denied", json!({}));
+        let mut log = Vec::new();
+        for session in 0..MAX_JSON_SESSIONS + 1 {
+            for event in each.iter().chain([&stop]) {
+                log.push(record(&format!("sess_{session}"), log.len() as u64, event));
+            }
+        }
+        let review = review_of(&log);
+        let text = local_text(&review);
+        let shown = (each.len() * MAX_JSON_SESSIONS) as u64;
+        assert_eq!(totals(text), (shown, shown), "{text}");
+        assert!(text.contains(&format!(" {MAX_JSON_SESSIONS} MCP server stop(s)")));
+        assert!(text.chars().count() > 512);
+        let screen = render_text(&review);
+        assert!(
+            screen.contains(text) && !screen.contains(TOO_LONG),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn a_hook_record_is_not_called_a_prevented_action() {
+        for kind in [
+            "hook_orphan_completion",
+            "hook_unsandboxed_shell",
+            "hook_call_conflict",
+        ] {
+            let hook = deny(AuditSurface::Supervisor, kind, json!({}));
+            let review = review_of(&records(&[hook.clone()]));
+            let text = local_text(&review);
+            assert!(text.starts_with("1 denial(s) were recorded."), "{text}");
+            assert!(!text.contains("action(s) were denied"), "{text}");
+            assert!(text.contains("does not show that the call was prevented"));
+            assert_eq!(totals(text), (1, 1));
+
+            let boundary = deny(AuditSurface::Http, "egress_denied", json!({}));
+            let review = review_of(&records(&[hook, boundary]));
+            let text = local_text(&review);
+            assert!(text.starts_with("2 action(s) were denied or recorded as denials."));
+            assert_eq!(totals(text), (2, 2));
+        }
+    }
+
+    /// A session that marked `rows` reads of one source, the first `pad` of them with one more
+    /// digit in their time.
+    fn marked(rows: usize, pad: usize, outcome: &str) -> Vec<AuditRecord> {
+        let mark = info("taint_marked_untrusted", json!({"source": "demo"}));
+        let mut log = vec![record(
+            "sess_fictional",
+            0,
+            &info("session_start", json!({})),
+        )];
+        for i in 0..rows {
+            let mut r = record("sess_fictional", 10_000 + i as u64, &mark);
+            let digits = if i < pad { "00" } else { "0" };
+            r.timestamp = format!("2026-01-01T00:00:00.{digits}Z");
+            log.push(r);
+        }
+        let end = info("session_end", json!({"outcome": outcome}));
+        log.push(record("sess_fictional", 90_000, &end));
+        log
+    }
+
+    #[test]
+    fn naming_the_end_never_changes_the_layout_of_a_handoff() {
+        let limit = MAX_SNAPSHOT_BYTES as usize;
+        let of = |rows, pad, outcome: &str| handoff(&review_of(&marked(rows, pad, outcome)));
+        let size = |rows, pad| pretty_json_len(&of(rows, pad, "fictional"));
+        let row = size(101, 0) - size(100, 0);
+        let rows = 100 + (limit - size(100, 0)) / row - 1;
+        let room = limit - size(rows, 0);
+        for (outcome, named) in [
+            ("hooks_invalidated", ENDED_NAMED[0]),
+            ("hooks_incomplete", ENDED_NAMED[1]),
+            ("worker_error", ENDED_NAMED[2]),
+        ] {
+            let extra = named.len() - ENDED_UNNAMED.len();
+            // A time is written twice, once more in the list of untrusted sources.
+            let full = room / 2;
+            for (pad, listed, expected) in [
+                // The longer text just fits, then it does not.
+                (full - extra.div_ceil(2), rows, named),
+                (full - extra.div_ceil(2) + 2, rows, ENDED_UNNAMED),
+                (full, rows, ENDED_UNNAMED),
+                // Too large with either text: both fold, and the short result can name the end.
+                (full + 1, 1, named),
+            ] {
+                let before = of(rows, pad, "fictional");
+                let now = of(rows, pad, outcome);
+                assert_eq!(now["sessions"][0]["ended"], expected, "{outcome} {pad}");
+                let sources = array(&now["sessions"][0]["observed_sources"]);
+                assert_eq!(sources.len(), listed, "{outcome} {pad}");
+                assert!(format_handoff_json(&now).unwrap().len() <= limit);
+                let mut same = now.clone();
+                same["sessions"][0]["ended"] = json!(ENDED_UNNAMED);
+                assert_eq!(same, before);
+                assert_eq!(handoff_layout(&now), handoff_layout(&before));
+            }
+        }
+    }
+
+    #[test]
+    fn long_prose_of_an_imported_snapshot_is_not_printed() {
+        let mut h = handoff(&review_of(&marked(1, 0, "worker_error")));
+        for (prose, printed) in [
+            ("Fictional. ".repeat(65), false),
+            ("Fictional. ".repeat(3), true),
+        ] {
+            h["still_needs_review"]["text"] = json!(prose);
+            let review = Review {
+                view: snapshot_view(h.clone(), &Request::default()).unwrap(),
+                export: Export::default(),
+            };
+            let exported = handoff(&review);
+            assert_eq!(exported["still_needs_review"]["text"], prose);
+            for screen in [
+                render_text(&review),
+                render_handoff_text(&exported),
+                render_handoff_text_for_view(&review, &exported),
+            ] {
+                assert_eq!(screen.contains("Fictional."), printed, "{screen}");
+                assert_eq!(screen.contains(&format!("NO. {TOO_LONG}\n")), !printed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_soonest_expiry_ignores_a_text_that_is_not_its_time() {
+        let day = 86_400_000;
+        let proposal = |id: &str, ms: Value, text: Value| json!({"pending_id": id, "expires_unix_ms": ms, "expires_at": text});
+        let valid = |id: &str, ms: u64| proposal(id, json!(ms), json!(rfc3339_ms(ms)));
+        let soonest = |proposals: &[Value], waiting: &[&str]| {
+            let row = |id: &&str| json!({"pending_id": id, "needs_person": true});
+            let rows: Vec<Value> = waiting.iter().map(row).collect();
+            let found = items_waiting(&rows, &proposals.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(found["count"], waiting.len());
+            found["soonest_expires_at"].clone()
+        };
+        let unusable = [
+            proposal("a", json!(day), json!("!Bogus\u{1b}")),
+            // Well formed, but another moment, or another way to write the same one.
+            proposal("b", json!(9 * day), json!(rfc3339_ms(day))),
+            proposal("c", json!(day), json!("1970-01-02T00:00:00Z")),
+            proposal("d", json!(day), Value::Null),
+            proposal("e", Value::Null, json!(rfc3339_ms(day))),
+        ];
+        assert_eq!(soonest(&unusable, &["a", "b", "c", "d", "e"]), Value::Null);
+        let mut mixed = unusable.to_vec();
+        mixed.extend([valid("f", 3 * day), valid("g", 2 * day), valid("h", day)]);
+        let ids = ["a", "b", "c", "d", "e", "f", "g"];
+        // "h" closes first, but it waits for nobody.
+        assert_eq!(soonest(&mixed, &ids), rfc3339_ms(2 * day));
     }
 }

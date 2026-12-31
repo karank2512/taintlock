@@ -10,7 +10,8 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 * `taintlock review` shows an `ATTENTION` block below the status line, and an `attention` list in the
   JSON of the list, item and session views. It names what the approval status does not cover: older
   items that still wait, invalid or incomplete hook evidence, refusals behind closed gates, stopped MCP
-  servers, and MCP proxies without a supervisor or without protection.
+  servers, MCP calls refused while the proxy had no usable evaluation record, and MCP proxies without
+  protection.
   [docs/WORKFLOW.md](docs/WORKFLOW.md#6-review) lists the codes and what the block cannot show. Handoffs
   and snapshots do not contain it.
 * In the review JSON, each decision has a `category`, and each session has `hook_evidence`,
@@ -19,18 +20,25 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ### Changed
 
-* The denial summary of `taintlock review`, also in a handoff, counts refused actions only. The hook
-  verdict of a session is no longer counted, and MCP server stops have their own sentence. Refusals that
-  no policy rule decided are now explained by cause. The text for a session with only policy decisions
-  is unchanged.
+* The local denial summary of `taintlock review` gives every refusal exactly one cause, so the parts add
+  up to the total. The hook verdict of a session is no longer counted, MCP server stops have their own
+  sentence, and hook records of a call that may already have run are not described as prevented actions.
+  The text for refusals that a policy rule explains is unchanged. **This is local only:** the summary,
+  the counts and the decision rows of `--handoff` stay as they were.
 * The review and the handoff name three more ways in which a session ended: invalidated hook evidence,
   incomplete hook evidence and a supervisor error. All three read `ended without an exit code` before.
+  A handoff close to its limit of 1 MiB keeps the old text if the new one would not fit.
 * Hosted CI also runs the new `review_attention` target: 17 of 24 integration targets.
 
 ### Fixed
 
 * `taintlock review` counted a refusal behind closed gates as "refused outright by a deny rule",
   although no policy rule decided it.
+* The local denial and approval counts of `taintlock review` cover the whole session. They stopped at the
+  256 decisions that are listed for it.
+* The local review pairs the two records of one refused MCP call by server, tool and action, each at most
+  once. It no longer hides a refusal for which the proxy had no usable evaluation record, and other
+  records in between no longer make one call count twice.
 
 ## [0.1.2] - 2027-01-02
 

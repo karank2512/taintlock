@@ -273,8 +273,9 @@ happened after approval, and which evidence is missing. `--handoff` prints a red
 for a teammate.
 
 An `ATTENTION` block below the status line lists what the approval status does not cover: older items
-that still wait, invalid or incomplete hook evidence, stopped MCP servers, and MCP proxies without a
-supervisor or without protection. It shows only what the audit log or the pending store holds.
+that still wait, invalid or incomplete hook evidence, stopped MCP servers, MCP calls refused while the
+proxy had no usable evaluation record, and MCP proxies without protection. It shows only what the audit
+log or the pending store holds.
 [What it cannot show](docs/WORKFLOW.md#what-attention-cannot-show).
 
 The workflow is **simulated** from end to end:

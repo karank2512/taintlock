@@ -137,11 +137,13 @@ event of the session) or `SIMULATED` (the pending workflow). In `--json` it is t
 | `hook_evidence_invalidated`, `hook_evidence_incomplete` | The hook evidence of the session does not hold. What else the agent did is unknown |
 | `gates_closed_refusals` | Refusals behind closed gates, or failed hook evidence, in a session without a recorded hook verdict |
 | `mcp_server_stopped` | A tool list changed against its pin, a first pin was refused, or a response was too large |
-| `mcp_unsupervised_refused` | MCP calls refused because the proxy had no decision from a supervisor |
+| `mcp_unsupervised_refused` | MCP calls refused while the proxy had no usable evaluation record |
 | `mcp_unprotected` | An MCP proxy ran with `--allow-unsupervised-no-protection`, so writes were not gated |
 
 The view of one item covers only that item's session. A finding changes neither the status nor the
-answer in section 2, which are about approvals only. `--handoff` leaves the `ATTENTION` block out.
+answer in section 2, which are about approvals only. `--handoff` leaves the `ATTENTION` block out. It
+also keeps its own shorter denial summary and list of decisions, so its counts can differ from those of
+the local review.
 
 ### What `ATTENTION` cannot show
 

@@ -9,6 +9,7 @@ use crate::provenance::{HOOK_CHANNEL, READ_INTENT_LABEL, READ_INTENT_STAGE, SOUR
 use crate::taint::{
     GateClosure, GATES_CLOSED_RULE, LATE_APPROVAL_EVENT, UNDELIVERED_APPROVAL_EVENT,
 };
+use std::rc::Rc;
 
 pub(super) const SCOPE_NOTE: &str = "Session-level rule: any untrusted read gates later Tier 1 actions in the same session. Listed sources were observed before the decision; this does not prove that a source influenced the model or caused the action.";
 /// Bound on the trusted reads, and on the decisions, listed per session. Reads that were not
@@ -53,7 +54,13 @@ fn category_of(event_type: &str, details: &Value) -> &'static str {
         "mcp_rug_pull_killed" | "mcp_schema_pin_denied" | "mcp_oversized_response_killed" => {
             MCP_SERVER_STOPPED
         }
-        "mcp_sink_denied" if details["evaluation_record"] == "unavailable" => MCP_UNSUPERVISED,
+        "mcp_sink_denied" => match details["evaluation_record"].as_str() {
+            Some("unavailable") => MCP_UNSUPERVISED,
+            Some("supervisor") => POLICY,
+            // Without that tag, only a recorded verdict shows that a supervisor decided.
+            _ if recorded_rule(details).is_some() => POLICY,
+            _ => OTHER,
+        },
         HELD_EVENT_TYPE
         | "taint_sink_approved_once"
         | "taint_sink_allowed"
@@ -61,8 +68,7 @@ fn category_of(event_type: &str, details: &Value) -> &'static str {
         | LATE_APPROVAL_EVENT
         | UNDELIVERED_APPROVAL_EVENT
         | "taint_cleared_by_human"
-        | "taint_cleared_by_admin"
-        | "mcp_sink_denied" => POLICY,
+        | "taint_cleared_by_admin" => POLICY,
         "egress_denied"
         | "shell_egress_denied"
         | "shell_socks_refused"
@@ -82,6 +88,63 @@ fn category_of(event_type: &str, details: &Value) -> &'static str {
 
 /// Reason of an incomplete hook verdict, as the supervisor writes it.
 const INCOMPLETE_REASON: &str = "a tool call or a supervisor connection has no recorded end";
+
+/// How a session ended, for the three outcomes that older versions did not tell apart.
+const ENDED_INVALIDATED: &str = "stopped: the session's hook evidence was invalidated";
+const ENDED_INCOMPLETE: &str = "ended with incomplete hook evidence";
+const ENDED_WORKER_ERROR: &str = "stopped by a supervisor error";
+/// What is said of any other end without an exit code, and what older versions said of all three.
+pub(super) const ENDED_UNNAMED: &str = "ended without an exit code";
+pub(super) const ENDED_NAMED: [&str; 3] = [ENDED_INVALIDATED, ENDED_INCOMPLETE, ENDED_WORKER_ERROR];
+
+/// Why one action was refused. Every refusal has exactly one cause, so the counts of a session add
+/// up to its refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal {
+    DenyRule,
+    PromptRule,
+    LateApproval,
+    DenyOrPrompt,
+    /// The policy refused it, but the record names no rule that would explain that.
+    Unexplained,
+    GatesClosed,
+    /// The hook door recorded a denial about a call that may already have run.
+    HookRecord,
+    Unsupervised,
+    Boundary,
+    Unclassified,
+}
+
+impl Refusal {
+    /// In the order in which a summary lists them.
+    pub const ALL: [Self; 10] = [
+        Self::DenyRule,
+        Self::PromptRule,
+        Self::LateApproval,
+        Self::DenyOrPrompt,
+        Self::Unexplained,
+        Self::GatesClosed,
+        Self::HookRecord,
+        Self::Unsupervised,
+        Self::Boundary,
+        Self::Unclassified,
+    ];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::DenyRule => "refused outright by a deny rule.",
+            Self::PromptRule => "stopped by a prompt rule: the policy asked for a person, and no approval was given for them.",
+            Self::LateApproval => "approved by a person only after the caller had stopped waiting, so that approval had no effect.",
+            Self::DenyOrPrompt => "refused by a deny rule or an unapproved prompt; the audit does not record which.",
+            Self::Unexplained => "refused after a policy decision; the record names no rule that explains the refusal.",
+            Self::GatesClosed => "refused because the session's gates were closed. No policy rule decided these.",
+            Self::HookRecord => "recorded because hook evidence failed: a call ID was reused, or a call had no admission or no sandbox. This does not show that the call was prevented; it may already have completed.",
+            Self::Unsupervised => "refused while the proxy had no usable evaluation record.",
+            Self::Boundary => "refused at a network, secret, file, control or hook boundary, before any taint rule applied.",
+            Self::Unclassified => "refused for a reason this review does not classify.",
+        }
+    }
+}
 
 /// Whether a source, as JSON, was itself recorded as untrusted. A pending record with several
 /// labels names one source without saying which label it raised, so that is not enough.
@@ -165,16 +228,48 @@ impl DecisionEvent {
         })
     }
 
-    /// Whether this records the refusal of one action. The hook verdict of a session and the stop
-    /// of an MCP server are recorded as denials too, but neither refuses an action.
-    pub fn refuses_action(&self) -> bool {
-        matches!(self.outcome, "denied" | "killed")
-            && self.category != MCP_SERVER_STOPPED
-            && !matches!(
-                self.event_type.as_str(),
-                INVALIDATED_EVENT | INCOMPLETE_EVENT
-            )
+    /// Why this event refused one action, or `None` if it refused none. The hook verdict of a
+    /// session and the stop of an MCP server are recorded as denials too, but neither refuses an
+    /// action. The category decides first, so a late approval counts as one only under `policy`.
+    pub fn refusal(&self) -> Option<Refusal> {
+        if !matches!(self.outcome, "denied" | "killed") {
+            return None;
+        }
+        Some(match (self.category, self.event_type.as_str()) {
+            (MCP_SERVER_STOPPED, _) | (_, INVALIDATED_EVENT | INCOMPLETE_EVENT) => return None,
+            (
+                SESSION_INTEGRITY,
+                "hook_unsandboxed_shell" | "hook_orphan_completion" | "hook_call_conflict",
+            ) => Refusal::HookRecord,
+            (SESSION_INTEGRITY, _) => Refusal::GatesClosed,
+            (MCP_UNSUPERVISED, _) => Refusal::Unsupervised,
+            (BOUNDARY, _) => Refusal::Boundary,
+            (POLICY, LATE_APPROVAL_EVENT) => Refusal::LateApproval,
+            (POLICY, _) => match (self.rule["basis"].as_str(), self.rule["value"].as_str()) {
+                (Some("recorded"), Some("deny")) => Refusal::DenyRule,
+                (Some("recorded"), Some("prompt")) => Refusal::PromptRule,
+                (Some("inferred"), _) => Refusal::DenyOrPrompt,
+                _ => Refusal::Unexplained,
+            },
+            _ => Refusal::Unclassified,
+        })
     }
+}
+
+/// A refused MCP call in the record of the supervisor. The proxy may log it once more.
+struct McpRefusal {
+    server: String,
+    tool: String,
+    action_sha256: Option<String>,
+}
+
+/// List a decision. A full list drops its oldest entry that is not a hold.
+fn keep(rows: &mut Vec<Rc<DecisionEvent>>, d: Rc<DecisionEvent>) {
+    if rows.len() == MAX_EVENTS {
+        let oldest = rows.iter().position(|d| d.outcome != "held");
+        rows.remove(oldest.unwrap_or(0));
+    }
+    rows.push(d);
 }
 
 pub(super) struct SessionLog {
@@ -188,22 +283,58 @@ pub(super) struct SessionLog {
     pub sources: Vec<SourceEvent>,
     pub sources_total: u64,
     pub trusted_reads: u64,
-    pub decisions: Vec<DecisionEvent>,
+    pub decisions: Vec<Rc<DecisionEvent>>,
     pub decisions_total: u64,
+    /// The decisions as a handoff has always listed them: a proxy record is left out only if it
+    /// directly follows a denial of the same names. Holds are looked up here as well, so the
+    /// approval status does not depend on how `decisions` pairs records.
+    pub export_decisions: Vec<Rc<DecisionEvent>>,
+    mcp_refusals: Vec<McpRefusal>,
     /// The last recorded hook verdict of the session, in fixed words.
     pub hook_evidence: &'static str,
-    /// The reason of that verdict, only if it is one of the fixed texts. Any other text could
-    /// carry a name, so it stays with the decision.
+    /// The reason of that verdict, only if it is a fixed text that belongs to it. Any other text
+    /// could carry a name, so it stays with the decision.
     pub hook_closure: Option<&'static str>,
     /// MCP proxies that ran with their protection switched off.
     pub unprotected_mcp_starts: u64,
     /// Running totals. Unlike a count over `decisions`, no later event can push an entry out.
     pub server_stops: u64,
-    pub integrity_refusals: u64,
-    pub unsupervised_refusals: u64,
+    pub approved_once: u64,
+    pub undelivered: u64,
+    refusals: [u64; Refusal::ALL.len()],
 }
 
 impl SessionLog {
+    fn new(r: &AuditRecord) -> Self {
+        Self {
+            id: r.session_id.clone(),
+            first_at: r.timestamp.clone(),
+            last_at: String::new(),
+            last_seq: r.seq,
+            events: 0,
+            ended: "no end recorded (still running, or the log stops early)".to_string(),
+            sources: Vec::new(),
+            sources_total: 0,
+            trusted_reads: 0,
+            decisions: Vec::new(),
+            decisions_total: 0,
+            export_decisions: Vec::new(),
+            mcp_refusals: Vec::new(),
+            hook_evidence: "not recorded",
+            hook_closure: None,
+            unprotected_mcp_starts: 0,
+            server_stops: 0,
+            approved_once: 0,
+            undelivered: 0,
+            refusals: [0; Refusal::ALL.len()],
+        }
+    }
+
+    /// How many actions of the whole session were refused for this cause.
+    pub fn refused(&self, why: Refusal) -> u64 {
+        self.refusals[why as usize]
+    }
+
     pub fn to_json(&self) -> Value {
         let sources: Vec<Value> = self.sources.iter().map(SourceEvent::to_json).collect();
         json!({
@@ -213,7 +344,7 @@ impl SessionLog {
             "trusted_read_count": self.trusted_reads,
             "observed_sources": sources,
             "observed_sources_total": self.sources_total,
-            "decisions": self.decisions.iter().map(DecisionEvent::to_json).collect::<Vec<_>>(),
+            "decisions": self.decisions.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
             "decisions_total": self.decisions_total,
             "hook_evidence": self.hook_evidence,
             "unprotected_mcp_starts": self.unprotected_mcp_starts,
@@ -238,24 +369,28 @@ impl SessionLog {
             Some(reason) => format!(" ({reason})"),
             None => String::new(),
         };
+        // Public as a value of its own, so only a gate closure and never other prose.
+        let closure = self.hook_closure.and_then(GateClosure::known_reason);
+        let integrity = self.refused(Refusal::GatesClosed) + self.refused(Refusal::HookRecord);
+        let unsupervised = self.refused(Refusal::Unsupervised);
         match self.hook_evidence {
             "invalidated" => add(
                 "hook_evidence_invalidated",
                 1,
-                self.hook_closure,
+                closure,
                 format!("this session's hook evidence was invalidated{because}. Tool calls the vendor did not report are not in this log, so what the agent did beyond the listed events is UNKNOWN."),
             ),
             "incomplete" => add(
                 "hook_evidence_incomplete",
                 1,
-                self.hook_closure,
+                closure,
                 format!("this session's hook evidence is incomplete{because}. What happened in the unfinished part is UNKNOWN."),
             ),
             "not recorded" => add(
                 "gates_closed_refusals",
-                self.integrity_refusals,
+                integrity,
                 None,
-                format!("{} event(s) show closed session gates or failed hook evidence. No policy rule decided these, and no session verdict is recorded.", self.integrity_refusals),
+                format!("{integrity} event(s) show closed session gates or failed hook evidence. No policy rule decided these, and no session verdict is recorded."),
             ),
             _ => {}
         }
@@ -267,9 +402,9 @@ impl SessionLog {
         );
         add(
             "mcp_unsupervised_refused",
-            self.unsupervised_refusals,
+            unsupervised,
             None,
-            format!("{} MCP call(s) were refused without a decision from a supervisor: none was attached, or it did not answer. Start the client under `taintlock run`.", self.unsupervised_refusals),
+            format!("{unsupervised} MCP call(s) were refused: the proxy had no usable evaluation record. If the client did not run under `taintlock run`, start it there."),
         );
         add(
             "mcp_unprotected",
@@ -278,6 +413,22 @@ impl SessionLog {
             format!("{} MCP proxy start(s) with --allow-unsupervised-no-protection. The external_write and exec tools behind them were NOT gated, and calls to them are not recorded here, so what they did is UNKNOWN.", self.unprotected_mcp_starts),
         );
         found
+    }
+
+    /// Whether the proxy record `r` repeats a refusal that the supervisor already recorded. Each
+    /// refusal explains one repeat, whatever was recorded in between. A proxy that had no
+    /// evaluation record repeats nothing: its refusal stands alone.
+    fn repeats_refusal(&mut self, r: &AuditRecord) -> bool {
+        let text = |key: &str| r.details[key].as_str();
+        if r.surface != AuditSurface::Mcp || text("evaluation_record") == Some("unavailable") {
+            return false;
+        }
+        let pair = self.mcp_refusals.iter().position(|q| {
+            text("server") == Some(q.server.as_str())
+                && text("tool") == Some(q.tool.as_str())
+                && text("action_sha256").is_none_or(|a| q.action_sha256.as_deref() == Some(a))
+        });
+        pair.map(|at| self.mcp_refusals.remove(at)).is_some()
     }
 
     fn observe(&mut self, r: &AuditRecord) {
@@ -297,7 +448,8 @@ impl SessionLog {
             self.hook_evidence = verdict;
             self.hook_closure = r.details["reason"].as_str().and_then(|reason| {
                 GateClosure::known_reason(reason)
-                    .or((reason == INCOMPLETE_REASON).then_some(INCOMPLETE_REASON))
+                    .or((verdict == "incomplete" && reason == INCOMPLETE_REASON)
+                        .then_some(INCOMPLETE_REASON))
             });
         }
         if r.event_type == "mcp_unsupervised_no_protection" {
@@ -312,14 +464,10 @@ impl SessionLog {
                     (Some(code), _) => format!("command exited with code {code}"),
                     (_, Some("timed_out")) => "command timed out".to_string(),
                     (_, Some("output_unavailable")) => "output became unavailable".to_string(),
-                    (_, Some("hooks_invalidated")) => {
-                        "stopped: the session's hook evidence was invalidated".to_string()
-                    }
-                    (_, Some("hooks_incomplete")) => {
-                        "ended with incomplete hook evidence".to_string()
-                    }
-                    (_, Some("worker_error")) => "stopped by a supervisor error".to_string(),
-                    _ => "ended without an exit code".to_string(),
+                    (_, Some("hooks_invalidated")) => ENDED_INVALIDATED.to_string(),
+                    (_, Some("hooks_incomplete")) => ENDED_INCOMPLETE.to_string(),
+                    (_, Some("worker_error")) => ENDED_WORKER_ERROR.to_string(),
+                    _ => ENDED_UNNAMED.to_string(),
                 }
             }
             "session_interrupted" => self.ended = "interrupted by a signal".to_string(),
@@ -370,29 +518,28 @@ impl SessionLog {
                 let method = ["method", "tool"].into_iter().find_map(text);
                 let (target, method) = (target.unwrap_or_default(), method.unwrap_or_default());
                 // The supervisor and the MCP proxy both log one refused MCP call.
-                if kind == "mcp_sink_denied"
-                    && self.decisions.last().is_some_and(|d| {
+                let proxy = kind == "mcp_sink_denied";
+                let listed = !(proxy && self.repeats_refusal(r));
+                let exported = !(proxy
+                    && self.export_decisions.last().is_some_and(|d| {
                         d.event_type == "taint_sink_denied"
                             && d.target == target
                             && d.method == method
-                    })
+                    }));
+                if r.surface == AuditSurface::Mcp
+                    && matches!(kind, "taint_sink_denied" | HELD_EVENT_TYPE)
                 {
-                    return;
+                    let name = |key: &str| text(key).filter(|n| !n.is_empty());
+                    if let (Some(server), Some(tool)) = (name("target"), name("method")) {
+                        self.mcp_refusals.push(McpRefusal {
+                            server,
+                            tool,
+                            action_sha256: text("action_sha256"),
+                        });
+                    }
                 }
                 let reason = text("reason");
-                let category = category_of(kind, &r.details);
-                self.decisions_total += 1;
-                match category {
-                    MCP_SERVER_STOPPED => self.server_stops += 1,
-                    SESSION_INTEGRITY if verdict.is_none() => self.integrity_refusals += 1,
-                    MCP_UNSUPERVISED => self.unsupervised_refusals += 1,
-                    _ => {}
-                }
-                if self.decisions.len() == MAX_EVENTS {
-                    let oldest = self.decisions.iter().position(|d| d.outcome != "held");
-                    self.decisions.remove(oldest.unwrap_or(0));
-                }
-                self.decisions.push(DecisionEvent {
+                let d = Rc::new(DecisionEvent {
                     seq: r.seq,
                     timestamp: r.timestamp.clone(),
                     rule: recorded_rule(&r.details)
@@ -400,7 +547,7 @@ impl SessionLog {
                     surface,
                     event_type: kind.to_string(),
                     outcome,
-                    category,
+                    category: category_of(kind, &r.details),
                     pending_id: text("pending_id"),
                     proposal_sha256: text("proposal_sha256"),
                     action_sha256: text("action_sha256"),
@@ -416,6 +563,20 @@ impl SessionLog {
                         .collect(),
                     trusted_reads: self.trusted_reads,
                 });
+                if listed {
+                    // Counted before the list can drop anything.
+                    self.decisions_total += 1;
+                    if let Some(why) = d.refusal() {
+                        self.refusals[why as usize] += 1;
+                    }
+                    self.server_stops += u64::from(d.category == MCP_SERVER_STOPPED);
+                    self.approved_once += u64::from(outcome == APPROVED_ONCE);
+                    self.undelivered += u64::from(outcome == NOT_DELIVERED);
+                    keep(&mut self.decisions, Rc::clone(&d));
+                }
+                if exported {
+                    keep(&mut self.export_decisions, d);
+                }
                 if outcome == "taint_cleared" {
                     // Trusted reads never marked the session, so there is nothing to clear.
                     for s in &mut self.sources {
@@ -434,12 +595,15 @@ fn tag<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
+pub(super) const APPROVED_ONCE: &str = "approved_once_in_session";
+pub(super) const NOT_DELIVERED: &str = "approval_not_delivered";
+
 fn outcome_of(event_type: &str, decision: AuditDecision) -> Option<&'static str> {
     Some(match (event_type, decision) {
         (HELD_EVENT_TYPE, _) => "held",
-        ("taint_sink_approved_once", _) => "approved_once_in_session",
+        ("taint_sink_approved_once", _) => APPROVED_ONCE,
         // Not a second refusal: it says what became of the approval before it.
-        (UNDELIVERED_APPROVAL_EVENT, _) => "approval_not_delivered",
+        (UNDELIVERED_APPROVAL_EVENT, _) => NOT_DELIVERED,
         ("taint_sink_allowed", _) => "allowed",
         ("taint_cleared_by_human" | "taint_cleared_by_admin", _) => "taint_cleared",
         (_, AuditDecision::Deny) => "denied",
@@ -561,25 +725,7 @@ impl AuditLog {
                 held.push(r.clone());
             }
             let at = *index.entry(r.session_id.clone()).or_insert_with(|| {
-                sessions.push(SessionLog {
-                    id: r.session_id.clone(),
-                    first_at: r.timestamp.clone(),
-                    last_at: String::new(),
-                    last_seq: r.seq,
-                    events: 0,
-                    ended: "no end recorded (still running, or the log stops early)".to_string(),
-                    sources: Vec::new(),
-                    sources_total: 0,
-                    trusted_reads: 0,
-                    decisions: Vec::new(),
-                    decisions_total: 0,
-                    hook_evidence: "not recorded",
-                    hook_closure: None,
-                    unprotected_mcp_starts: 0,
-                    server_stops: 0,
-                    integrity_refusals: 0,
-                    unsupervised_refusals: 0,
-                });
+                sessions.push(SessionLog::new(r));
                 sessions.len() - 1
             });
             sessions[at].observe(r);
@@ -651,7 +797,8 @@ impl AuditLog {
         };
         let event = held.iter().find(|e| links(e, p))?;
         let session = sessions.iter().find(|s| s.id == event.session_id)?;
-        let decision = session.decisions.iter().find(|d| d.seq == event.seq)?;
+        let mut decisions = session.export_decisions.iter();
+        let decision = decisions.find(|d| d.seq == event.seq)?.as_ref();
         self.evidence(p)
             .starts_with("VERIFIED")
             .then_some((session, decision))
@@ -665,4 +812,361 @@ fn links(event: &AuditRecord, p: &Value) -> bool {
         && event.details["pending_id"] == p["pending_id"]
         && event.details["proposal_sha256"] == p["proposal_sha256"]
         && event.details["action_sha256"] == p["action_sha256"]
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::audit::OwaspTag;
+
+    pub type Event = (AuditSurface, &'static str, AuditDecision, Value);
+
+    pub fn deny(surface: AuditSurface, kind: &'static str, details: Value) -> Event {
+        (surface, kind, AuditDecision::Deny, details)
+    }
+
+    pub fn record(session: &str, seq: u64, event: &Event) -> AuditRecord {
+        let (surface, kind, decision, details) = event;
+        AuditRecord {
+            seq,
+            timestamp: "2026-01-01T00:00:00.000000000Z".into(),
+            session_id: session.into(),
+            surface: *surface,
+            event_type: (*kind).into(),
+            owasp_tag: OwaspTag::None,
+            decision: *decision,
+            details: details.clone(),
+            prev_hash: String::new(),
+            entry_hash: String::new(),
+        }
+    }
+
+    /// A log that verified, without the file behind it.
+    pub fn verified(records: &[AuditRecord]) -> AuditLog {
+        let mut sessions: Vec<SessionLog> = Vec::new();
+        for r in records {
+            if !sessions.iter().any(|s| s.id == r.session_id) {
+                sessions.push(SessionLog::new(r));
+            }
+            let mut found = sessions.iter_mut();
+            found.find(|s| s.id == r.session_id).unwrap().observe(r);
+        }
+        AuditLog::Verified {
+            path: PathBuf::new(),
+            records: records.len() as u64,
+            held: Vec::new(),
+            sessions,
+        }
+    }
+
+    fn log(events: &[Event]) -> SessionLog {
+        let mut s = SessionLog::new(&record("sess_fictional", 0, &events[0]));
+        for (seq, event) in events.iter().enumerate() {
+            s.observe(&record("sess_fictional", seq as u64, event));
+        }
+        s
+    }
+
+    fn refusals(s: &SessionLog) -> Vec<(Refusal, u64)> {
+        let counted = Refusal::ALL.map(|why| (why, s.refused(why)));
+        counted.into_iter().filter(|(_, n)| *n > 0).collect()
+    }
+
+    fn supervisor(server: &str, tool: &str, action: &str) -> Event {
+        deny(
+            AuditSurface::Mcp,
+            "taint_sink_denied",
+            json!({
+                "target": server, "method": tool, "action_sha256": action.repeat(64),
+                "pre_human_verdict": "deny", "policy_rule": "untrusted_sink_deny",
+            }),
+        )
+    }
+
+    fn proxy(server: &str, tool: &str, action: &str, evaluation: Value) -> Event {
+        deny(
+            AuditSurface::Mcp,
+            "mcp_sink_denied",
+            json!({
+                "server": server, "tool": tool, "action_sha256": action.repeat(64),
+                "evaluation_record": evaluation,
+            }),
+        )
+    }
+
+    #[test]
+    fn a_proxy_record_repeats_at_most_one_matching_refusal() {
+        let denied = || supervisor("abc", "tool", "a");
+        let copy = || proxy("abc", "tool", "a", json!("supervisor"));
+        let unavailable = |action| proxy("abc", "tool", action, json!("unavailable"));
+        let boundary = || deny(AuditSurface::Http, "egress_denied", json!({}));
+        let read = || {
+            let details = json!({"source": "demo", "classification": "trusted"});
+            (
+                AuditSurface::Mcp,
+                SOURCE_READ_EVENT,
+                AuditDecision::Info,
+                details,
+            )
+        };
+        let mut untagged = copy();
+        untagged.3 = json!({"server": "abc", "tool": "tool"});
+        let mut elsewhere = copy();
+        elsewhere.0 = AuditSurface::Shell;
+        let mut shell = denied();
+        shell.0 = AuditSurface::Shell;
+
+        // (events, actions refused, of which without an evaluation record)
+        let cases: Vec<(&str, Vec<Event>, u64, u64)> = vec![
+            ("pair", vec![denied(), copy()], 1, 0),
+            ("read between", vec![denied(), read(), copy()], 1, 0),
+            ("decision between", vec![denied(), boundary(), copy()], 2, 0),
+            ("older record", vec![denied(), untagged], 1, 0),
+            (
+                "interleaved",
+                vec![
+                    denied(),
+                    supervisor("abc", "tool", "b"),
+                    proxy("abc", "tool", "b", json!("supervisor")),
+                    copy(),
+                ],
+                2,
+                0,
+            ),
+            ("used once", vec![denied(), copy(), copy()], 2, 0),
+            ("other action", vec![denied(), unavailable("b")], 2, 1),
+            ("same action", vec![denied(), unavailable("a")], 2, 1),
+            (
+                "independent refusal after a real copy",
+                vec![denied(), copy(), read(), unavailable("b")],
+                2,
+                1,
+            ),
+            (
+                "digest differs",
+                vec![denied(), proxy("abc", "tool", "b", json!("supervisor"))],
+                2,
+                0,
+            ),
+            (
+                "tool differs",
+                vec![denied(), proxy("abc", "other", "a", json!("supervisor"))],
+                2,
+                0,
+            ),
+            ("not an MCP copy", vec![denied(), elsewhere], 2, 0),
+            ("not an MCP refusal", vec![shell, copy()], 2, 0),
+            (
+                "no names",
+                vec![
+                    supervisor("", "", "a"),
+                    proxy("", "", "a", json!("supervisor")),
+                ],
+                2,
+                0,
+            ),
+            ("alone", vec![unavailable("a"), unavailable("a")], 2, 2),
+        ];
+        for (name, events, total, unsupervised) in cases {
+            let s = log(&events);
+            assert_eq!(s.decisions_total, total, "{name}");
+            assert_eq!(s.decisions.len() as u64, total, "{name}");
+            assert_eq!(s.refused(Refusal::Unsupervised), unsupervised, "{name}");
+            let sum: u64 = refusals(&s).iter().map(|(_, n)| n).sum();
+            assert_eq!(sum, total, "{name}");
+            let found = s.attention();
+            assert_eq!(found.len() as u64, unsupervised.min(1), "{name}");
+            if let Some(f) = found.first() {
+                assert_eq!(f["code"], "mcp_unsupervised_refused");
+                assert_eq!(f["count"], unsupervised);
+                let text = f["text"].as_str().unwrap();
+                assert!(text.contains("the proxy had no usable evaluation record"));
+            }
+        }
+
+        // A handoff still lists what it always did.
+        let s = log(&[denied(), unavailable("b"), boundary(), copy()]);
+        let listed: Vec<u64> = s.export_decisions.iter().map(|d| d.seq).collect();
+        assert_eq!(listed, [0, 2, 3]);
+        let listed: Vec<u64> = s.decisions.iter().map(|d| d.seq).collect();
+        assert_eq!(listed, [0, 1, 2]);
+    }
+
+    #[test]
+    fn only_evidence_of_a_supervisor_makes_a_proxy_refusal_a_policy_decision() {
+        let of = |details: Value| {
+            let s = log(&[deny(AuditSurface::Mcp, "mcp_sink_denied", details)]);
+            (s.decisions[0].category, refusals(&s)[0].0)
+        };
+        let unexplained = (POLICY, Refusal::Unexplained);
+        let unclassified = (OTHER, Refusal::Unclassified);
+        for (details, expected) in [
+            (json!({"evaluation_record": "supervisor"}), unexplained),
+            (
+                json!({"evaluation_record": "unavailable"}),
+                (MCP_UNSUPERVISED, Refusal::Unsupervised),
+            ),
+            (json!({}), unclassified),
+            (json!({"evaluation_record": null}), unclassified),
+            (json!({"evaluation_record": "fictional"}), unclassified),
+            (json!({"evaluation_record": 1}), unclassified),
+            (
+                json!({"evaluation_record": null, "pre_human_verdict": null, "policy_rule": null}),
+                unclassified,
+            ),
+            (
+                json!({"pre_human_verdict": "deny", "policy_rule": "untrusted_sink_deny"}),
+                (POLICY, Refusal::DenyRule),
+            ),
+        ] {
+            assert_eq!(of(details.clone()), expected, "{details}");
+        }
+    }
+
+    /// One refusal for each cause, in the order of `Refusal::ALL`, then the conflicting records.
+    pub fn one_of_each() -> Vec<(Refusal, Event)> {
+        use AuditSurface::{Http, Mcp, Shell, Supervisor};
+        let sink = |verdict: &str| {
+            deny(
+                Shell,
+                "taint_sink_denied",
+                json!({"pre_human_verdict": verdict}),
+            )
+        };
+        let late = |details| deny(Shell, LATE_APPROVAL_EVENT, details);
+        vec![
+            (Refusal::DenyRule, sink("deny")),
+            (Refusal::PromptRule, sink("prompt")),
+            (
+                Refusal::LateApproval,
+                late(json!({"pre_human_verdict": "prompt"})),
+            ),
+            (
+                Refusal::DenyOrPrompt,
+                deny(Shell, "taint_sink_denied", json!({})),
+            ),
+            (
+                Refusal::Unexplained,
+                proxy("abc", "tool", "a", json!("supervisor")),
+            ),
+            (
+                Refusal::GatesClosed,
+                deny(
+                    Http,
+                    "egress_denied",
+                    json!({"reason": GateClosure::AuditFailed.as_str()}),
+                ),
+            ),
+            (
+                Refusal::HookRecord,
+                deny(Supervisor, "hook_orphan_completion", json!({})),
+            ),
+            (
+                Refusal::Unsupervised,
+                proxy("abc", "tool", "a", json!("unavailable")),
+            ),
+            (Refusal::Boundary, deny(Http, "egress_denied", json!({}))),
+            (
+                Refusal::Unclassified,
+                (Mcp, "fictional_kill", AuditDecision::Kill, json!({})),
+            ),
+            // The policy allowed it, and yet it was refused.
+            (Refusal::Unexplained, sink("allow")),
+            // The category decides before the late approval does.
+            (
+                Refusal::GatesClosed,
+                late(json!({"policy_rule": GATES_CLOSED_RULE, "pre_human_verdict": "deny"})),
+            ),
+            (
+                Refusal::HookRecord,
+                deny(Shell, "hook_unsandboxed_shell", json!({})),
+            ),
+            (
+                Refusal::HookRecord,
+                deny(Supervisor, "hook_call_conflict", json!({})),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_refusal_has_exactly_one_cause() {
+        let all = one_of_each();
+        for (i, why) in Refusal::ALL.into_iter().enumerate() {
+            assert_eq!(why as usize, i);
+            assert_eq!(all[i].0, why);
+        }
+        for (why, event) in &all {
+            assert_eq!(refusals(&log(&[event.clone()])), [(*why, 1)], "{event:?}");
+        }
+        // Denials that refuse no action have no cause.
+        let none = [
+            INVALIDATED_EVENT,
+            INCOMPLETE_EVENT,
+            UNDELIVERED_APPROVAL_EVENT,
+            "mcp_schema_pin_denied",
+        ];
+        let mut events: Vec<Event> = all.iter().map(|(_, event)| event.clone()).collect();
+        events.extend(none.map(|kind| deny(AuditSurface::Supervisor, kind, json!({}))));
+        let s = log(&events);
+        let sum: u64 = refusals(&s).iter().map(|(_, n)| n).sum();
+        assert_eq!(sum, all.len() as u64);
+        assert_eq!(s.decisions_total, sum + none.len() as u64);
+        assert_eq!((s.server_stops, s.undelivered), (1, 1));
+    }
+
+    #[test]
+    fn eviction_changes_no_total() {
+        let approved = (
+            AuditSurface::Shell,
+            "taint_sink_approved_once",
+            AuditDecision::Allow,
+            json!({}),
+        );
+        let mut events = vec![approved];
+        events.extend(one_of_each().into_iter().map(|(_, event)| event));
+        let early = events.len() - 1;
+        for noise in [255, 256, 257, 600] {
+            let mut events = events.clone();
+            events.extend(vec![
+                deny(AuditSurface::Http, "egress_denied", json!({}));
+                noise
+            ]);
+            events.push(deny(
+                AuditSurface::Shell,
+                UNDELIVERED_APPROVAL_EVENT,
+                json!({}),
+            ));
+            let s = log(&events);
+            assert_eq!(s.decisions.len(), MAX_EVENTS);
+            assert_eq!(s.decisions_total, events.len() as u64);
+            let sum: u64 = refusals(&s).iter().map(|(_, n)| n).sum();
+            assert_eq!(sum, (early + noise) as u64);
+            assert_eq!(s.refused(Refusal::Boundary), 1 + noise as u64);
+            assert_eq!(s.refused(Refusal::HookRecord), 3);
+            assert_eq!((s.approved_once, s.undelivered), (1, 1));
+        }
+    }
+
+    #[test]
+    fn the_detail_of_a_finding_is_a_gate_closure_or_null() {
+        let closure = GateClosure::HookConfigChanged.as_str();
+        for (kind, reason, detail, prose) in [
+            (INVALIDATED_EVENT, closure, json!(closure), true),
+            (INVALIDATED_EVENT, INCOMPLETE_REASON, Value::Null, false),
+            (INVALIDATED_EVENT, "fictional", Value::Null, false),
+            (INCOMPLETE_EVENT, INCOMPLETE_REASON, Value::Null, true),
+            (INCOMPLETE_EVENT, "fictional", Value::Null, false),
+        ] {
+            let s = log(&[deny(
+                AuditSurface::Supervisor,
+                kind,
+                json!({"reason": reason}),
+            )]);
+            let found = s.attention();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0]["detail"], detail, "{kind} {reason}");
+            let text = found[0]["text"].as_str().unwrap();
+            assert_eq!(text.contains(reason), prose, "{kind} {reason}");
+        }
+    }
 }
