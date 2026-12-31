@@ -258,9 +258,21 @@ impl DecisionEvent {
 
 /// A refused MCP call in the record of the supervisor. The proxy may log it once more.
 struct McpRefusal {
+    seq: u64,
     server: String,
     tool: String,
     action_sha256: Option<String>,
+}
+
+/// What a refusal in the record of the MCP proxy says about the same call in the record of the
+/// supervisor.
+enum ProxyRow {
+    /// Not a copy, so a refusal of its own.
+    Own,
+    /// The copy of a refusal of the same action digest.
+    Copy,
+    /// It carries no digest. What it may copy is known only once every digest has found its match.
+    Undecided { server: String, tool: String },
 }
 
 /// List a decision. A full list drops its oldest entry that is not a hold.
@@ -290,6 +302,8 @@ pub(super) struct SessionLog {
     /// approval status does not depend on how `decisions` pairs records.
     pub export_decisions: Vec<Rc<DecisionEvent>>,
     mcp_refusals: Vec<McpRefusal>,
+    /// Proxy records without a digest, by server and tool, until `settle` decides on them.
+    undecided: Vec<(String, String, Rc<DecisionEvent>)>,
     /// The last recorded hook verdict of the session, in fixed words.
     pub hook_evidence: &'static str,
     /// The reason of that verdict, only if it is a fixed text that belongs to it. Any other text
@@ -320,6 +334,7 @@ impl SessionLog {
             decisions_total: 0,
             export_decisions: Vec::new(),
             mcp_refusals: Vec::new(),
+            undecided: Vec::new(),
             hook_evidence: "not recorded",
             hook_closure: None,
             unprotected_mcp_starts: 0,
@@ -369,21 +384,20 @@ impl SessionLog {
             Some(reason) => format!(" ({reason})"),
             None => String::new(),
         };
-        // Public as a value of its own, so only a gate closure and never other prose.
-        let closure = self.hook_closure.and_then(GateClosure::known_reason);
         let integrity = self.refused(Refusal::GatesClosed) + self.refused(Refusal::HookRecord);
         let unsupervised = self.refused(Refusal::Unsupervised);
         match self.hook_evidence {
             "invalidated" => add(
                 "hook_evidence_invalidated",
                 1,
-                closure,
+                self.hook_closure,
                 format!("this session's hook evidence was invalidated{because}. Tool calls the vendor did not report are not in this log, so what the agent did beyond the listed events is UNKNOWN."),
             ),
             "incomplete" => add(
                 "hook_evidence_incomplete",
                 1,
-                closure,
+                // Never a gate closure, even if the record names one: only an invalidated session has one.
+                None,
                 format!("this session's hook evidence is incomplete{because}. What happened in the unfinished part is UNKNOWN."),
             ),
             "not recorded" => add(
@@ -415,20 +429,73 @@ impl SessionLog {
         found
     }
 
-    /// Whether the proxy record `r` repeats a refusal that the supervisor already recorded. Each
-    /// refusal explains one repeat, whatever was recorded in between. A proxy that had no
-    /// evaluation record repeats nothing: its refusal stands alone.
-    fn repeats_refusal(&mut self, r: &AuditRecord) -> bool {
-        let text = |key: &str| r.details[key].as_str();
+    /// Compare the proxy record `r` with the refusals that the supervisor already recorded. Each
+    /// refusal explains one copy, whatever was recorded in between. A proxy that had no evaluation
+    /// record repeats nothing: its refusal stands alone.
+    ///
+    /// A digest takes the latest refusal that carries it, which leaves the earlier ones to the
+    /// records without a digest, since those can only copy what was recorded before them.
+    fn proxy_row(&mut self, r: &AuditRecord) -> ProxyRow {
+        let text = |key: &str| r.details[key].as_str().filter(|t| !t.is_empty());
         if r.surface != AuditSurface::Mcp || text("evaluation_record") == Some("unavailable") {
-            return false;
+            return ProxyRow::Own;
         }
-        let pair = self.mcp_refusals.iter().position(|q| {
-            text("server") == Some(q.server.as_str())
-                && text("tool") == Some(q.tool.as_str())
-                && text("action_sha256").is_none_or(|a| q.action_sha256.as_deref() == Some(a))
+        let (Some(server), Some(tool)) = (text("server"), text("tool")) else {
+            return ProxyRow::Own;
+        };
+        let Some(action) = text("action_sha256") else {
+            return ProxyRow::Undecided {
+                server: server.to_string(),
+                tool: tool.to_string(),
+            };
+        };
+        let exact = self.mcp_refusals.iter().rposition(|q| {
+            q.server == server && q.tool == tool && q.action_sha256.as_deref() == Some(action)
         });
-        pair.map(|at| self.mcp_refusals.remove(at)).is_some()
+        match exact.map(|at| self.mcp_refusals.remove(at)) {
+            Some(_) => ProxyRow::Copy,
+            None => ProxyRow::Own,
+        }
+    }
+
+    /// Match the proxy records without a digest, in recorded order, with the refusals that no
+    /// digest has claimed. One that is left over is a refusal of its own and takes its place in the
+    /// list. Call this once, after the last record of the log.
+    fn settle(&mut self) {
+        let mut own = Vec::new();
+        for (server, tool, d) in std::mem::take(&mut self.undecided) {
+            let earlier = self
+                .mcp_refusals
+                .iter()
+                .position(|q| q.server == server && q.tool == tool && q.seq < d.seq);
+            match earlier {
+                Some(at) => {
+                    self.mcp_refusals.remove(at);
+                }
+                None => {
+                    self.count(&d);
+                    own.push(d);
+                }
+            }
+        }
+        if !own.is_empty() {
+            own.append(&mut self.decisions);
+            own.sort_by_key(|d| d.seq);
+            for d in own {
+                keep(&mut self.decisions, d);
+            }
+        }
+    }
+
+    /// Add a decision to the running totals, whether or not the list has room for it.
+    fn count(&mut self, d: &DecisionEvent) {
+        self.decisions_total += 1;
+        if let Some(why) = d.refusal() {
+            self.refusals[why as usize] += 1;
+        }
+        self.server_stops += u64::from(d.category == MCP_SERVER_STOPPED);
+        self.approved_once += u64::from(d.outcome == APPROVED_ONCE);
+        self.undelivered += u64::from(d.outcome == NOT_DELIVERED);
     }
 
     fn observe(&mut self, r: &AuditRecord) {
@@ -446,11 +513,13 @@ impl SessionLog {
         };
         if let Some(verdict) = verdict {
             self.hook_evidence = verdict;
-            self.hook_closure = r.details["reason"].as_str().and_then(|reason| {
-                GateClosure::known_reason(reason)
-                    .or((verdict == "incomplete" && reason == INCOMPLETE_REASON)
-                        .then_some(INCOMPLETE_REASON))
-            });
+            let reason = r.details["reason"].as_str();
+            // A closure on any other verdict is inconsistent, so it is not repeated.
+            self.hook_closure = match verdict {
+                "invalidated" => reason.and_then(GateClosure::known_reason),
+                "incomplete" if reason == Some(INCOMPLETE_REASON) => Some(INCOMPLETE_REASON),
+                _ => None,
+            };
         }
         if r.event_type == "mcp_unsupervised_no_protection" {
             self.unprotected_mcp_starts += 1;
@@ -519,7 +588,11 @@ impl SessionLog {
                 let (target, method) = (target.unwrap_or_default(), method.unwrap_or_default());
                 // The supervisor and the MCP proxy both log one refused MCP call.
                 let proxy = kind == "mcp_sink_denied";
-                let listed = !(proxy && self.repeats_refusal(r));
+                let row = if proxy {
+                    self.proxy_row(r)
+                } else {
+                    ProxyRow::Own
+                };
                 let exported = !(proxy
                     && self.export_decisions.last().is_some_and(|d| {
                         d.event_type == "taint_sink_denied"
@@ -532,6 +605,7 @@ impl SessionLog {
                     let name = |key: &str| text(key).filter(|n| !n.is_empty());
                     if let (Some(server), Some(tool)) = (name("target"), name("method")) {
                         self.mcp_refusals.push(McpRefusal {
+                            seq: r.seq,
                             server,
                             tool,
                             action_sha256: text("action_sha256"),
@@ -563,16 +637,15 @@ impl SessionLog {
                         .collect(),
                     trusted_reads: self.trusted_reads,
                 });
-                if listed {
-                    // Counted before the list can drop anything.
-                    self.decisions_total += 1;
-                    if let Some(why) = d.refusal() {
-                        self.refusals[why as usize] += 1;
+                match row {
+                    ProxyRow::Own => {
+                        self.count(&d);
+                        keep(&mut self.decisions, Rc::clone(&d));
                     }
-                    self.server_stops += u64::from(d.category == MCP_SERVER_STOPPED);
-                    self.approved_once += u64::from(outcome == APPROVED_ONCE);
-                    self.undelivered += u64::from(outcome == NOT_DELIVERED);
-                    keep(&mut self.decisions, Rc::clone(&d));
+                    ProxyRow::Copy => {}
+                    ProxyRow::Undecided { server, tool } => {
+                        self.undecided.push((server, tool, Rc::clone(&d)));
+                    }
                 }
                 if exported {
                     keep(&mut self.export_decisions, d);
@@ -732,12 +805,15 @@ impl AuditLog {
         });
         match chain {
             Err(_) => Self::Broken(path),
-            Ok(report) => Self::Verified {
-                path,
-                records: report.record_count,
-                held,
-                sessions,
-            },
+            Ok(report) => {
+                sessions.iter_mut().for_each(SessionLog::settle);
+                Self::Verified {
+                    path,
+                    records: report.record_count,
+                    held,
+                    sessions,
+                }
+            }
         }
     }
 
@@ -851,6 +927,7 @@ pub(super) mod tests {
             let mut found = sessions.iter_mut();
             found.find(|s| s.id == r.session_id).unwrap().observe(r);
         }
+        sessions.iter_mut().for_each(SessionLog::settle);
         AuditLog::Verified {
             path: PathBuf::new(),
             records: records.len() as u64,
@@ -864,6 +941,7 @@ pub(super) mod tests {
         for (seq, event) in events.iter().enumerate() {
             s.observe(&record("sess_fictional", seq as u64, event));
         }
+        s.settle();
         s
     }
 
@@ -990,6 +1068,133 @@ pub(super) mod tests {
         assert_eq!(listed, [0, 2, 3]);
         let listed: Vec<u64> = s.decisions.iter().map(|d| d.seq).collect();
         assert_eq!(listed, [0, 1, 2]);
+    }
+
+    #[test]
+    fn an_exact_digest_is_matched_before_a_record_without_one() {
+        let a = || supervisor("abc", "tool", "a");
+        let b = || supervisor("abc", "tool", "b");
+        let copy = |action| proxy("abc", "tool", action, json!("supervisor"));
+        let weak = |details| deny(AuditSurface::Mcp, "mcp_sink_denied", details);
+        let tagged =
+            || weak(json!({"server": "abc", "tool": "tool", "evaluation_record": "supervisor"}));
+        let untagged = || weak(json!({"server": "abc", "tool": "tool"}));
+        let unavailable =
+            || weak(json!({"server": "abc", "tool": "tool", "evaluation_record": "unavailable"}));
+        let empty = || proxy("abc", "tool", "", json!("supervisor"));
+        let elsewhere = || weak(json!({"server": "abc", "tool": "other"}));
+
+        // Whatever the weaker copy looks like and wherever it stands, the other refusal explains it.
+        for weaker in [tagged(), untagged(), empty()] {
+            for exact in ["a", "b"] {
+                for copies in [[weaker.clone(), copy(exact)], [copy(exact), weaker.clone()]] {
+                    let s = log(&[vec![a(), b()], copies.to_vec()].concat());
+                    let seqs: Vec<u64> = s.decisions.iter().map(|d| d.seq).collect();
+                    assert_eq!(seqs, [0, 1], "{copies:?}");
+                    assert_eq!(s.decisions_total, 2, "{copies:?}");
+                    assert_eq!(refusals(&s), [(Refusal::DenyRule, 2)], "{copies:?}");
+                    // A handoff lists what it always did.
+                    let seqs: Vec<u64> = s.export_decisions.iter().map(|d| d.seq).collect();
+                    assert_eq!(seqs, [0, 1], "{copies:?}");
+                }
+            }
+        }
+
+        // (events, sequences listed as refusals)
+        let cases: Vec<(&str, Vec<Event>, Vec<u64>)> = vec![
+            ("one refusal", vec![a(), untagged(), copy("a")], vec![0, 1]),
+            (
+                "one refusal, reversed",
+                vec![a(), copy("a"), untagged()],
+                vec![0, 2],
+            ),
+            (
+                "used once",
+                vec![a(), b(), tagged(), untagged(), copy("a")],
+                vec![0, 1, 3],
+            ),
+            (
+                "only an earlier refusal",
+                vec![a(), untagged(), copy("a"), b()],
+                vec![0, 1, 3],
+            ),
+            (
+                "same digest twice",
+                vec![a(), untagged(), a(), copy("a")],
+                vec![0, 2],
+            ),
+            (
+                "other tool",
+                vec![a(), b(), elsewhere(), copy("a")],
+                vec![0, 1, 2],
+            ),
+            (
+                "unavailable before",
+                vec![a(), b(), unavailable(), untagged(), copy("a")],
+                vec![0, 1, 2],
+            ),
+            (
+                "unavailable after",
+                vec![a(), b(), copy("a"), untagged(), unavailable()],
+                vec![0, 1, 4],
+            ),
+            (
+                "unavailable takes no free refusal",
+                vec![a(), b(), unavailable(), copy("a")],
+                vec![0, 1, 2],
+            ),
+        ];
+        for (name, events, expected) in cases {
+            let s = log(&events);
+            let seqs: Vec<u64> = s.decisions.iter().map(|d| d.seq).collect();
+            assert_eq!(seqs, expected, "{name}");
+            assert_eq!(s.decisions_total, expected.len() as u64, "{name}");
+            let sum: u64 = refusals(&s).iter().map(|(_, n)| n).sum();
+            assert_eq!(sum, expected.len() as u64, "{name}");
+            let unsupervised = u64::from(name.starts_with("unavailable"));
+            assert_eq!(s.refused(Refusal::Unsupervised), unsupervised, "{name}");
+        }
+
+        // Another session accounts for nothing.
+        let events = [a(), b(), untagged(), copy("a")];
+        let records: Vec<AuditRecord> = (0..)
+            .zip(["sess_1", "sess_2", "sess_1", "sess_1"])
+            .zip(&events)
+            .map(|((seq, session), event)| record(session, seq, event))
+            .collect();
+        let audit = verified(&records);
+        let totals: Vec<u64> = audit.sessions().iter().map(|s| s.decisions_total).collect();
+        assert_eq!(totals, [2, 1]);
+    }
+
+    #[test]
+    fn a_record_settled_last_keeps_its_place_and_the_bound_of_the_list() {
+        let weak = || {
+            let details = json!({"server": "abc", "tool": "tool"});
+            deny(AuditSurface::Mcp, "mcp_sink_denied", details)
+        };
+        let boundary = || deny(AuditSurface::Http, "egress_denied", json!({}));
+        let held = (
+            AuditSurface::Shell,
+            HELD_EVENT_TYPE,
+            AuditDecision::Prompt,
+            json!({}),
+        );
+        for noise in [253, 254, 255, 600] {
+            let mut events = vec![held.clone(), weak()];
+            events.extend(vec![boundary(); noise]);
+            events.push(weak());
+            let s = log(&events);
+            let last = events.len() as u64 - 1;
+            assert_eq!(s.decisions_total, last + 1);
+            assert_eq!(s.refused(Refusal::Unclassified), 2);
+            assert_eq!(s.refused(Refusal::Boundary), noise as u64);
+            // The hold, then the newest of the others in recorded order.
+            let kept = (last + 1).min(MAX_EVENTS as u64);
+            let expected: Vec<u64> = [0].into_iter().chain(last + 2 - kept..=last).collect();
+            let seqs: Vec<u64> = s.decisions.iter().map(|d| d.seq).collect();
+            assert_eq!(seqs, expected, "{noise}");
+        }
     }
 
     #[test]

@@ -2548,7 +2548,7 @@ mod tests {
 
     use super::super::provenance::tests::{deny, one_of_each, record, verified, Event};
     use crate::audit::{AuditDecision, AuditRecord};
-    use crate::taint::{GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
+    use crate::taint::{GateClosure, GATES_CLOSED_RULE, UNDELIVERED_APPROVAL_EVENT};
 
     const FINAL: &str = "A denial is final; it is not waiting for approval.";
 
@@ -2732,6 +2732,46 @@ mod tests {
             let text = local_text(&review);
             assert!(text.starts_with("2 action(s) were denied or recorded as denials."));
             assert_eq!(totals(text), (2, 2));
+        }
+    }
+
+    #[test]
+    fn only_an_invalidated_verdict_publishes_a_gate_closure() {
+        for closure in [
+            GateClosure::AwaitingSessionStart,
+            GateClosure::SessionStartMissing,
+            GateClosure::AuditFailed,
+            GateClosure::OrphanCompletion,
+            GateClosure::HookConfigChanged,
+            GateClosure::UnsandboxedShell,
+        ] {
+            let reason = closure.as_str();
+            for (kind, code, detail) in [
+                (
+                    "hook_session_invalidated",
+                    "hook_evidence_invalidated",
+                    json!(reason),
+                ),
+                (
+                    "hook_session_incomplete",
+                    "hook_evidence_incomplete",
+                    Value::Null,
+                ),
+            ] {
+                let verdict = deny(AuditSurface::Supervisor, kind, json!({"reason": reason}));
+                let review = review_of(&records(&[verdict]));
+                for found in [
+                    &review["attention"],
+                    &review["audit"]["sessions"][0]["attention"],
+                ] {
+                    assert_eq!(array(found).len(), 1, "{kind} {reason}");
+                    assert_eq!(found[0]["code"], code);
+                    // Present, and null for an incomplete verdict.
+                    assert_eq!(found[0].get("detail"), Some(&detail), "{kind} {reason}");
+                    let text = found[0]["text"].as_str().unwrap();
+                    assert_eq!(text.contains(reason), !detail.is_null(), "{kind} {reason}");
+                }
+            }
         }
     }
 
