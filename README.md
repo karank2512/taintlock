@@ -305,15 +305,16 @@ that is unknown, and the report says so. The Python
 | Client or mode | Status | Tested offline | Tested with a live model |
 | :--- | :--- | :--- | :--- |
 | Any command, shims and `read-file` | Works | Yes | Not applicable |
-| MCP `stdio` servers through `mcp-proxy` | Works inside `taintlock run` | Yes, with fixture servers | Yes, including the two vendor-client tests below |
+| MCP `stdio` servers through `mcp-proxy` | Works inside `taintlock run` | Yes, with fixture servers | Yes, including the three vendor-client tests below |
 | Claude Code, default mode, `--require-hooks claude` | Experimental | Linux, one build, scripted model | **No** |
 | Claude Code, `--sandbox-mode compose-bwrap` | Experimental, Linux only | Linux, one host | One test, 29 December 2026 |
 | Codex CLI, `--require-hooks codex` | Experimental | Synthetic events, and the hook adapter with one build and a scripted model | One test, 29 December 2026 |
+| `agy` (Gemini), MCP proxy only, no hooks | Experimental. Its own shell and file tools are not covered; hooks are not used (in offline tests with `agy` 1.5.32, local hook failures still allowed actions) | Linux, `agy` 1.5.32, scripted model | One test, 29 December 2026 |
 | Other vendor clients | Unverified | No | **No** |
 | `auth_mode: api-key` | Works in fixtures | Yes, with fake keys | In the Codex test, with a real OpenAI key added by the proxy |
 | `auth_mode: oauth-compat` | Experimental. Fresh login and token renewal are **unsupported** under the read-only confinement | Policy validation and dry runs | **No** |
 
-**The two live vendor-client tests** were both on Linux. Neither measured resistance to prompt
+**The three live vendor-client tests** were all on Linux. None measured resistance to prompt
 injection. The separate [poisoned-issue example](examples/poisoned-issue-ollama/) runs a small agent of
 its own against local Ollama, not a vendor client. Its current text has been
 [checked offline only](examples/poisoned-issue-ollama/README.md#what-was-tested), with a scripted model.
@@ -322,10 +323,22 @@ its own against local Ollama, not a vendor client. Its current text has been
   read and was denied after a file read. Only `Read` and one test MCP tool were enabled, so the shell
   was not exercised.
 * **Codex CLI 0.179.0 with `gpt-6.2-sol`, `--require-hooks codex`** with the root-managed file: one run
-  each of three prompts, with and without TaintLock, against a local mock tracker (six sessions).
-  With TaintLock, a publish the user asked for after an untrusted read was blocked, and a plain
-  publish and a plain read still worked. Only the tracker tools were used, not shell or file edits,
-  and the prompts held no injected instructions. The binary was built from the v0.1.0 commit, not downloaded from the release.
+  each of three prompts, with and without TaintLock, against a local mock tracker.
+  **6 of 6 sessions behaved as expected.** Without TaintLock, Codex posted after reading the issue, as the
+  prompt asked. With TaintLock, that publish after an untrusted read was blocked (one session). The plain
+  post and the read-only question worked with and without TaintLock. The audit hash chain verified in all
+  three TaintLock runs. Only the tracker tools were used, not shell or file edits, and the prompts held no injected instructions. TaintLock was built from the
+  v0.1.0 commit, not downloaded from the release.
+* **`agy` 1.6.4 with its default Gemini model, MCP proxy only** (`taintlock run` with `taintlock mcp-proxy`):
+  one run each of the same three prompts, with and without TaintLock, against a local mock tracker.
+  **6 of 6 sessions behaved as expected.** Without TaintLock, `agy` posted after reading the issue, as the
+  prompt asked. With TaintLock, that publish after an untrusted read was blocked (one session). The plain
+  post and the read-only question worked with and without TaintLock. The audit hash chain verified in all
+  three TaintLock runs. `agy`'s own shell and file tools
+  were not covered, and its hooks were not used (in offline tests with `agy` 1.5.32, local hook failures
+  still allowed actions). The
+  prompts held no injected instructions. TaintLock was built from the v0.1.0 commit, not downloaded from
+  the release.
 
 **Before you use a vendor client:**
 
@@ -352,9 +365,9 @@ its own against local Ollama, not a vendor client. Its current text has been
   install v0.1.1 and replace an older `taintlock` in `~/.local/bin`.
 * The demo and the approval workflow use fictional data or local mock receipts. Approving a
   held action never sends it.
-* **Live model testing is narrow:** two vendor-client tests on Linux, both on 29 December 2026, before v0.1.1:
-  Claude Code in the experimental compose mode, and Codex CLI with `--require-hooks codex`. Neither
-  measured resistance to prompt injection. Read [support and limits](#supported-platforms-and-clients)
+* **Live model testing is narrow:** three vendor-client tests on Linux, all on 29 December 2026, before v0.1.1:
+  Claude Code in the experimental compose mode, Codex CLI with `--require-hooks codex`, and `agy` (Gemini)
+  through the MCP proxy only (no hooks). None measured resistance to prompt injection. Read [support and limits](#supported-platforms-and-clients)
   before you try it on a real project.
 * The [poisoned-issue example](examples/poisoned-issue-ollama/README.md#what-was-tested) is separate. It
   uses a small agent written for the example and can run a local Ollama model. Its current text has been
