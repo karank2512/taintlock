@@ -519,6 +519,16 @@ def markdown_links(text):
             for target in (*markdown_links(label), link)]
 
 
+def linked_images(text):
+    """An (image, destination) pair for every link whose whole label is one image with alt text."""
+    pairs = []
+    for image, label, link in builder.MARKDOWN_LINK.findall(text):
+        inner = builder.MARKDOWN_LINK.fullmatch(label)
+        if not image and inner and inner[1] == "!" and inner[2].strip():
+            pairs.append((inner[3], link))
+    return pairs
+
+
 class BundledReadme(unittest.TestCase):
     def check_repository_link(self, link):
         """Whether the link shows a file or directory of this repository. If it does, it has to
@@ -556,6 +566,28 @@ class BundledReadme(unittest.TestCase):
         assets = f"{COMMIT}/docs/assets/taintlock-launch-demo"
         self.assertEqual(links.count(f"{prefix}raw/{assets}-poster.png"), 1)
         self.assertEqual(links.count(f"{prefix}blob/{assets}.mp4"), 2)
+        # The counts alone would also fit a poster that is not a link, or swapped targets.
+        launch = (f"{prefix}raw/{assets}-poster.png", f"{prefix}blob/{assets}.mp4")
+        self.assertEqual(linked_images(text).count(launch), 1)
+
+    def test_only_an_image_inside_a_link_counts_as_a_linked_image(self):
+        assets = f"{COMMIT}/docs/assets/taintlock-launch-demo"
+        poster = f"{builder.REPOSITORY_URL}/raw/{assets}-poster.png"
+        video = f"{builder.REPOSITORY_URL}/blob/{assets}.mp4"
+        for text, count in (
+            (f"[![any alt]({poster})]({video})", 1),
+            (f"[![other words]({poster})]({video})\n\n*Watch the [video]({video}).*", 1),
+            (f"![alt]({poster}) [Watch]({video})", 0),
+            (f"[![alt]({video})]({poster})", 0),
+            (f"[[alt]({poster})]({video})", 0),
+            (f"![![alt]({poster})]({video})", 0),
+            (f"[![ ]({poster})]({video})", 0),
+            (f"[Watch ![alt]({poster})]({video})", 0),
+        ):
+            with self.subTest(text):
+                # Every case has both targets, so only the structure can tell them apart.
+                self.assertLessEqual({poster, video}, set(markdown_links(text)))
+                self.assertEqual(linked_images(text).count((poster, video)), count)
 
     def test_a_link_pinned_to_another_commit_is_caught(self):
         base, wrong = builder.REPOSITORY_URL, "f" * 40
