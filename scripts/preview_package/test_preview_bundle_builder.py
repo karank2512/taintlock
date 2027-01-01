@@ -513,12 +513,83 @@ class Installers(unittest.TestCase):
                     shutil.rmtree(self.home / ".local")
 
 
+def markdown_links(text):
+    """Every link target in the text, including those of images and links inside a label."""
+    return [target for _image, label, link in builder.MARKDOWN_LINK.findall(text)
+            for target in (*markdown_links(label), link)]
+
+
+def linked_images(text):
+    """An (image, destination) pair for every link whose whole label is one image with alt text."""
+    pairs = []
+    for image, label, link in builder.MARKDOWN_LINK.findall(text):
+        inner = builder.MARKDOWN_LINK.fullmatch(label)
+        if not image and inner and inner[1] == "!" and inner[2].strip():
+            pairs.append((inner[3], link))
+    return pairs
+
+
+# The launch poster and its caption sit between these two paragraphs of the README.
+BEFORE_LAUNCH = "At an interactive prompt, you can still allow a write or clear the session's mark."
+AFTER_LAUNCH = "**An agent reads a poisoned issue."
+# A whole HTML comment or fenced code block, whichever starts first. A comment that starts inside
+# a line has to end there too, because a fence below that line would still open.
+CLOSED_BLOCK = re.compile(
+    r"^ {0,3}<!--.*?-->|<!--[^\n]*?-->|^ {0,3}(?P<fence>(?P<mark>[`~])(?P=mark){2,})(?!(?P=mark))[^`\n]*\n"
+    r"(?:.*?\n)?? {0,3}(?P=fence)(?P=mark)*[ \t]*$", re.MULTILINE | re.DOTALL)
+# An escaped character, a code span, or backticks that open no span.
+NOT_MARKUP = re.compile(r"\\.|(`+)(?!`).*?(?<!`)\1(?!`)|`+")
+
+
 class BundledReadme(unittest.TestCase):
+    def check_repository_link(self, link):
+        """Whether the link shows a file or directory of this repository. If it does, it has to
+        be pinned to COMMIT and exist. Links to other sites are not checked."""
+        prefix = f"{builder.REPOSITORY_URL}/"
+        if not link.startswith(prefix):
+            return False
+        view, _, rest = link.removeprefix(prefix).partition("/")
+        if view not in ("blob", "tree", "raw"):
+            return False
+        self.assertTrue(rest.startswith(f"{COMMIT}/"), f"not pinned to {COMMIT}: {link}")
+        path = REPO / rest.removeprefix(f"{COMMIT}/").partition("#")[0]
+        self.assertEqual(path.is_dir(), view == "tree")
+        self.assertTrue(path.exists())
+        return True
+
+    def check_launch_video_block(self, text, poster_url, video_url):
+        """The reader sees the poster, linked to the video, and a caption that links there too.
+        Accepts only the plain layout the README uses, so it needs no Markdown parser."""
+        head, *rest = text.split(f"\n\n{BEFORE_LAUNCH}\n\n")
+        self.assertEqual(len(rest), 1, "introduction not found once")
+        self.assertNotRegex(CLOSED_BLOCK.sub("", head), r"(?m)<!--|^ {0,3}(?:```|~~~)",
+                            "open comment or fence above the launch slot")
+        slot, *rest = rest[0].split(f"\n\n{AFTER_LAUNCH}")
+        self.assertEqual(len(rest), 1, "end of the launch slot not found once")
+        lines = slot.split("\n\n")
+        self.assertEqual((len(lines), slot.count("\n")), (2, 2), "not two one-line paragraphs")
+        poster, caption = lines
+        for line in lines:
+            self.assertNotRegex(line, r"<[A-Za-z/!?]|-->", "HTML in the launch slot")
+
+        outer = builder.MARKDOWN_LINK.fullmatch(poster)
+        self.assertTrue(outer and poster.startswith("[![") and "\\" not in poster,
+                        "poster line is not one plain link")
+        inner = builder.MARKDOWN_LINK.fullmatch(outer[2])
+        self.assertTrue(inner and inner[1] == "!" and inner[2].strip(),
+                        "poster link does not show one image with alt text")
+        self.assertEqual((inner[3], outer[3]), (poster_url, video_url), "wrong poster targets")
+
+        self.assertRegex(caption, r"^\*.+\*$", "caption is not one line of emphasis")
+        shown = builder.MARKDOWN_LINK.findall(NOT_MARKUP.sub("x", caption))
+        self.assertTrue(any(not image and label.strip() and "[" not in label and link == video_url
+                            for image, label, link in shown), "no visible video link in caption")
+
     def test_every_link_resolves_from_an_installed_bundle(self):
         _name, members, _tarball = assemble(LINUX)
         text = members["README.md"][1].decode()
         prefix = f"{builder.REPOSITORY_URL}/"
-        links = [link for _image, _label, link in builder.MARKDOWN_LINK.findall(text)]
+        links = markdown_links(text)
         # Nothing that looks like a link may escape the pattern above.
         self.assertEqual(len(links), len(re.findall(r"\]\(", text)))
         pinned = 0
@@ -529,13 +600,127 @@ class BundledReadme(unittest.TestCase):
                 if not link.startswith("https://"):
                     self.assertIn(link, members)
                     continue
-                view, _, rest = link.removeprefix(prefix).partition("/")
-                if view in ("blob", "tree", "raw") and rest.startswith(f"{COMMIT}/"):
-                    pinned += 1
-                    path = REPO / rest.removeprefix(f"{COMMIT}/").partition("#")[0]
-                    self.assertEqual(path.is_dir(), view == "tree")
-                    self.assertTrue(path.exists())
+                pinned += self.check_repository_link(link)
         self.assertGreater(pinned, 10)
+        # The poster is shown once. It links to the video, and so does the caption below it.
+        assets = f"{COMMIT}/docs/assets/taintlock-launch-demo"
+        self.assertEqual(links.count(f"{prefix}raw/{assets}-poster.png"), 1)
+        self.assertEqual(links.count(f"{prefix}blob/{assets}.mp4"), 2)
+        # The counts alone would also fit a poster that is not a link, or swapped targets.
+        launch = (f"{prefix}raw/{assets}-poster.png", f"{prefix}blob/{assets}.mp4")
+        self.assertEqual(linked_images(text).count(launch), 1)
+        # None of the above notices a poster or caption that is commented out or shown as code.
+        self.check_launch_video_block(text, *launch)
+
+    def test_the_launch_poster_and_caption_have_to_be_visible(self):
+        files = [f"docs/assets/taintlock-launch-demo{end}" for end in ("-poster.png", ".mp4")]
+        pinned = [f"{builder.REPOSITORY_URL}/{view}/{COMMIT}/{path}"
+                  for view, path in zip(("raw", "blob"), files)]
+
+        def page(poster, caption, above="Text."):
+            return (f"# Title\n\n{above}\n\n{BEFORE_LAUNCH}\n\n{poster}\n\n{caption}\n\n"
+                    f"{AFTER_LAUNCH} More.**\n")
+
+        # Damage in README.md goes through the builder. Damage in its output does not.
+        for style, (image, video), finish in (
+            ("source", files, lambda text: builder.bundled_readme(text, COMMIT)),
+            ("assembled", pinned, str),
+        ):
+            poster = f"[![any alt]({image})]({video})"
+            link = f"[video]({video})"
+            caption = f"*Watch the {link}: a local model (`qwen2.5:3b`).*"
+            for label, text in {
+                "plain": page(poster, caption),
+                "other alt text": page(poster.replace("any alt", "Other words, 2"), caption),
+                "code in the link text": page(poster, caption.replace("[video]", "[`video`]")),
+                "closed comment above": page(poster, caption, "<!-- a\n\n``` -->"),
+                "closed fences above": page(poster, caption, "```sh\n<!--\n```\n\n~~~\n```\n~~~"),
+            }.items():
+                with self.subTest(label, style=style):
+                    self.check_launch_video_block(finish(text), *pinned)
+
+            above, layout = "above the launch slot", "not two one-line paragraphs"
+            html, plain, hidden = "HTML in", "not one plain link", "no visible video link"
+            for label, reason, text in (
+                ("tilde fence", layout, page(f"~~~markdown\n{poster}\n~~~", caption)),
+                ("spaced tilde fence", layout, page(f"~~~\n\n{poster}\n\n~~~", caption)),
+                ("backtick fence", layout, page(f"```md\n{poster}\n```", caption)),
+                ("comment lines", layout, page(f"<!--\n{poster}\n-->", caption)),
+                ("inline comment", html, page(f"<!-- {poster} -->", caption)),
+                ("comment in alt text", html, page(poster.replace("any", "<!--"), caption)),
+                ("open comment above", above, page(poster, caption, "<!--")),
+                ("open tilde fence above", above, page(poster, caption, "~~~markdown")),
+                ("open backtick fence above", above, page(poster, caption, "```md")),
+                ("fence opens in an inline comment", above,
+                 page(poster, caption, "Text <!--\n```\n-->")),
+                ("fence closed too short", above, page(poster, caption, "````\na\n```")),
+                ("fence closed by the other mark", above, page(poster, caption, "~~~\na\n```")),
+                ("indented", plain, page(f"    {poster}", caption)),
+                ("code span", plain, page(f"`{poster}`", caption)),
+                ("escaped", plain, page(f"\\{poster}", caption)),
+                ("escaped alt end", plain, page(poster.replace("any alt", "alt\\"), caption)),
+                ("detached", plain, page(f"![alt]({image}) [Watch]({video})", caption)),
+                ("swapped", "wrong poster targets",
+                 page(f"[![any alt]({video})]({image})", caption)),
+                ("blank alt text", "alt text", page(poster.replace("any alt", " "), caption)),
+                ("no caption", layout, page(poster, caption).replace(f"{caption}\n\n", "")),
+                ("caption comment lines", layout, page(poster, f"<!--\n{caption}\n-->")),
+                ("caption inline comment", html, page(poster, f"<!-- {caption} -->")),
+                ("caption link comment", html,
+                 page(poster, caption.replace(link, f"<!-- {link} -->"))),
+                ("caption indented", "emphasis", page(poster, f"    {caption}")),
+                ("caption link code", hidden, page(poster, caption.replace(link, f"`{link}`"))),
+                ("caption link double code", hidden,
+                 page(poster, caption.replace(link, f"`` {link} ` ``"))),
+                ("caption link escaped", hidden, page(poster, caption.replace(link, f"\\{link}"))),
+                ("caption link image", hidden, page(poster, caption.replace(link, f"!{link}"))),
+            ):
+                with self.subTest(label, style=style):
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        self.check_launch_video_block(finish(text), *pinned)
+
+    def test_only_an_image_inside_a_link_counts_as_a_linked_image(self):
+        assets = f"{COMMIT}/docs/assets/taintlock-launch-demo"
+        poster = f"{builder.REPOSITORY_URL}/raw/{assets}-poster.png"
+        video = f"{builder.REPOSITORY_URL}/blob/{assets}.mp4"
+        for text, count in (
+            (f"[![any alt]({poster})]({video})", 1),
+            (f"[![other words]({poster})]({video})\n\n*Watch the [video]({video}).*", 1),
+            (f"![alt]({poster}) [Watch]({video})", 0),
+            (f"[![alt]({video})]({poster})", 0),
+            (f"[[alt]({poster})]({video})", 0),
+            (f"![![alt]({poster})]({video})", 0),
+            (f"[![ ]({poster})]({video})", 0),
+            (f"[Watch ![alt]({poster})]({video})", 0),
+        ):
+            with self.subTest(text):
+                # Every case has both targets, so only the structure can tell them apart.
+                self.assertLessEqual({poster, video}, set(markdown_links(text)))
+                self.assertEqual(linked_images(text).count((poster, video)), count)
+
+    def test_a_link_pinned_to_another_commit_is_caught(self):
+        base, wrong = builder.REPOSITORY_URL, "f" * 40
+        poster, video = (f"docs/assets/taintlock-launch-demo{end}" for end in ("-poster.png", ".mp4"))
+        nested = builder.bundled_readme(f"[![g]({poster})]({video})", COMMIT)
+        for text, view, count in (
+            (nested, "raw", 2),
+            (nested, "blob", 2),
+            (f"![g]({base}/raw/{COMMIT}/{poster})", "raw", 1),
+            (f"[a]({base}/blob/{COMMIT}/docs/WORKFLOW.md#9-x)", "blob", 1),
+            (f"[a]({base}/tree/{COMMIT}/docs/)", "tree", 1),
+        ):
+            with self.subTest(text, view=view):
+                links = markdown_links(text)
+                self.assertEqual([self.check_repository_link(link) for link in links], [True] * count)
+                changed = markdown_links(text.replace(f"/{view}/{COMMIT}/", f"/{view}/{wrong}/"))
+                [bad] = set(changed) - set(links)
+                self.assertIn(f"/{view}/{wrong}/", bad)
+                with self.assertRaisesRegex(AssertionError, "not pinned to"):
+                    self.check_repository_link(bad)
+        for link in ("https://example.test/y", f"https://example.test/a/b/raw/{wrong}/{poster}",
+                     f"{base}-other/blob/{wrong}/docs/WORKFLOW.md"):
+            with self.subTest(link):
+                self.assertFalse(self.check_repository_link(link))
 
     def test_only_links_that_leave_the_bundle_change(self):
         base = builder.REPOSITORY_URL
@@ -545,6 +730,8 @@ class BundledReadme(unittest.TestCase):
             ("[a](docs/WORKFLOW.md#9-x)", f"[a]({base}/blob/{COMMIT}/docs/WORKFLOW.md#9-x)"),
             ("[`d/`](docs/)", f"[`d/`]({base}/tree/{COMMIT}/docs/)"),
             ("![g](docs/assets/demo.gif)", f"![g]({base}/raw/{COMMIT}/docs/assets/demo.gif)"),
+            ("[![g](docs/assets/demo.gif)](docs/WORKFLOW.md)",
+             f"[![g]({base}/raw/{COMMIT}/docs/assets/demo.gif)]({base}/blob/{COMMIT}/docs/WORKFLOW.md)"),
         ):
             with self.subTest(text):
                 self.assertEqual(builder.bundled_readme(text, COMMIT), expected or text)
