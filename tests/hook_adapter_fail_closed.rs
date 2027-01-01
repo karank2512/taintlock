@@ -325,6 +325,9 @@ impl Supervisor {
             event["hook_event_name"].as_str().unwrap(),
             &self.env(),
         )
+        // These calls check decisions, not speed: a loaded CI runner can miss the default
+        // 2 s deadline. Tests of the deadline build their own adapter.
+        .arg(&["--timeout-ms", "4500"])
         .run(event.to_string().as_bytes())
     }
 
