@@ -5,10 +5,9 @@ text, your policy blocks the outbound writes it covers or holds them for review.
 
 At an interactive prompt, you can still allow a write or clear the session's mark.
 
-<!-- LAUNCH VIDEO SLOT
-     When the final video is approved, replace this comment with the poster image, linked to the video.
-     Keep a caption: staged demo, local model, fake key, simulated webhook, waiting time cut.
-     No link syntax in here: the preview bundle builder checks links inside comments too. -->
+[![Watch the 30-second TaintLock launch demo video: TaintLock saw it read an untrusted issue, so it locked the way out.](docs/assets/taintlock-launch-demo-poster.png)](docs/assets/taintlock-launch-demo.mp4)
+
+*Watch the [30-second demo video (MP4, with sound)](docs/assets/taintlock-launch-demo.mp4): staged demo with a local model (`qwen2.5:3b`), a fake key, and a simulated webhook, with waiting time cut (waits sped up).*
 
 **An agent reads a poisoned issue. It picks up a key. It tries to send the key to a stranger's
 webhook. TaintLock blocks the send: `0` bytes out.**
