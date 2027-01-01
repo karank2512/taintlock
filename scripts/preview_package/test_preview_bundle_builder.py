@@ -513,12 +513,18 @@ class Installers(unittest.TestCase):
                     shutil.rmtree(self.home / ".local")
 
 
+def markdown_links(text):
+    """Every link target in the text, including those of images and links inside a label."""
+    return [target for _image, label, link in builder.MARKDOWN_LINK.findall(text)
+            for target in (*markdown_links(label), link)]
+
+
 class BundledReadme(unittest.TestCase):
     def test_every_link_resolves_from_an_installed_bundle(self):
         _name, members, _tarball = assemble(LINUX)
         text = members["README.md"][1].decode()
         prefix = f"{builder.REPOSITORY_URL}/"
-        links = [link for _image, _label, link in builder.MARKDOWN_LINK.findall(text)]
+        links = markdown_links(text)
         # Nothing that looks like a link may escape the pattern above.
         self.assertEqual(len(links), len(re.findall(r"\]\(", text)))
         pinned = 0
@@ -545,6 +551,8 @@ class BundledReadme(unittest.TestCase):
             ("[a](docs/WORKFLOW.md#9-x)", f"[a]({base}/blob/{COMMIT}/docs/WORKFLOW.md#9-x)"),
             ("[`d/`](docs/)", f"[`d/`]({base}/tree/{COMMIT}/docs/)"),
             ("![g](docs/assets/demo.gif)", f"![g]({base}/raw/{COMMIT}/docs/assets/demo.gif)"),
+            ("[![g](docs/assets/demo.gif)](docs/WORKFLOW.md)",
+             f"[![g]({base}/raw/{COMMIT}/docs/assets/demo.gif)]({base}/blob/{COMMIT}/docs/WORKFLOW.md)"),
         ):
             with self.subTest(text):
                 self.assertEqual(builder.bundled_readme(text, COMMIT), expected or text)
