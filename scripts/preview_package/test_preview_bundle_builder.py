@@ -520,6 +520,21 @@ def markdown_links(text):
 
 
 class BundledReadme(unittest.TestCase):
+    def check_repository_link(self, link):
+        """Whether the link shows a file or directory of this repository. If it does, it has to
+        be pinned to COMMIT and exist. Links to other sites are not checked."""
+        prefix = f"{builder.REPOSITORY_URL}/"
+        if not link.startswith(prefix):
+            return False
+        view, _, rest = link.removeprefix(prefix).partition("/")
+        if view not in ("blob", "tree", "raw"):
+            return False
+        self.assertTrue(rest.startswith(f"{COMMIT}/"), f"not pinned to {COMMIT}: {link}")
+        path = REPO / rest.removeprefix(f"{COMMIT}/").partition("#")[0]
+        self.assertEqual(path.is_dir(), view == "tree")
+        self.assertTrue(path.exists())
+        return True
+
     def test_every_link_resolves_from_an_installed_bundle(self):
         _name, members, _tarball = assemble(LINUX)
         text = members["README.md"][1].decode()
@@ -535,13 +550,36 @@ class BundledReadme(unittest.TestCase):
                 if not link.startswith("https://"):
                     self.assertIn(link, members)
                     continue
-                view, _, rest = link.removeprefix(prefix).partition("/")
-                if view in ("blob", "tree", "raw") and rest.startswith(f"{COMMIT}/"):
-                    pinned += 1
-                    path = REPO / rest.removeprefix(f"{COMMIT}/").partition("#")[0]
-                    self.assertEqual(path.is_dir(), view == "tree")
-                    self.assertTrue(path.exists())
+                pinned += self.check_repository_link(link)
         self.assertGreater(pinned, 10)
+        # The poster is shown once. It links to the video, and so does the caption below it.
+        assets = f"{COMMIT}/docs/assets/taintlock-launch-demo"
+        self.assertEqual(links.count(f"{prefix}raw/{assets}-poster.png"), 1)
+        self.assertEqual(links.count(f"{prefix}blob/{assets}.mp4"), 2)
+
+    def test_a_link_pinned_to_another_commit_is_caught(self):
+        base, wrong = builder.REPOSITORY_URL, "f" * 40
+        poster, video = (f"docs/assets/taintlock-launch-demo{end}" for end in ("-poster.png", ".mp4"))
+        nested = builder.bundled_readme(f"[![g]({poster})]({video})", COMMIT)
+        for text, view, count in (
+            (nested, "raw", 2),
+            (nested, "blob", 2),
+            (f"![g]({base}/raw/{COMMIT}/{poster})", "raw", 1),
+            (f"[a]({base}/blob/{COMMIT}/docs/WORKFLOW.md#9-x)", "blob", 1),
+            (f"[a]({base}/tree/{COMMIT}/docs/)", "tree", 1),
+        ):
+            with self.subTest(text, view=view):
+                links = markdown_links(text)
+                self.assertEqual([self.check_repository_link(link) for link in links], [True] * count)
+                changed = markdown_links(text.replace(f"/{view}/{COMMIT}/", f"/{view}/{wrong}/"))
+                [bad] = set(changed) - set(links)
+                self.assertIn(f"/{view}/{wrong}/", bad)
+                with self.assertRaisesRegex(AssertionError, "not pinned to"):
+                    self.check_repository_link(bad)
+        for link in ("https://example.test/y", f"https://example.test/a/b/raw/{wrong}/{poster}",
+                     f"{base}-other/blob/{wrong}/docs/WORKFLOW.md"):
+            with self.subTest(link):
+                self.assertFalse(self.check_repository_link(link))
 
     def test_only_links_that_leave_the_bundle_change(self):
         base = builder.REPOSITORY_URL
