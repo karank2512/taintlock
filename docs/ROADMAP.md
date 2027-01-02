@@ -5,7 +5,8 @@ There are no dates here. An item moves up only when there is evidence for it. Ta
 [v0.1.0](https://github.com/karank2512/taintlock/releases/tag/v0.1.0), is an unsigned, experimental
 prerelease for Linux x86_64 and macOS arm64, published on 29 December 2026. The latest,
 [v0.1.1](https://github.com/karank2512/taintlock/releases/tag/v0.1.1), was published on 31 December
-2026 and fixes unguarded writes in `mcp-proxy`: see the [changelog](../CHANGELOG.md).
+2026 and fixes unguarded writes in `mcp-proxy`. The source is at `0.1.2`, which hardens how `mcp-proxy`
+handles server messages: see the [changelog](../CHANGELOG.md).
 
 ## Works locally today
 
