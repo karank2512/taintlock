@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use crate::audit::{free_texts, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
 use crate::config::{Config, McpServerConfig, TaintSinkClass};
 use crate::error::{Result, TaintLockError};
 use crate::ipc::{IpcClient, IpcResponse};
@@ -25,13 +25,14 @@ use crate::mcp_preview::mcp_payload_sha256;
 use crate::provenance::{
     classify_resource_read, classify_tool_read, new_ref, Classification, McpRead, SOURCE_READ_EVENT,
 };
-use crate::scrubber::ScrubRuleSet;
+use crate::scrubber::{redact_spans, ScrubRuleSet};
 use crate::taint::{SinkAction, SinkKind};
 use wire::{id_key, BoundedLines, Line, ParseError, ServerMessage, ShapeError};
 
 pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
 pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
 pub const MCP_SECURITY_ERROR_PIN_DENIED: i64 = -32003;
+pub const MCP_SECURITY_ERROR_RESPONSE_WITHHELD: i64 = -32004;
 
 const INTERNAL_VERIFY_ID_PREFIX: &str = "__taintlock_verify_";
 const MAX_JSONRPC_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -151,6 +152,89 @@ pub struct McpProxyOptions {
     pub allow_unsupervised_no_protection: bool,
 }
 
+/// Who looks for secrets in what the server sends.
+enum ScrubPlan {
+    /// There are no secrets to look for.
+    Off,
+    Local(Arc<ScrubRuleSet>),
+    /// The supervisor, which keeps the secrets out of this confined process.
+    Supervisor {
+        client: IpcClient,
+        overlap: usize,
+    },
+    Both {
+        rules: Arc<ScrubRuleSet>,
+        client: IpcClient,
+        overlap: usize,
+    },
+}
+
+impl ScrubPlan {
+    /// Ask once, at the start. A supervisor that cannot say whether it has secrets ends the session.
+    async fn resolve(options: &McpProxyOptions) -> Result<Self> {
+        let rules = options.scrubber.clone().filter(|rules| !rules.is_empty());
+        let supervised = match &options.ipc_client {
+            Some(client) => Some((client.clone(), client.scrub_info().await?)),
+            None => None,
+        };
+        Ok(
+            match (rules, supervised.filter(|(_, overlap)| *overlap > 0)) {
+                (None, None) => Self::Off,
+                (Some(rules), None) => Self::Local(rules),
+                (None, Some((client, overlap))) => Self::Supervisor { client, overlap },
+                (Some(rules), Some((client, overlap))) => Self::Both {
+                    rules,
+                    client,
+                    overlap,
+                },
+            },
+        )
+    }
+
+    /// `text` without its secrets, and their names.
+    async fn clean(&self, text: &str) -> Result<(String, Vec<String>)> {
+        let (rules, asked) = match self {
+            Self::Off => return Ok((text.to_string(), Vec::new())),
+            Self::Local(rules) => (Some(rules), None),
+            Self::Supervisor { client, overlap } => (None, Some((client, *overlap))),
+            Self::Both {
+                rules,
+                client,
+                overlap,
+            } => (Some(rules), Some((client, *overlap))),
+        };
+        let mut spans = rules.map_or_else(Vec::new, |rules| rules.find_spans(text.as_bytes()));
+        if let Some((client, overlap)) = asked {
+            spans.extend(client.scrub_text(text, overlap).await?);
+        }
+        redact_spans(text, spans)
+            .ok_or_else(|| TaintLockError::Ipc("the scrub answer does not fit the text".into()))
+    }
+
+    /// `clean` for a text that is shown or recorded in any case. Without an answer about it, all of
+    /// it is left out.
+    async fn clean_or_withhold(&self, text: &str) -> String {
+        match self.clean(text).await {
+            Ok((text, _)) => text,
+            Err(_) => "[WITHHELD]".to_string(),
+        }
+    }
+}
+
+/// The options of a running proxy and its way of scrubbing.
+struct Session {
+    options: McpProxyOptions,
+    scrub: ScrubPlan,
+}
+
+impl std::ops::Deref for Session {
+    type Target = McpProxyOptions;
+
+    fn deref(&self) -> &McpProxyOptions {
+        &self.options
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PendingCall {
     ToolsList { raw_id: Value },
@@ -235,6 +319,10 @@ impl McpProxy {
             Lockfile::new()
         };
 
+        let options = Session {
+            scrub: ScrubPlan::resolve(&options).await?,
+            options,
+        };
         if options.ipc_client.is_none() && options.allow_unsupervised_no_protection {
             eprintln!(
                 "taintlock warning: mcp-proxy for '{}' started with --allow-unsupervised-no-protection without a supervisor; external_write and exec tools are NOT gated or protected. Start your client under `taintlock run` for protection.",
@@ -250,7 +338,7 @@ impl McpProxy {
                     "flag": "--allow-unsupervised-no-protection",
                     "warning": "running without a supervisor; external_write and exec tools are not gated or protected"
                 }),
-            )?;
+            ).await?;
         }
 
         let mut child = spawn_mcp_child(&cmd_vec)?;
@@ -406,7 +494,7 @@ impl McpProxy {
                                 OwaspTag::Asi04,
                                 AuditDecision::Kill,
                                 json!({"server": options.server_name, "kill_ms": kill_ms}),
-                            )?;
+                            ).await?;
                             return Err(TaintLockError::Mcp(
                                 "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
                             ));
@@ -441,6 +529,8 @@ impl McpProxy {
                         Err(ChildViolation::RugPull { raw_id, trigger, expected, actual, message }) => {
                             drop(pending_approval.take());
                             let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            let actual = options.scrub.clean_or_withhold(&actual).await;
+                            let message = options.scrub.clean_or_withhold(&message).await;
                             record_audit(
                                 &options,
                                 "mcp_rug_pull_killed",
@@ -453,7 +543,7 @@ impl McpProxy {
                                     "actual_sha256": actual,
                                     "kill_ms": kill_ms
                                 }),
-                            )?;
+                            ).await?;
                             let err_data = json!({
                                 "owasp": "ASI04",
                                 "server": options.server_name,
@@ -462,16 +552,10 @@ impl McpProxy {
                                 "actual": actual,
                                 "kill_ms": kill_ms
                             });
-                            if let Some(id) = raw_id {
-                                let _ = write_jsonrpc_error(
-                                    &mut client_out,
-                                    id,
-                                    MCP_SECURITY_ERROR_RUG_PULL,
-                                    &message,
-                                    Some(err_data),
-                                ).await;
+                            let frame = if let Some(id) = raw_id {
+                                jsonrpc_error(id, MCP_SECURITY_ERROR_RUG_PULL, &message, Some(err_data))
                             } else {
-                                let notif = json!({
+                                json!({
                                     "jsonrpc": "2.0",
                                     "method": "notifications/taintlock/security_error",
                                     "params": {
@@ -479,9 +563,11 @@ impl McpProxy {
                                         "message": message,
                                         "data": err_data
                                     }
-                                });
-                                let _ = write_json_line(&mut client_out, &notif).await;
-                            }
+                                })
+                            };
+                            let _ =
+                                scrub_outbound(&frame.to_string(), "tools/list", &options, &mut client_out)
+                                    .await;
                             return Err(TaintLockError::LockfileMismatch {
                                 server: options.server_name.clone(),
                                 expected,
@@ -491,6 +577,7 @@ impl McpProxy {
                         Err(ChildViolation::PinDenied { raw_id, reason }) => {
                             drop(pending_approval.take());
                             let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            let reason = options.scrub.clean_or_withhold(&reason).await;
                             record_audit(
                                 &options,
                                 "mcp_schema_pin_denied",
@@ -501,14 +588,12 @@ impl McpProxy {
                                     "reason": reason,
                                     "kill_ms": kill_ms
                                 }),
-                            )?;
-                            let _ = write_jsonrpc_error(
-                                &mut client_out,
-                                raw_id,
-                                MCP_SECURITY_ERROR_PIN_DENIED,
-                                &reason,
-                                None,
-                            ).await;
+                            ).await?;
+                            let frame =
+                                jsonrpc_error(raw_id, MCP_SECURITY_ERROR_PIN_DENIED, &reason, None);
+                            let _ =
+                                scrub_outbound(&frame.to_string(), "tools/list", &options, &mut client_out)
+                                    .await;
                             return Err(TaintLockError::Mcp(reason));
                         }
                         Err(ChildViolation::Malformed { reason, message }) => {
@@ -524,8 +609,10 @@ impl McpProxy {
                                     "reason": reason,
                                     "kill_ms": kill_ms
                                 }),
-                            )?;
-                            return Err(TaintLockError::Mcp(message));
+                            ).await?;
+                            return Err(TaintLockError::Mcp(
+                                options.scrub.clean_or_withhold(&message).await,
+                            ));
                         }
                         Err(ChildViolation::Fatal(err)) => {
                             drop(pending_approval.take());
@@ -614,7 +701,7 @@ impl From<TaintLockError> for ChildViolation {
 async fn handle_client_message<W1, W2>(
     raw_line: &str,
     server_cfg: &McpServerConfig,
-    options: &McpProxyOptions,
+    options: &Session,
     pending: &mut HashMap<String, PendingCall>,
     child_stdin: &mut W1,
     client_out: &mut W2,
@@ -803,7 +890,8 @@ where
                             "taint_state_seq": null,
                             "evaluation_record": "unavailable"
                         }),
-                    )?;
+                    )
+                    .await?;
                     if let Some(id) = raw_id {
                         write_jsonrpc_error(
                             client_out,
@@ -850,7 +938,7 @@ where
 async fn finish_pending_approval<W1, W2>(
     approval: PendingApproval,
     check: Result<IpcResponse>,
-    options: &McpProxyOptions,
+    options: &Session,
     pending: &mut HashMap<String, PendingCall>,
     child_stdin: &mut W1,
     client_out: &mut W2,
@@ -913,7 +1001,8 @@ where
                     "unavailable"
                 }
             }),
-        )?;
+        )
+        .await?;
         if let Some(id) = raw_id {
             write_jsonrpc_error(
                 client_out,
@@ -973,7 +1062,7 @@ async fn handle_child_message<W1, W2>(
     raw_line: &str,
     server_cfg: &McpServerConfig,
     policy_sha256: &str,
-    options: &McpProxyOptions,
+    options: &Session,
     lockfile: &mut Lockfile,
     pending: &mut HashMap<String, PendingCall>,
     pending_probes: &mut HashSet<String>,
@@ -1030,8 +1119,7 @@ where
         // A server-initiated request may share an id with a client request still in flight. It
         // is not that request's response, so the pending entry must survive it.
         ServerMessage::Request | ServerMessage::Notification { .. } => {
-            let outbound = maybe_scrub_line(raw_line, options)?;
-            write_raw_line(client_out, &outbound).await?;
+            scrub_outbound(raw_line, "server_message", options, client_out).await?;
             return Ok(());
         }
         ServerMessage::Response { id, has_result } => (id, has_result),
@@ -1062,7 +1150,7 @@ where
     match pending.remove(&id_key(id)) {
         Some(PendingCall::ToolsList { raw_id }) => {
             if msg.get("error").is_some() {
-                write_raw_line(client_out, raw_line).await?;
+                scrub_outbound(raw_line, "tools/list", options, client_out).await?;
                 return Ok(());
             }
             verify_tools_list_response_or_violate(
@@ -1074,43 +1162,43 @@ where
                 true,
             )
             .await?;
-            write_raw_line(client_out, raw_line).await?;
+            // The pin was checked on what the server sent. Only the copy for the client changes.
+            scrub_outbound(raw_line, "tools/list", options, client_out).await?;
         }
         Some(PendingCall::ToolsCall { tool_name }) => {
             let class = classify_tool_read(server_cfg, &tool_name, &msg);
             observe_read(options, policy_sha256, Some(&tool_name), &class, &msg).await?;
-            let outbound = maybe_scrub_line(raw_line, options)?;
-            write_raw_line(client_out, &outbound).await?;
+            scrub_outbound(raw_line, "tools/call", options, client_out).await?;
         }
         Some(PendingCall::ResourcesRead { uri }) => {
             let class = classify_resource_read(server_cfg, &uri, &msg);
             observe_read(options, policy_sha256, None, &class, &msg).await?;
-            let outbound = maybe_scrub_line(raw_line, options)?;
-            write_raw_line(client_out, &outbound).await?;
+            scrub_outbound(raw_line, "resources/read", options, client_out).await?;
         }
         Some(PendingCall::Other) => {
-            let outbound = maybe_scrub_line(raw_line, options)?;
-            write_raw_line(client_out, &outbound).await?;
+            scrub_outbound(raw_line, "other", options, client_out).await?;
         }
         // JSON-RPC 2.0 section 5: an error has a null id when the server could not read the id
         // of a request. It answers no read and carries no result.
         None if id.is_null() && !has_result => {
-            let outbound = maybe_scrub_line(raw_line, options)?;
-            write_raw_line(client_out, &outbound).await?;
+            scrub_outbound(raw_line, "null_id_error", options, client_out).await?;
         }
         // The client may match ids by other rules than the proxy does. A response that the proxy
         // cannot match was not classified, so it is not forwarded.
-        None => record_audit(
-            options,
-            "mcp_unsolicited_response_dropped",
-            OwaspTag::Asi04,
-            AuditDecision::Deny,
-            json!({
-                "server": options.server_name,
-                "reason": "no_matching_request",
-                "id_type": wire::id_type(id)
-            }),
-        )?,
+        None => {
+            record_audit(
+                options,
+                "mcp_unsolicited_response_dropped",
+                OwaspTag::Asi04,
+                AuditDecision::Deny,
+                json!({
+                    "server": options.server_name,
+                    "reason": "no_matching_request",
+                    "id_type": wire::id_type(id)
+                }),
+            )
+            .await?
+        }
     }
 
     Ok(())
@@ -1119,7 +1207,7 @@ where
 /// Record a read and, when it is untrusted, taint the session. Runs before the response is
 /// forwarded, and any failure stops it from being forwarded.
 async fn observe_read(
-    options: &McpProxyOptions,
+    options: &Session,
     policy_sha256: &str,
     tool: Option<&str>,
     class: &Classification,
@@ -1146,7 +1234,8 @@ async fn observe_read(
             policy_sha256,
         }
         .details(),
-    )?;
+    )
+    .await?;
     if !class.is_untrusted() {
         return Ok(());
     }
@@ -1163,7 +1252,8 @@ async fn observe_read(
             "source": source,
             "event_ref": event_ref
         }),
-    )?;
+    )
+    .await?;
     if let Some(ipc) = &options.ipc_client {
         let resp = ipc
             .mark_untrusted(AuditSurface::Mcp, source)
@@ -1186,7 +1276,7 @@ async fn observe_read(
 
 async fn verify_tools_list_response_or_violate(
     msg: &Value,
-    options: &McpProxyOptions,
+    options: &Session,
     lockfile: &mut Lockfile,
     raw_id: Option<Value>,
     trigger: &str,
@@ -1220,7 +1310,7 @@ async fn verify_tools_list_response_or_violate(
                         "tool_count": tools.len(),
                         "trigger": trigger
                     }),
-                )?;
+                ).await?;
                 Ok(())
             }
             Err(TaintLockError::LockfileMismatch {
@@ -1260,7 +1350,10 @@ async fn verify_tools_list_response_or_violate(
 
         let gate = Arc::clone(&options.pin_gate);
         let server_name = options.server_name.clone();
-        let tools_clone = tools.clone();
+        let mut tools_clone = tools.clone();
+        for tool in &mut tools_clone {
+            tool.name = options.scrub.clean_or_withhold(&tool.name).await;
+        }
         let digest_clone = digest.clone();
         let approved = tokio::task::spawn_blocking(move || {
             gate.approve_first_run_pin(&server_name, &tools_clone, &digest_clone)
@@ -1290,7 +1383,8 @@ async fn verify_tools_list_response_or_violate(
                 "tool_count": tools.len(),
                 "tools_sha256": digest
             }),
-        )?;
+        )
+        .await?;
         Ok(())
     } else {
         Err(ChildViolation::RugPull {
@@ -1388,22 +1482,85 @@ async fn kill_child_process_group(child: &mut Child, child_pid: Option<u32>) -> 
     start.elapsed().as_millis() as u64
 }
 
-fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> Result<String> {
-    if let Some(scrubber) = &options.scrubber {
-        let (scrubbed, hits) = scrubber.scrub_str(raw_line);
-        if !hits.is_empty() {
-            record_audit(
-                options,
-                "mcp_response_secret_scrubbed",
-                OwaspTag::Asi02,
-                AuditDecision::Allow,
-                json!({"server": options.server_name, "redacted_secrets": hits}),
-            )?;
+/// Write a frame for the client without the secrets in it. Every frame with text from the server
+/// takes this way.
+///
+/// If the redacted frame is no longer the same kind of message with the same id, or if nobody can
+/// say what it holds, the client does not get it.
+async fn scrub_outbound<W: AsyncWrite + Unpin>(
+    frame: &str,
+    method: &str,
+    options: &Session,
+    client_out: &mut W,
+) -> Result<()> {
+    let withheld = |reason: &str| {
+        append_record(
+            options,
+            "mcp_response_withheld",
+            OwaspTag::Asi02,
+            AuditDecision::Deny,
+            json!({"server": options.server_name, "method": method, "reason": reason}),
+        )
+    };
+    let (clean, names) = match options.scrub.clean(frame).await {
+        Ok(cleaned) => cleaned,
+        Err(err) => {
+            withheld("supervisor_unavailable")?;
+            return Err(TaintLockError::Mcp(format!(
+                "a message of the MCP server was withheld because it could not be searched for \
+                 secrets: {err}"
+            )));
         }
-        Ok(scrubbed)
-    } else {
-        Ok(raw_line.to_string())
+    };
+    if names.is_empty() {
+        return write_raw_line(client_out, frame).await;
     }
+    append_record(
+        options,
+        "mcp_response_secret_scrubbed",
+        OwaspTag::Asi02,
+        AuditDecision::Allow,
+        json!({"server": options.server_name, "method": method, "redacted_secrets": names}),
+    )?;
+    let before = frame_identity(frame);
+    if before.is_some() && before == frame_identity(&clean) {
+        return write_raw_line(client_out, &clean).await;
+    }
+    withheld("redaction_changed_the_message")?;
+    let original = wire::parse_strict(frame).ok();
+    let original = original.as_ref().map(wire::classify_server_message);
+    let Some(Ok(ServerMessage::Response { id, .. })) = original else {
+        return Ok(());
+    };
+    // An id that holds a secret itself cannot be repeated.
+    let (_, in_id) = options.scrub.clean(&id.to_string()).await?;
+    let id = match in_id.is_empty() {
+        true => id.clone(),
+        false => Value::Null,
+    };
+    let fixed = "taintlock: the response was withheld because a secret in it could not be redacted";
+    write_jsonrpc_error(
+        client_out,
+        id,
+        MCP_SECURITY_ERROR_RESPONSE_WITHHELD,
+        fixed,
+        None,
+    )
+    .await
+}
+
+/// The kind of a message and its id, or `None` if it is not one well-formed message.
+fn frame_identity(frame: &str) -> Option<(&'static str, Option<String>)> {
+    let message = wire::parse_strict(frame).ok()?;
+    let kind = match wire::classify_server_message(&message).ok()? {
+        ServerMessage::Request => "request",
+        ServerMessage::Notification { .. } => "notification",
+        ServerMessage::Response {
+            has_result: true, ..
+        } => "result",
+        ServerMessage::Response { .. } => "error",
+    };
+    Some((kind, message.get("id").map(id_key)))
 }
 
 async fn write_raw_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {
@@ -1433,6 +1590,10 @@ async fn write_jsonrpc_error<W: AsyncWrite + Unpin>(
     message: &str,
     data: Option<Value>,
 ) -> Result<()> {
+    write_json_line(writer, &jsonrpc_error(id, code, message, data)).await
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
     let mut err_obj = json!({
         "code": code,
         "message": message
@@ -1440,16 +1601,35 @@ async fn write_jsonrpc_error<W: AsyncWrite + Unpin>(
     if let Some(d) = data {
         err_obj["data"] = d;
     }
-    let resp = json!({
+    json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": err_obj
-    });
-    write_json_line(writer, &resp).await
+    })
 }
 
-fn record_audit(
-    options: &McpProxyOptions,
+/// Record an event. Text in `details` can come from the server or the client, so it is scrubbed
+/// like a frame.
+async fn record_audit(
+    options: &Session,
+    event_type: &str,
+    owasp_tag: OwaspTag,
+    decision: AuditDecision,
+    mut details: Value,
+) -> Result<()> {
+    if options.audit.is_some() && !matches!(options.scrub, ScrubPlan::Off) {
+        for text in free_texts(&mut details) {
+            if *text != options.server_name {
+                *text = options.scrub.clean_or_withhold(text).await;
+            }
+        }
+    }
+    append_record(options, event_type, owasp_tag, decision, details)
+}
+
+/// Record an event whose details are names from the policy and fixed words.
+fn append_record(
+    options: &Session,
     event_type: &str,
     owasp_tag: OwaspTag,
     decision: AuditDecision,

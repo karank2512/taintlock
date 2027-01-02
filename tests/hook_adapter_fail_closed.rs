@@ -2648,6 +2648,7 @@ impl Project {
             strict_sandbox: false,
             hook_guard: Some(guard),
             compose: None,
+            vault: None,
         }
     }
 

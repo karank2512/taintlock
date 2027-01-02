@@ -1,7 +1,7 @@
 # What the tests cover, and where they run
 
 Hosted CI runs a reviewed list of offline, defensive targets, not the whole suite. This page lists
-all 24 integration targets in `tests/`, so that a green check is not read as more than it is. The
+all 25 integration targets in `tests/`, so that a green check is not read as more than it is. The
 list itself is in [ci.yml](../.github/workflows/ci.yml).
 
 Every target uses fictional data, fake keys, loopback servers and temporary directories. No test needs
@@ -10,11 +10,11 @@ an account or contacts a model provider.
 ## In hosted CI
 
 Both jobs run Clippy on the targets below, the unit tests (`--lib`) and a release build. Linux also
-checks formatting. The Linux numbers were measured in a local run on Linux x86_64. **The macOS numbers
-are expected counts, not results:** they are derived from the conditional compilation (`#[cfg(...)]`)
-of the tests and the one explicit skip described below. The macOS job passed in hosted CI on 30 December
-2026 at commit `32e029e`, but its counts were not compared with this table. `review_attention` was added
-later and was not part of that run.
+checks formatting. The Linux numbers were measured in a local run on Linux x86_64, where `--lib` has 238
+tests. **The macOS numbers are expected counts, not results:** they are derived from the conditional
+compilation (`#[cfg(...)]`) of the tests and the one explicit skip described below. The macOS job passed
+in hosted CI on 30 December 2026 at commit `32e029e`, but its counts were not compared with this table.
+`review_attention` and `vault_phantom` were added later and were not part of that run.
 
 | Target | Linux x86_64 | macOS arm64 (expected) | What it checks |
 | :--- | :--- | :--- | :--- |
@@ -34,6 +34,7 @@ later and was not part of that run.
 | `schema_and_audit` | 43 | 43 | Configuration schema, lockfile and CLI exit codes |
 | `taint_ipc_gate` | 7 | 7 | Session state across the proxy and the supervisor socket |
 | `vault_proxy_scrubber` | 10 | 10 | Secret handles, the egress allowlist and output scrubbing |
+| `vault_phantom` | 67 | 68 | `taintlock run --vault`: session tokens, bindings, checks before a credential is sent, redaction, and MCP messages searched by the supervisor |
 | `hardening_release` | 4 | 4 | Upload limit, refused upgrades and cleanup on `SIGTERM` |
 
 The differences on macOS:
@@ -41,6 +42,9 @@ The differences on macOS:
 * Two tests in `hook_adapter_fail_closed`, one in `source_tracking_provenance` and three in
   `late_approval` are compiled for Linux only. They use Landlock, `/proc` or the forwarder of compose
   mode.
+* `vault_phantom` has one test for Linux only (`/proc`) and two for macOS only: the process list, and a
+  dotenv file that Seatbelt denies. **Neither of the two has been run.**
+  The test that a large dotenv file costs no extra memory measures the memory on Linux only.
 * `mcp_approval_without_terminal_denies_fail_closed` in `mcp_approval_preview` is skipped by name. It
   starts a command without a terminal through `setsid`, which macOS does not ship. **That an MCP write
   is denied without a terminal is therefore not tested on macOS.**

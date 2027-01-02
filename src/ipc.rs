@@ -23,7 +23,7 @@ use crate::hook_policy::{
     HookSinkRequest, HookToolCall,
 };
 use crate::mcp_preview::{verify_mcp_payload_digest, ApprovalPreview};
-use crate::scrubber::ScrubRuleSet;
+use crate::scrubber::{ScrubRuleSet, SecretSpan};
 use crate::taint::{
     constant_time_eq, mint_random_hex_token, ApprovalDecision, ApprovalGate, GateClosure,
     SinkAction, SinkDecisionRecord, SinkEnforcementOutcome, SinkKind, TaintEngine, TaintSnapshot,
@@ -47,6 +47,13 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 pub const MAX_CONNECTIONS: usize = 64;
 /// How long a connection may take to send its request, and again to take its answer.
 pub const TRANSFER_LIMIT: Duration = Duration::from_secs(3);
+/// How long a client waits for one scrub request, with all its retries.
+pub const SCRUB_LIMIT: Duration = Duration::from_secs(5);
+/// How often a scrub request is sent again after the supervisor closed the connection unanswered,
+/// which is how it turns away one connection too many.
+const SCRUB_RETRIES: u32 = 2;
+/// The most text that one scrub request carries.
+const SCRUB_SEGMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,12 +100,45 @@ pub enum IpcOp {
     ObserveHookSkillShell(HookToolCall),
     /// A tool finished. Never lowers taint.
     ObserveHookPostTool(HookToolCall),
+    /// Whether the session has secrets to look for, and how far segments of a text must overlap.
+    ScrubInfo,
+    /// Find vaulted secrets in a text. The answer has offsets and names, and nothing is recorded.
+    ScrubText {
+        text: PrivateText,
+    },
     /// Something arrived at a receiver. Decides it and uses up the admitted call it belongs to,
     /// in one step.
     ConsumeHookAdmission(HookSinkRequest),
 }
 
+impl IpcOp {
+    /// Scrub requests change nothing and are not recorded, so losing one leaves no gap.
+    fn only_scrubs(&self) -> bool {
+        matches!(self, Self::ScrubInfo | Self::ScrubText { .. })
+    }
+}
+
+/// A text that may hold a secret. Only its length is ever printed.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PrivateText(pub String);
+
+impl std::fmt::Debug for PrivateText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PrivateText({} bytes)", self.0.len())
+    }
+}
+
+/// A place in a text that holds a vaulted secret, in bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redaction {
+    pub start: u64,
+    pub len: u64,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IpcResponse {
     pub status: u16,
@@ -113,6 +153,12 @@ pub struct IpcResponse {
     /// Present only with status `202` (held as a SIMULATED pending action).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_id: Option<String>,
+    /// Answers `scrub_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redactions: Option<Vec<Redaction>>,
+    /// Answers `scrub_info`. Zero means that the session has no secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_overlap: Option<u64>,
 }
 
 /// What a connection is answered with. An accepted hook event has a shape of its own.
@@ -133,6 +179,7 @@ impl IpcResponse {
             reason: None,
             snapshot: Some(snapshot),
             pending_id: None,
+            ..Self::default()
         }
     }
 
@@ -144,6 +191,7 @@ impl IpcResponse {
             reason: Some(reason.into()),
             snapshot: None,
             pending_id: None,
+            ..Self::default()
         }
     }
 }
@@ -255,6 +303,8 @@ struct IpcState {
     approval_gate: Arc<dyn ApprovalGate>,
     audit: Option<Arc<Mutex<AuditLogger>>>,
     scrubber: Option<Arc<ScrubRuleSet>>,
+    /// The tokens of a vault session, which are kept out of everything that is stored.
+    token_rules: Option<Arc<ScrubRuleSet>>,
     session_id: String,
     /// Shutdown was requested: finish what was admitted, admit nothing new.
     closing: AtomicBool,
@@ -266,6 +316,24 @@ struct IpcState {
     cutoff: LockCutoff,
     /// Connections that were closed before they had sent a request or taken their answer.
     cut_off: AtomicUsize,
+    /// Open connections that only asked for a scrub.
+    scrubbing: AtomicUsize,
+}
+
+/// Counts a connection as one that only scrubs, for as long as it lives.
+struct Scrubbing(Arc<IpcState>);
+
+impl Scrubbing {
+    fn begin(state: &Arc<IpcState>) -> Self {
+        state.scrubbing.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for Scrubbing {
+    fn drop(&mut self) {
+        self.0.scrubbing.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl IpcState {
@@ -293,15 +361,15 @@ impl IpcState {
         self.sealed.store(true, Ordering::SeqCst);
     }
 
-    fn enter_unsealed(&self) -> std::result::Result<std::sync::MutexGuard<'_, bool>, IpcResponse> {
+    fn enter_unsealed(&self) -> Option<std::sync::MutexGuard<'_, bool>> {
         let guard = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *guard || self.sealed.load(Ordering::SeqCst) {
-            return Err(IpcResponse::err(503, "the session has ended"));
+            return None;
         }
-        Ok(guard)
+        Some(guard)
     }
 
     /// Append a record. A failure closes every gate of the session at once, because its later
@@ -350,7 +418,7 @@ impl IpcState {
             cleared,
         } = approval;
         // A session that has ended admits nothing any more, and its record is final.
-        let Ok(_guard) = self.enter_unsealed() else {
+        let Some(_guard) = self.enter_unsealed() else {
             return;
         };
         let restored = cleared.as_ref().map(|b| self.taint.restore_taint(b));
@@ -420,8 +488,26 @@ impl IpcState {
             action_sha256: Some(action_sha256),
             reason: Some(reason),
             snapshot: Some(self.taint.snapshot()),
-            pending_id: None,
+            ..IpcResponse::default()
         }
+    }
+
+    /// Whether storing the action would store a secret or a token of a vault session.
+    fn holds_credential(&self, action: &SinkAction, argv: Option<&[String]>) -> bool {
+        let Some(tokens) = &self.token_rules else {
+            return false;
+        };
+        let fields = [
+            &action.target,
+            &action.method,
+            &action.path,
+            &action.summary,
+        ];
+        let mut texts = fields.into_iter().chain(argv.into_iter().flatten());
+        texts.any(|text| {
+            let found = |rules: &Arc<ScrubRuleSet>| rules.first_match(text.as_bytes()).is_some();
+            found(tokens) || self.scrubber.as_ref().is_some_and(found)
+        })
     }
 
     /// Persist a held action as a SIMULATED pending record, or fail closed to a denial.
@@ -443,6 +529,17 @@ impl IpcState {
                 ),
             );
         };
+        if self.holds_credential(action, argv) {
+            return self.deny_response(
+                action,
+                record,
+                action_sha256,
+                format!(
+                    "SIMULATED pending store unavailable: the action names a vaulted credential, \
+                     which is not stored; {reason}"
+                ),
+            );
+        }
         let snapshot = self.taint.snapshot();
         let receipt =
             match hold.create_held(&self.session_id, action, &action_sha256, argv, &snapshot) {
@@ -499,6 +596,7 @@ impl IpcState {
             )),
             snapshot: Some(self.taint.snapshot()),
             pending_id: Some(receipt.pending_id),
+            ..IpcResponse::default()
         }
     }
 }
@@ -523,6 +621,28 @@ impl IpcServer {
         approval_gate: Arc<dyn ApprovalGate>,
         audit: Option<Arc<Mutex<AuditLogger>>>,
         scrubber: Option<Arc<ScrubRuleSet>>,
+        session_id: impl Into<String>,
+    ) -> Result<IpcHandle> {
+        Self::start_for_vault(
+            socket_path,
+            taint,
+            approval_gate,
+            audit,
+            scrubber,
+            None,
+            session_id,
+        )
+        .await
+    }
+
+    /// Start the hub of a session. `token_rules` are those of a vault session.
+    pub(crate) async fn start_for_vault(
+        socket_path: impl Into<PathBuf>,
+        taint: Arc<TaintEngine>,
+        approval_gate: Arc<dyn ApprovalGate>,
+        audit: Option<Arc<Mutex<AuditLogger>>>,
+        scrubber: Option<Arc<ScrubRuleSet>>,
+        token_rules: Option<Arc<ScrubRuleSet>>,
         session_id: impl Into<String>,
     ) -> Result<IpcHandle> {
         let socket_path = socket_path.into();
@@ -559,12 +679,14 @@ impl IpcServer {
             approval_gate,
             audit,
             scrubber,
+            token_rules: token_rules.filter(|rules| !rules.is_empty()),
             session_id: session_id.into(),
             closing: AtomicBool::new(false),
             lifecycle: Mutex::new(false),
             sealed: AtomicBool::new(false),
             cutoff,
             cut_off: AtomicUsize::new(0),
+            scrubbing: AtomicUsize::new(0),
         });
         let shared = Arc::clone(&state);
 
@@ -601,7 +723,9 @@ impl IpcServer {
             drop(listener);
             let finish = async { while connections.join_next().await.is_some() {} };
             let _ = tokio::time::timeout(DRAIN_LIMIT, finish).await;
-            let unfinished = connections.len();
+            // A scrub that was not answered is no missing report: its caller forwards nothing.
+            let scrubbing = state.scrubbing.load(Ordering::SeqCst);
+            let unfinished = connections.len().saturating_sub(scrubbing);
             connections.shutdown().await;
             unfinished
         });
@@ -626,6 +750,7 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
     }
 
     let mut approval = None;
+    let mut scrubbing = None;
     let response = if line.len() > MAX_IPC_REQUEST_BYTES {
         Answer::Other(IpcResponse::err(
             400,
@@ -633,13 +758,36 @@ async fn handle_ipc_connection(stream: UnixStream, state: Arc<IpcState>) -> Resu
         ))
     } else {
         match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => answer(req, &state, write_half.as_ref(), &mut approval).await,
+            Ok(req) => {
+                if req.op.only_scrubs() {
+                    scrubbing = Some(Scrubbing::begin(&state));
+                }
+                drop(line);
+                answer(req, &state, write_half.as_ref(), &mut approval).await
+            }
             Err(err) => Answer::Other(IpcResponse::err(
                 400,
                 format!("malformed IPC request: {}", err),
             )),
         }
     };
+
+    if scrubbing.is_some() {
+        // A caller that does not take this answer withholds its text, and nothing is unaccounted for.
+        let mut encoded = encode_line(&response)?;
+        if encoded.len() > MAX_IPC_LINE_BYTES {
+            let refusal = IpcResponse::err(413, "the text has too many matches");
+            encoded = encode_line(&Answer::Other(refusal))?;
+        }
+        let transfer = async {
+            write_half.write_all(encoded.as_bytes()).await?;
+            write_half.flush().await
+        };
+        return match tokio::time::timeout(TRANSFER_LIMIT, transfer).await {
+            Ok(done) => done.map_err(TaintLockError::io_no_path),
+            Err(_) => Err(TaintLockError::Ipc("an IPC peer stalled".to_string())),
+        };
+    }
 
     let sent = send_answer(&state, &mut write_half, &response).await;
     // `Ok` means that the kernel took the whole answer into the peer's receive buffer. It does not
@@ -656,11 +804,16 @@ async fn send_answer(
     link: &mut (impl AsyncWriteExt + Unpin),
     answer: &Answer,
 ) -> Result<()> {
+    let encoded = encode_line(answer)?;
+    in_time(state, link.write_all(encoded.as_bytes())).await?;
+    in_time(state, link.flush()).await
+}
+
+fn encode_line(answer: &Answer) -> Result<String> {
     let mut encoded = serde_json::to_string(answer)
         .map_err(|err| TaintLockError::Ipc(format!("failed to encode IPC response: {}", err)))?;
     encoded.push('\n');
-    in_time(state, link.write_all(encoded.as_bytes())).await?;
-    in_time(state, link.flush()).await
+    Ok(encoded)
 }
 
 /// One transfer of a connection. A peer that stalls it is cut off, and that is counted.
@@ -706,6 +859,8 @@ async fn answer(
             | IpcOp::MarkUntrusted { .. }
             | IpcOp::MarkSensitive { .. }
             | IpcOp::ObserveHookPostTool(_)
+            | IpcOp::ScrubInfo
+            | IpcOp::ScrubText { .. }
     );
     if admits && state.closing.load(Ordering::SeqCst) {
         const CLOSING: &str = "supervisor is shutting down";
@@ -764,13 +919,38 @@ async fn process_ipc_op(
 ) -> IpcResponse {
     match op {
         IpcOp::Status => IpcResponse::ok_snapshot(state.taint.snapshot()),
+        IpcOp::ScrubInfo | IpcOp::ScrubText { .. } if !is_own_user(link) => {
+            IpcResponse::err(403, "this request is for the user of the session only")
+        }
+        IpcOp::ScrubInfo => IpcResponse {
+            status: 200,
+            scrub_overlap: Some(state.scrubber.as_ref().map_or(0, |r| r.segment_overlap()) as u64),
+            ..IpcResponse::default()
+        },
+        IpcOp::ScrubText { text } => {
+            let text = Zeroizing::new(text.0);
+            let rules = state.scrubber.clone().unwrap_or_default();
+            let found = tokio::task::spawn_blocking(move || rules.find_spans(text.as_bytes()));
+            let Ok(spans) = found.await else {
+                return IpcResponse::err(500, "internal scrub worker failure");
+            };
+            let redactions = spans.into_iter().map(|span| Redaction {
+                start: span.start as u64,
+                len: (span.end - span.start) as u64,
+                secret: span.secret,
+            });
+            IpcResponse {
+                status: 200,
+                redactions: Some(redactions.collect()),
+                ..IpcResponse::default()
+            }
+        }
         IpcOp::MarkUntrusted { surface, source } => {
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
-            let _guard = match state.enter_unsealed() {
-                Ok(guard) => guard,
-                Err(resp) => return resp,
+            let Some(_guard) = state.enter_unsealed() else {
+                return IpcResponse::err(503, "the session has ended");
             };
             let state_seq = state.taint.mark_untrusted_read(surface, source.clone());
             if state
@@ -791,9 +971,8 @@ async fn process_ipc_op(
             if source.trim().is_empty() {
                 return IpcResponse::err(400, "source must not be empty");
             }
-            let _guard = match state.enter_unsealed() {
-                Ok(guard) => guard,
-                Err(resp) => return resp,
+            let Some(_guard) = state.enter_unsealed() else {
+                return IpcResponse::err(503, "the session has ended");
             };
             let state_seq = state.taint.mark_sensitive_read(surface, source.clone());
             if state
@@ -930,7 +1109,7 @@ async fn process_ipc_op(
                         action_sha256: Some(action_sha256),
                         reason: None,
                         snapshot: Some(state.taint.snapshot()),
-                        pending_id: None,
+                        ..IpcResponse::default()
                     }
                 }
                 SinkEnforcementOutcome::Denied {
@@ -964,9 +1143,8 @@ async fn process_ipc_op(
         | IpcOp::ObserveHookPostTool(_)
         | IpcOp::ConsumeHookAdmission(_) => IpcResponse::err(500, "hook event was not dispatched"),
         IpcOp::ClearTaint { admin_nonce } => {
-            let _guard = match state.enter_unsealed() {
-                Ok(guard) => guard,
-                Err(resp) => return resp,
+            let Some(_guard) = state.enter_unsealed() else {
+                return IpcResponse::err(503, "the session has ended");
             };
             let provided = admin_nonce.as_deref().unwrap_or("");
             match state.taint.clear_taint_with_nonce(provided) {
@@ -1003,6 +1181,11 @@ async fn process_ipc_op(
             }
         }
     }
+}
+
+fn is_own_user(link: &UnixStream) -> bool {
+    let own = nix::unistd::geteuid().as_raw();
+    link.peer_cred().is_ok_and(|peer| peer.uid() == own)
 }
 
 /// Handle a hook event off the async workers, because its records are synced to disk.
@@ -1108,11 +1291,106 @@ impl IpcClient {
         self.send(IpcOp::ClearTaint { admin_nonce }).await
     }
 
-    async fn send(&self, op: IpcOp) -> Result<IpcResponse> {
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|err| TaintLockError::io(&self.socket_path, err))?;
+    /// How far segments of a text must overlap when they are searched one by one, or zero if the
+    /// session has no secrets.
+    pub async fn scrub_info(&self) -> Result<usize> {
+        let response = self.scrub_call(IpcOp::ScrubInfo).await?;
+        let overlap = response.scrub_overlap.and_then(|n| usize::try_from(n).ok());
+        overlap.ok_or_else(|| TaintLockError::Ipc("the scrub answer is incomplete".to_string()))
+    }
 
+    /// Ask the supervisor where `text` holds vaulted secrets. A long text goes in segments that
+    /// overlap by `overlap` bytes, so matches can come twice.
+    pub async fn scrub_text(&self, text: &str, overlap: usize) -> Result<Vec<SecretSpan>> {
+        if overlap > SCRUB_SEGMENT_BYTES / 2 {
+            return Err(TaintLockError::Ipc(
+                "a secret of this session is too long for scrubbing in segments".to_string(),
+            ));
+        }
+        let boundary = |mut at: usize| {
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let mut spans = Vec::new();
+        let mut start = 0;
+        loop {
+            let end = boundary(text.len().min(start + SCRUB_SEGMENT_BYTES));
+            let segment = PrivateText(text[start..end].to_string());
+            let response = self.scrub_call(IpcOp::ScrubText { text: segment }).await?;
+            let found = response
+                .redactions
+                .ok_or_else(|| TaintLockError::Ipc("the scrub answer is incomplete".to_string()))?;
+            for hit in found {
+                let place = usize::try_from(hit.start)
+                    .ok()
+                    .zip(usize::try_from(hit.len).ok());
+                let place = place
+                    .and_then(|(from, len)| Some((start + from, (start + from).checked_add(len)?)));
+                match place {
+                    Some((from, to)) if from < to && to <= end => spans.push(SecretSpan {
+                        start: from,
+                        end: to,
+                        secret: hit.secret,
+                    }),
+                    _ => {
+                        return Err(TaintLockError::Ipc(
+                            "the scrub answer does not fit the text".to_string(),
+                        ))
+                    }
+                }
+            }
+            if end == text.len() {
+                return Ok(spans);
+            }
+            start = boundary(end - overlap);
+        }
+    }
+
+    /// Send a scrub request, again if the connection was closed unanswered, within one time limit.
+    async fn scrub_call(&self, op: IpcOp) -> Result<IpcResponse> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        let encoded = Zeroizing::new(self.encode(op)?);
+        if encoded.len() > MAX_IPC_REQUEST_BYTES {
+            return Err(TaintLockError::Ipc(
+                "the scrub request is too long".to_string(),
+            ));
+        }
+        let closed = || TaintLockError::Ipc("supervisor closed IPC socket without response".into());
+        let call = async {
+            for attempt in 0..=SCRUB_RETRIES {
+                tokio::time::sleep(Duration::from_millis(50) * attempt).await;
+                match self.exchange(&encoded).await {
+                    Ok(Some(line)) => return Self::decode(&line),
+                    Ok(None) => {}
+                    Err(TaintLockError::Io { source, .. })
+                        if matches!(source.kind(), BrokenPipe | ConnectionReset) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(closed())
+        };
+        let response = tokio::time::timeout(SCRUB_LIMIT, call)
+            .await
+            .map_err(|_| TaintLockError::Ipc("the supervisor did not answer in time".into()))??;
+        match response.status {
+            200 => Ok(response),
+            status => Err(TaintLockError::Ipc(format!(
+                "the supervisor refused a scrub request (status {status})"
+            ))),
+        }
+    }
+
+    async fn send(&self, op: IpcOp) -> Result<IpcResponse> {
+        let encoded = self.encode(op)?;
+        let line = self.exchange(&encoded).await?.ok_or_else(|| {
+            TaintLockError::Ipc("supervisor closed IPC socket without response".to_string())
+        })?;
+        Self::decode(&line)
+    }
+
+    fn encode(&self, op: IpcOp) -> Result<String> {
         let req = IpcRequest {
             token: self.token.clone(),
             op,
@@ -1120,6 +1398,19 @@ impl IpcClient {
         let mut encoded = serde_json::to_string(&req)
             .map_err(|err| TaintLockError::Ipc(format!("failed to encode IPC request: {}", err)))?;
         encoded.push('\n');
+        Ok(encoded)
+    }
+
+    fn decode(line: &str) -> Result<IpcResponse> {
+        serde_json::from_str(line)
+            .map_err(|err| TaintLockError::Ipc(format!("invalid IPC response JSON: {}", err)))
+    }
+
+    /// Send one request line. `None` if the supervisor closed the connection without an answer.
+    async fn exchange(&self, encoded: &str) -> Result<Option<String>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(|err| TaintLockError::io(&self.socket_path, err))?;
 
         stream
             .write_all(encoded.as_bytes())
@@ -1133,14 +1424,7 @@ impl IpcClient {
             .read_line(&mut resp_line)
             .await
             .map_err(TaintLockError::io_no_path)?;
-        if n == 0 {
-            return Err(TaintLockError::Ipc(
-                "supervisor closed IPC socket without response".to_string(),
-            ));
-        }
-
-        serde_json::from_str::<IpcResponse>(&resp_line)
-            .map_err(|err| TaintLockError::Ipc(format!("invalid IPC response JSON: {}", err)))
+        Ok((n > 0).then_some(resp_line))
     }
 }
 
@@ -1160,6 +1444,8 @@ mod audit_tests {
             approval_gate: Arc::new(NonInteractiveDenyGate),
             audit: Some(Arc::new(Mutex::new(log))),
             scrubber: None,
+            token_rules: None,
+            scrubbing: AtomicUsize::new(0),
             session_id: "fixture".into(),
             closing: AtomicBool::new(false),
             lifecycle: Mutex::new(false),
@@ -1234,6 +1520,52 @@ mod audit_tests {
                 Some(GateClosure::AuditFailed),
                 "{op:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn m10_scrubbing_goes_on_while_the_server_closes_and_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let rules = Arc::new(ScrubRuleSet::from_secrets([("KEY", "fixture-value")]));
+        Arc::get_mut(&mut state).unwrap().scrubber = Some(rules);
+        state.closing.store(true, Ordering::SeqCst);
+        let text = PrivateText("a fixture-value b".into());
+        assert_eq!(format!("{text:?}"), "PrivateText(17 bytes)");
+        let op = IpcOp::ScrubText { text };
+        let found = ask(&state, "fixture", op.clone()).await.redactions.unwrap();
+        assert_eq!((found[0].start, found[0].len), (2, 13));
+        assert!(ask(&state, "fixture", IpcOp::ScrubInfo).await.scrub_overlap > Some(0));
+        assert_eq!(fs::read(dir.path().join("audit")).unwrap(), b"");
+        // The token is still asked for.
+        assert_ne!(ask(&state, "wrong", op).await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn a_hold_with_a_credential_is_refused_and_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let inner = Arc::get_mut(&mut state).unwrap();
+        let secrets = ScrubRuleSet::from_secrets([("KEY", "fixture-value")]);
+        inner.scrubber = Some(Arc::new(secrets));
+        let token = format!("tlk_phantom_{}", "0".repeat(40));
+        let IpcOp::CheckSink { action, .. } = push() else {
+            unreachable!()
+        };
+        let argv = |text: &str| vec!["gh".to_string(), format!("--body={text}")];
+        // Without the tokens of a vault session nothing is searched.
+        assert!(!state.holds_credential(&action, Some(&argv("fixture-value"))));
+        let rules = ScrubRuleSet::from_tokens([("KEY", token.as_str())]);
+        Arc::get_mut(&mut state).unwrap().token_rules = Some(Arc::new(rules));
+        assert!(!state.holds_credential(&action, Some(&argv("plain"))));
+        for text in ["fixture-value", &token] {
+            assert!(state.holds_credential(&action, Some(&argv(text))));
+            let summary = format!("gh {text}");
+            let action = SinkAction {
+                summary,
+                ..action.clone()
+            };
+            assert!(state.holds_credential(&action, None));
         }
     }
 

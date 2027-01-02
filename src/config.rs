@@ -35,6 +35,40 @@ pub struct Config {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     pub audit: AuditConfig,
+    /// Settings of the secretless mode. Only a policy that uses it has this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultConfig>,
+}
+
+/// The `vault:` block: what `taintlock run --vault` captures and allows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Same effect as `--vault` on the command line.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Variables of the calling shell to capture, as `--vault-env` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture_env: Vec<String>,
+    /// Dotenv files to capture from, as `--vault-env-file` does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: Vec<String>,
+    /// Whether the built-in provider bindings apply.
+    #[serde(default = "default_true")]
+    pub presets: bool,
+    /// Scoped presets that are off by default, such as `github-api-write=OWNER/REPO`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_opt_in: Vec<String>,
+    /// The Basic user name of the `github-git-basic` preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_username: Option<String>,
+    /// Names that may still be used for a model host after untrusted content was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier0_credentials: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,8 +110,18 @@ pub struct SecretConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretSource {
-    EnvFile { path: String, key: String },
-    Keychain { service: String, account: String },
+    EnvFile {
+        path: String,
+        key: String,
+    },
+    Keychain {
+        service: String,
+        account: String,
+    },
+    /// A variable of the calling shell. Vault mode only.
+    Env {
+        var: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +133,32 @@ pub struct SecretInjectionRule {
     pub header: String,
     #[serde(default)]
     pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "InjectScheme::is_default")]
+    pub scheme: InjectScheme,
+    /// The user name that `basic_password` accepts. Without it any user name is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_username: Option<String>,
+    /// The port the rule applies to. Without it a vault session means 443 and any other session
+    /// means every port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// Where in the header the token stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectScheme {
+    /// The whole value is `prefix` plus the token.
+    #[default]
+    Header,
+    /// The token is the password of a `Basic` credential.
+    BasicPassword,
+}
+
+impl InjectScheme {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Header
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,12 +300,17 @@ impl Config {
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).map_err(|err| TaintLockError::io(path, err))?;
         let cfg = Self::from_yaml_str(&raw)?;
-        if !cfg.taint.sensitive_paths.is_empty() {
+        cfg.warn_reserved();
+        Ok(cfg)
+    }
+
+    /// Say once which accepted settings have no effect.
+    pub(crate) fn warn_reserved(&self) {
+        if !self.taint.sensitive_paths.is_empty() {
             eprintln!(
                 "taintlock warning: taint.sensitive_paths is reserved and not enforced; use sandbox.deny_read to block reads of a path"
             );
         }
-        Ok(cfg)
     }
 
     /// Parse and strictly validate a `taintlock.yaml` document.
@@ -300,6 +375,9 @@ impl Config {
         }
 
         validate_secrets(&self.secrets, &intercept_set)?;
+        if let Some(vault) = &self.vault {
+            validate_vault(vault, &self.secrets)?;
+        }
         validate_taint(&self.taint)?;
         validate_sandbox(&self.sandbox, self.profile.auth_mode)?;
         validate_mcp_servers(&self.mcp_servers)?;
@@ -371,6 +449,7 @@ fn validate_secrets(secrets: &[SecretConfig], intercept_hosts: &BTreeSet<String>
                 validate_non_empty_clean(service, "secrets[].source.service")?;
                 validate_non_empty_clean(account, "secrets[].source.account")?;
             }
+            SecretSource::Env { var } => crate::vault_env::check_capture_name(var)?,
         }
 
         if secret.inject.is_empty() {
@@ -423,7 +502,79 @@ fn validate_secrets(secrets: &[SecretConfig], intercept_hosts: &BTreeSet<String>
                     )));
                 }
             }
+            validate_scheme(rule, &secret.name)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_scheme(rule: &SecretInjectionRule, secret_name: &str) -> Result<()> {
+    let fail = |what: &str| {
+        Err(TaintLockError::ConfigValidation(format!(
+            "secret '{secret_name}' injection rule for '{}' {what}",
+            rule.host
+        )))
+    };
+    if rule.port == Some(0) {
+        return fail("has port 0; use 1 to 65535");
+    }
+    match rule.scheme {
+        InjectScheme::Header if rule.basic_username.is_some() => {
+            fail("sets basic_username without scheme: basic_password")
+        }
+        InjectScheme::Header => Ok(()),
+        InjectScheme::BasicPassword if !rule.header.eq_ignore_ascii_case("authorization") => {
+            fail("uses basic_password, which needs header: Authorization")
+        }
+        InjectScheme::BasicPassword if rule.prefix.is_some() => {
+            fail("uses basic_password, which takes no prefix")
+        }
+        InjectScheme::BasicPassword => match &rule.basic_username {
+            Some(user) => validate_basic_username(user),
+            None => Ok(()),
+        },
+    }
+}
+
+/// 1 to 128 visible ASCII bytes without `:`, which ends the user name in a Basic credential.
+pub(crate) fn validate_basic_username(user: &str) -> Result<()> {
+    let visible = |b: u8| (0x21..=0x7e).contains(&b) && b != b':';
+    if user.is_empty() || user.len() > 128 || !user.bytes().all(visible) {
+        return Err(TaintLockError::ConfigValidation(
+            "a Basic user name must be 1 to 128 visible ASCII characters without ':'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vault(vault: &VaultConfig, secrets: &[SecretConfig]) -> Result<()> {
+    for (field, names) in [
+        ("vault.capture_env", &vault.capture_env),
+        ("vault.tier0_credentials", &vault.tier0_credentials),
+    ] {
+        let mut seen = BTreeSet::new();
+        for name in names {
+            crate::vault_env::check_capture_name(name)?;
+            if !seen.insert(name) {
+                return Err(TaintLockError::ConfigValidation(format!(
+                    "{field} repeats '{name}'"
+                )));
+            }
+        }
+    }
+    for path in &vault.env_files {
+        validate_non_empty_clean(path, "vault.env_files")?;
+    }
+    for opt_in in &vault.preset_opt_in {
+        crate::vault_env::PresetOptIn::parse(opt_in)?;
+    }
+    if let Some(user) = &vault.git_username {
+        validate_basic_username(user)?;
+    }
+    if vault.enabled {
+        secrets
+            .iter()
+            .try_for_each(crate::vault_env::check_binding_hosts)?;
     }
     Ok(())
 }
@@ -1001,3 +1152,115 @@ audit:
   path: .taintlock/audit.jsonl
   fail_closed: true
 "#;
+
+#[cfg(test)]
+pub(crate) mod vault_tests {
+    use super::*;
+
+    /// A policy without secrets, to which a test adds its own.
+    pub(crate) const BASE: &str = r#"
+version: 1
+profile: {name: fixture, auth_mode: api-key}
+egress:
+  intercept_hosts: [api.github.com, github.com, api.anthropic.com, 127.0.0.1]
+  llm_hosts: [api.anthropic.com]
+taint:
+  on_untrusted_read:
+    external_write: deny
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: deny
+sandbox: {workspace: ./fixture, deny_read: [./private], deny_write: [./private]}
+audit: {path: ./unused, fail_closed: true}
+"#;
+
+    fn parse(extra: &str) -> Result<Config> {
+        Config::from_yaml_str(&format!("{BASE}{extra}"))
+    }
+
+    fn secret(inject: &str) -> String {
+        format!(
+            "secrets:\n  - name: KEY\n    source: {{type: env, var: KEY}}\n    inject:\n      - \
+             {{host: api.github.com, methods: [GET], path_prefix: /, {inject}}}\n"
+        )
+    }
+
+    #[test]
+    fn u9_the_new_keys_parse_and_keep_their_defaults() {
+        let plain = parse("").unwrap();
+        assert!(plain.vault.is_none());
+        assert!(!serde_yaml::to_string(&plain).unwrap().contains("vault"));
+
+        let cfg = parse("vault: {}").unwrap();
+        let vault = cfg.vault.clone().unwrap();
+        assert!(!vault.enabled && vault.presets && vault.capture_env.is_empty());
+        let full = "vault:\n  enabled: true\n  capture_env: [KEY]\n  env_files: [~/keys.env]\n  \
+                    presets: false\n  preset_opt_in: [github-api-write=o/r, github-git-basic=o/r]\n  \
+                    git_username: me\n  tier0_credentials: [KEY]\n";
+        let cfg = parse(full).unwrap();
+        let yaml = serde_yaml::to_string(&cfg).unwrap();
+        assert_eq!(Config::from_yaml_str(&yaml).unwrap(), cfg);
+
+        let cfg = parse(&secret(
+            "header: Authorization, scheme: basic_password, \
+                                 basic_username: me, port: 8443",
+        ))
+        .unwrap();
+        let rule = &cfg.secrets[0].inject[0];
+        assert_eq!(rule.scheme, InjectScheme::BasicPassword);
+        assert_eq!(rule.port, Some(8443));
+        assert_eq!(
+            cfg.secrets[0].source,
+            SecretSource::Env {
+                var: "KEY".to_string()
+            }
+        );
+
+        // A rule without the new keys is written as it was.
+        let cfg = parse(&secret("header: Authorization, prefix: 'Bearer '")).unwrap();
+        let yaml = serde_yaml::to_string(&cfg).unwrap();
+        for key in ["scheme", "basic_username", "port"] {
+            assert!(!yaml.contains(key), "{key} is in {yaml}");
+        }
+    }
+
+    #[test]
+    fn u9_combinations_that_mean_nothing_are_rejected() {
+        for extra in [
+            "vault: {capture_env: [PATH]}",
+            "vault: {capture_env: [A-B]}",
+            "vault: {capture_env: [KEY, KEY]}",
+            "vault: {tier0_credentials: ['']}",
+            "vault: {env_files: ['']}",
+            "vault: {preset_opt_in: [github-api-write]}",
+            "vault: {preset_opt_in: ['github-git-basic=*']}",
+            "vault: {preset_opt_in: ['github-api-write=o/../r']}",
+            "vault: {git_username: 'a:b'}",
+            "vault: {git_username: ''}",
+            "vault: {unknown: true}",
+        ] {
+            assert!(parse(extra).is_err(), "{extra}");
+        }
+        for inject in [
+            "header: Authorization, scheme: basic_password, prefix: x",
+            "header: Authorization, basic_username: me",
+            "header: Authorization, scheme: basic_password, basic_username: 'a:b'",
+            "header: X-Key, scheme: basic_password",
+            "header: Authorization, port: 0",
+            "header: Authorization, port: 65536",
+        ] {
+            assert!(parse(&secret(inject)).is_err(), "{inject}");
+        }
+    }
+
+    #[test]
+    fn u9_h11_an_address_is_no_host_for_a_vault() {
+        let text =
+            "secrets:\n  - name: KEY\n    source: {type: env, var: KEY}\n    inject:\n      - \
+                    {host: 127.0.0.1, methods: [GET], path_prefix: /, header: X-Key}\n";
+        let parse = |extra: &str| parse(&format!("{text}{extra}"));
+        parse("").unwrap();
+        let error = parse("vault: {enabled: true}\n").unwrap_err().to_string();
+        assert!(error.contains("IP address 127.0.0.1"), "{error}");
+    }
+}

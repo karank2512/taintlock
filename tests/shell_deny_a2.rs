@@ -1001,6 +1001,7 @@ impl Launch {
                 ..HookGuardOptions::new(self.vendor, self.manifest.clone())
             }),
             compose: None,
+            vault: None,
         };
         run_supervised(&cfg, options, &mut Vec::new()).await
     }

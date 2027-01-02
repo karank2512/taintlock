@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,8 @@ use rustls_pki_types::CertificateDer;
 use serde_json::{json, Value};
 
 use crate::audit::{
-    absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag,
+    absolute, checked_audit_path, AuditDecision, AuditEvent, AuditLogger, AuditRedactor,
+    AuditSurface, OwaspTag,
 };
 use crate::ca::SessionCa;
 use crate::claude_config::{self, CONFIG_DIR_ENV};
@@ -34,6 +36,7 @@ use crate::taint::{
     mint_random_hex_token, ApprovalGate, GateClosure, TaintEngine, EVALUATOR_VERSION,
 };
 use crate::vault::{HostSecretBackend, SecretBackend, SecretVault};
+use crate::vault_env::{Readable, ScrubbedGate, VaultLaunch, VaultPlan, VaultSession};
 
 /// Result returned after executing a confined command inside the PTY redactor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub struct SupervisorRunOptions {
     pub hook_guard: Option<HookGuardOptions>,
     /// Compose mode instead of the platform's confinement. `None` follows the policy.
     pub compose: Option<ComposeOptions>,
+    /// Start a secretless session. Required if the policy turns vault mode on.
+    pub vault: Option<VaultLaunch>,
 }
 
 /// How often a guarded session checks its hook configuration and gates.
@@ -453,6 +458,12 @@ pub async fn run_supervised(
     let shell_enforcement =
         ShellEnforcement::for_mode(compose.is_some(), shell_policy, hooks, options.enable_shims)?;
 
+    if options.vault.is_none() && cfg.vault.as_ref().is_some_and(|vault| vault.enabled) {
+        return Err(TaintLockError::CliUsage(
+            "the policy turns vault mode on, but this session was started without it".to_string(),
+        ));
+    }
+
     let home_dir = match options.home_dir_override {
         Some(h) => h,
         None => env::var_os("HOME")
@@ -472,6 +483,27 @@ pub async fn run_supervised(
     let command = match &hook_guard {
         Some(guard) => guard.bound_command(&options.command),
         None => options.command,
+    };
+    let vault_plan = match &options.vault {
+        Some(launch) => {
+            let config_dir = &options.config_dir;
+            let plan = VaultPlan::resolve(
+                cfg,
+                &launch.options,
+                launch.env.as_ref(),
+                config_dir,
+                &home_dir,
+            )?;
+            plan.check_keychain(compose.is_some())?;
+            let expected = launch.expected_binding_sha256.as_ref();
+            if expected.is_some_and(|sha256| plan.binding_sha256().ok().as_ref() != Some(sha256)) {
+                return Err(TaintLockError::Vault(
+                    "what the vault captures changed while the session was starting".to_string(),
+                ));
+            }
+            Some(plan)
+        }
+        None => None,
     };
     let policy_sha256 = cfg.decision_policy_sha256()?;
     let audit_path = options.audit_path_override.unwrap_or_else(|| {
@@ -508,7 +540,18 @@ pub async fn run_supervised(
     let backend: Arc<dyn SecretBackend> = options
         .secret_backend
         .unwrap_or_else(|| Arc::new(HostSecretBackend::new(&options.config_dir)));
-    let vault = Arc::new(SecretVault::load_from_config(cfg, backend.as_ref())?);
+    let mut vault_session = match vault_plan {
+        Some(plan) => Some(VaultSession::load(plan, backend.as_ref(), &command)?),
+        None => None,
+    };
+    let vault = match &vault_session {
+        Some(session) => Arc::clone(&session.vault),
+        None => Arc::new(SecretVault::load_from_config(cfg, backend.as_ref())?),
+    };
+    let approval_gate = match &vault_session {
+        Some(_) => Arc::new(ScrubbedGate::new(options.approval_gate, &vault)),
+        None => options.approval_gate,
+    };
 
     let ca = Arc::new(SessionCa::generate()?);
     let ca_pem_path = session_root.join("session-ca.pem");
@@ -520,6 +563,9 @@ pub async fn run_supervised(
         (Some(tools), Some(guard)) => {
             let proxy_url = format!("http://127.0.0.1:{}", compose::BOX_AGENT_PORT);
             compose_env = compose::kept_env(env::vars_os());
+            if let Some(session) = &vault_session {
+                compose_env.retain(|(name, _)| !session.withheld.contains(name));
+            }
             compose_env.extend(command_env(
                 &vault,
                 &proxy_url,
@@ -544,7 +590,34 @@ pub async fn run_supervised(
         (None, _) => None,
     };
 
-    let audit = Arc::new(Mutex::new(AuditLogger::open(&audit_path)?));
+    if let Some(session) = &mut vault_session {
+        let mut spec = SandboxSpec::from_config(
+            cfg,
+            &options.config_dir,
+            &home_dir,
+            &session_tmpdir,
+            0,
+            &session_ipc_socket_path(session_root),
+            &ca_pem_path,
+        )?;
+        if let Some(guard) = &hook_guard {
+            spec.extra_read_files = guard.readable_files();
+        }
+        spec.deny_read.extend(session.sources());
+        let launcher = match &options.taintlock_bin_override {
+            Some(path) => path.clone(),
+            None => env::current_exe().map_err(TaintLockError::io_no_path)?,
+        };
+        let readable = match &compose {
+            Some(compose) => Readable::Box(&compose.spec),
+            None => Readable::platform(&spec, &launcher),
+        };
+        session.check_exposure(&readable, &workspace)?;
+    }
+
+    let mut log = AuditLogger::open(&audit_path)?;
+    log.redact_with(AuditRedactor::new(cfg, &vault));
+    let audit = Arc::new(Mutex::new(log));
 
     let taint = Arc::new(TaintEngine::new(cfg)?);
     if let Some(guard) = &hook_guard {
@@ -554,12 +627,13 @@ pub async fn run_supervised(
         taint.enable_compose_shell();
     }
     let ipc_sock_path = session_ipc_socket_path(session_root);
-    let ipc = IpcServer::start_with_scrubber(
+    let ipc = IpcServer::start_for_vault(
         &ipc_sock_path,
         Arc::clone(&taint),
-        Arc::clone(&options.approval_gate),
+        Arc::clone(&approval_gate),
         Some(Arc::clone(&audit)),
         Some(vault.scrub_rules()),
+        Some(vault.token_rules()),
         &session_id,
     )
     .await?;
@@ -573,7 +647,15 @@ pub async fn run_supervised(
             session_id: session_id.clone(),
             upstream_extra_roots: options.upstream_extra_roots,
             taint: Some(Arc::clone(&taint)),
-            approval_gate: Arc::clone(&options.approval_gate),
+            approval_gate: Arc::clone(&approval_gate),
+            tier0_credentials: vault_session
+                .as_ref()
+                .map(|session| session.record.tier0.clone())
+                .unwrap_or_default(),
+            binding_sha256: vault_session
+                .as_ref()
+                .map(|session| session.record.binding_sha256.clone())
+                .unwrap_or_default(),
             ..ProxyOptions::default()
         },
     )
@@ -589,6 +671,13 @@ pub async fn run_supervised(
         &ca_pem_path,
     )?;
     spec.strict = options.strict_sandbox || hook_guard.is_some();
+    if let Some(session) = &vault_session {
+        for path in session.sources() {
+            if !spec.deny_read.contains(&path) {
+                spec.deny_read.push(path);
+            }
+        }
+    }
     if let Some(guard) = &hook_guard {
         spec.extra_read_files = guard.readable_files();
     }
@@ -618,6 +707,7 @@ pub async fn run_supervised(
         env_remove.extend(REMOVED_ENV.map(str::to_string));
     }
 
+    let env_clear = confinement.clears_env() || vault_session.is_some();
     let mut env_set = match &compose {
         Some(_) => compose_env,
         None => command_env(
@@ -628,6 +718,12 @@ pub async fn run_supervised(
             &spec.home_dir,
         ),
     };
+    if let (Some(session), None) = (&vault_session, &compose) {
+        env_remove.extend(session.withheld.iter().cloned());
+        let mut inherited = inherited_env(env::vars_os(), &env_remove);
+        inherited.append(&mut env_set);
+        env_set = inherited;
+    }
     if let Some(dir) = &spec.claude_config_dir {
         let dir = dir.to_string_lossy().into_owned();
         env_set.push((CONFIG_DIR_ENV.to_string(), dir));
@@ -658,7 +754,7 @@ pub async fn run_supervised(
 
     if let Some(session) = &mut compose {
         let port = proxy.local_addr().port();
-        let gate = &options.approval_gate;
+        let gate = &approval_gate;
         if let Err(err) = session.open_doors(&taint, gate, &audit, &session_id, port) {
             stop_listeners(proxy, &mut compose, ipc).await;
             return Err(err);
@@ -680,6 +776,7 @@ pub async fn run_supervised(
                 .cloned()
                 .collect(),
             env_remove: env_remove.clone(),
+            env_clear,
         }
         .run()
         .await;
@@ -709,6 +806,9 @@ pub async fn run_supervised(
     if let Some(session) = &compose {
         start_details["enforcement_mode"] = json!(COMPOSE_ENFORCEMENT);
         start_details["compose"] = session.start_details();
+    }
+    if let Some(session) = &vault_session {
+        start_details["vault"] = session.record.details();
     }
     if let Err(err) = crate::audit::append_shared(
         &audit,
@@ -748,7 +848,6 @@ pub async fn run_supervised(
     let program = prepared.program;
     let args = prepared.args;
     let cwd = spec.workspace.clone();
-    let env_clear = confinement.clears_env();
     let scrub_rules = vault.scrub_rules();
     let timeout = options.timeout;
 
@@ -928,6 +1027,26 @@ pub async fn run_supervised(
 
 /// How `session_start` and `session_end` name compose mode. Without it they name no mode.
 const COMPOSE_ENFORCEMENT: &str = "compose_bwrap";
+
+/// What a vault session passes on of the supervisor's own environment: each variable by name, and
+/// none of `removed`. One that is not valid UTF-8 cannot be checked and is left out.
+fn inherited_env(
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+    removed: &[String],
+) -> Vec<(String, String)> {
+    let mut kept = Vec::new();
+    for (name, value) in parent {
+        match (name.into_string(), value.into_string()) {
+            (Ok(name), Ok(value)) if !removed.contains(&name) => kept.push((name, value)),
+            (Ok(_), Ok(_)) => {}
+            (name, _) => {
+                let name = name.unwrap_or_else(|name| name.to_string_lossy().into_owned());
+                eprintln!("taintlock warning: {name} is not valid UTF-8 and is not passed on");
+            }
+        }
+    }
+    kept
+}
 
 /// What the command's environment holds in every mode, except for what belongs to the supervisor's
 /// socket.
@@ -1298,6 +1417,7 @@ mod session_preflight_tests {
             strict_sandbox: false,
             hook_guard: None,
             compose: None,
+            vault: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

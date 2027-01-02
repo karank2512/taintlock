@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use crate::hook_guard::{self, HookGuard, HookGuardOptions, HookLaunch, HookManif
 use crate::hook_policy::HookVendor;
 use crate::ipc::{IpcClient, IPC_SOCK_ENV, IPC_TOKEN_ENV};
 use crate::local_reader::{ScopedReader, COVERAGE_NOTE};
-use crate::lockfile::Lockfile;
+use crate::lockfile::{sha256_hex, Lockfile};
 use crate::mcp::{
     AutoPinFirstRunGate, DenyUnpinnedGate, McpProxy, McpProxyOptions, PinApprovalGate, TtyPinGate,
 };
@@ -37,6 +38,9 @@ use crate::reposcan::scan_repository;
 use crate::sandbox::{apply_landlock_and_exec, checked_workspace};
 use crate::shims::execute_shim;
 use crate::taint::{ApprovalGate, NonInteractiveDenyGate, TtyApprovalGate};
+use crate::vault_env::{
+    self, Handoff, ProcessEnv, VaultLaunch, VaultPlan, VaultRunOptions, EXEC_SUBCOMMAND,
+};
 use crate::wrap::{
     build_agent_command, rollback_mcp_config_file, wrap_mcp_config_file, AgentTarget,
 };
@@ -109,6 +113,9 @@ pub enum Commands {
     /// Internal session-only PATH shim helper for git/gh/ssh taint gating.
     #[command(name = "__shim", hide = true)]
     Shim(ShimArgs),
+    /// Internal second half of `run --vault`, started without the captured values in its environment.
+    #[command(name = EXEC_SUBCOMMAND, hide = true)]
+    VaultExec(VaultExecArgs),
     /// Internal `taintlock demo` fixture: local stdio MCP server.
     #[command(name = "__demo-mcp-server", hide = true)]
     DemoMcpServer(DemoServerArgs),
@@ -210,9 +217,106 @@ pub struct RunArgs {
     #[arg(long, requires = "require_hooks", default_value_t = false)]
     pub hook_arbitrary_command: bool,
 
+    #[command(flatten)]
+    pub vault: VaultArgs,
+
     /// Command and arguments to execute under supervision.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct VaultArgs {
+    /// Keep real credentials out of the command. Each vaulted name is set to a random phantom token
+    /// in the command's environment. TaintLock swaps in the real value only inside its own outbound
+    /// proxy, only for an allowlisted host that the secret is bound to, and only when the session's
+    /// taint policy allows it. A session taints itself: a GET to a host outside
+    /// taint.trusted_read_hosts counts as an untrusted read, so the second request of a `git clone`
+    /// or a second `gh` call is refused under `deny` and asked about under `prompt`.
+    #[arg(long, default_value_t = false)]
+    pub vault: bool,
+
+    /// Capture this variable of the calling shell. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub vault_env: Vec<String>,
+
+    /// Capture every KEY=VALUE pair of this dotenv file, which the command must not be able to
+    /// read. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    pub vault_env_file: Vec<PathBuf>,
+
+    /// Do not capture or bind provider keys by their usual names.
+    #[arg(long, default_value_t = false)]
+    pub vault_no_presets: bool,
+
+    /// Print what would be captured and what each name could be used for, then exit. Names only.
+    #[arg(long, default_value_t = false)]
+    pub vault_plan: bool,
+
+    /// Start although the command can read another copy of this name's value. The vault guarantees
+    /// then do not apply to it. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub vault_accept_readable: Vec<String>,
+
+    /// Add a scoped preset: github-api-write=OWNER/REPO, github-api-write=* or
+    /// github-git-basic=OWNER/REPO. Repeatable. Many `gh` commands need github-api-write=*.
+    #[arg(long, value_name = "PRESET=SCOPE")]
+    pub vault_preset: Vec<String>,
+
+    /// Basic user name of the github-git-basic preset. The default is x-access-token.
+    #[arg(long, value_name = "USER")]
+    pub vault_git_username: Option<String>,
+
+    /// Keep this name usable for a model host after the session has read untrusted content.
+    /// Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub vault_tier0_credential: Vec<String>,
+}
+
+impl VaultArgs {
+    fn options(&self) -> Result<VaultRunOptions> {
+        let files = self.vault_env_file.iter();
+        Ok(VaultRunOptions {
+            captures: self.vault_env.clone(),
+            env_files: files.map(|path| absolute(path)).collect::<Result<_>>()?,
+            no_presets: self.vault_no_presets,
+            preset_opt_in: self.vault_preset.clone(),
+            git_username: self.vault_git_username.clone(),
+            tier0_credentials: self.vault_tier0_credential.clone(),
+            accept_readable: self.vault_accept_readable.clone(),
+        })
+    }
+
+    /// Whether the session is a vault session. Settings for one are an error in any other.
+    fn mode(&self, cfg: &Config) -> Result<bool> {
+        if self.vault || cfg.vault.as_ref().is_some_and(|vault| vault.enabled) {
+            return Ok(true);
+        }
+        match self.vault_plan || self.options()? != VaultRunOptions::default() {
+            true => Err(TaintLockError::CliUsage(
+                "the --vault-* options need --vault, or vault.enabled: true in the policy"
+                    .to_string(),
+            )),
+            false => Ok(false),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct VaultExecArgs {
+    /// Inherited descriptor with the captured values.
+    #[arg(long, hide = true)]
+    pub handoff_fd: i32,
+
+    /// The command line of the first half, without its program name.
+    #[arg(last = true)]
+    pub arguments: Vec<OsString>,
+}
+
+/// Which half of a vault session this process is. Any other session has the first one only.
+enum Stage {
+    First,
+    Sealed(Handoff),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -270,6 +374,9 @@ pub struct WrapArgs {
     /// Validate policy and print the supervised launch plan without executing the agent binary.
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
+
+    #[command(flatten)]
+    pub vault: VaultArgs,
 
     /// Extra arguments forwarded to the coding agent.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -694,13 +801,14 @@ pub fn run_from_env() -> Result<u8> {
 
 pub fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
-        Commands::Run(args) => handle_run(args),
+        Commands::Run(args) => handle_run(args, Stage::First),
         Commands::Doctor(args) => {
             let cfg = validate_preflight_policy(&args.config)?;
             print_preflight(cfg.profile.auth_mode)?;
             Ok(0)
         }
-        Commands::Wrap(args) => handle_wrap(args),
+        Commands::Wrap(args) => handle_wrap(args, Stage::First),
+        Commands::VaultExec(args) => handle_vault_exec(args),
         Commands::HookAdapter(args) => Ok(hook_adapter::run(&args)),
         Commands::HookConfig(args) => handle_hook_config(args).map(|()| 0),
         Commands::McpWrap(args) => handle_mcp_wrap(args).map(|()| 0),
@@ -758,10 +866,87 @@ fn print_preflight(auth_mode: AuthMode) -> Result<()> {
     outcome
 }
 
-fn handle_run(mut args: RunArgs) -> Result<u8> {
+/// Read the policy once, with the digest of exactly the bytes that were read.
+fn load_policy(path: &Path) -> Result<(Config, String)> {
+    let raw = fs::read_to_string(path).map_err(|err| TaintLockError::io(path, err))?;
+    Ok((Config::from_yaml_str(&raw)?, sha256_hex(raw.as_bytes())))
+}
+
+fn home_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| TaintLockError::Sandbox("HOME environment variable is unset".into()))
+}
+
+/// The second half of a vault session. It takes the values over before it does anything else.
+fn handle_vault_exec(args: VaultExecArgs) -> Result<u8> {
+    let owner = nix::unistd::geteuid().as_raw();
+    let handoff = vault_env::read_handoff(args.handoff_fd, owner)?;
+    let arguments = std::iter::once(OsString::from("taintlock")).chain(args.arguments);
+    let cli = Cli::try_parse_from(arguments)
+        .map_err(|_| TaintLockError::CliUsage("the vault handoff names no session".to_string()))?;
+    match cli.command {
+        Commands::Run(args) => handle_run(args, Stage::Sealed(handoff)),
+        Commands::Wrap(args) => handle_wrap(args, Stage::Sealed(handoff)),
+        _ => Err(TaintLockError::CliUsage(
+            "the vault handoff names no session".to_string(),
+        )),
+    }
+}
+
+/// Take the captured values out of this process before anything else is started. For a vault
+/// session this returns only after `--vault-plan`, or with an error.
+fn enter_vault(
+    config: &Path,
+    vault: &VaultArgs,
+    sandbox_mode: Option<SandboxModeArg>,
+) -> Result<Option<u8>> {
+    let (cfg, policy_sha256) = load_policy(config)?;
+    if !vault.mode(&cfg)? {
+        return Ok(None);
+    }
+    let plan = vault_plan(&cfg, config, vault)?;
+    if vault.vault_plan {
+        print!("{}", plan.render(&cfg));
+        return Ok(Some(0));
+    }
+    let compose = compose::requested(sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
+    plan.check_keychain(compose.is_some())?;
+    let exe = env::current_exe().map_err(TaintLockError::io_no_path)?;
+    let arguments: Vec<_> = env::args_os().collect();
+    match vault_env::seal_and_reexec(&plan, &policy_sha256, &exe, &arguments)? {}
+}
+
+fn vault_plan(cfg: &Config, config: &Path, vault: &VaultArgs) -> Result<VaultPlan> {
+    let base_dir = config_parent(config);
+    VaultPlan::resolve(cfg, &vault.options()?, &ProcessEnv, base_dir, &home_dir()?)
+}
+
+fn handle_run(mut args: RunArgs, stage: Stage) -> Result<u8> {
+    if let Stage::First = stage {
+        if let Some(code) = enter_vault(&args.config, &args.vault, args.sandbox_mode)? {
+            return Ok(code);
+        }
+    }
     // Fixed once, so that every later check and the log itself mean the same file.
     args.audit = args.audit.as_deref().map(absolute).transpose()?;
-    let cfg = Config::from_file(&args.config)?;
+    let (cfg, policy_sha256) = load_policy(&args.config)?;
+    cfg.warn_reserved();
+    let vault = match (stage, args.vault.mode(&cfg)?) {
+        (Stage::Sealed(handoff), true) if handoff.policy_sha256 == policy_sha256 => {
+            Some(VaultLaunch {
+                options: args.vault.options()?,
+                env: Arc::new(handoff.env),
+                expected_binding_sha256: Some(handoff.binding_sha256),
+            })
+        }
+        (Stage::First, false) => None,
+        _ => {
+            return Err(TaintLockError::Vault(
+                "the policy changed while the session was starting".to_string(),
+            ))
+        }
+    };
     let compose = compose::requested(args.sandbox_mode.map(Into::into), cfg.sandbox.mode)?;
     if compose.is_none() {
         if let Some(notice) = compose::unused_keys_notice(&cfg) {
@@ -854,6 +1039,7 @@ fn handle_run(mut args: RunArgs) -> Result<u8> {
         strict_sandbox: args.strict_sandbox,
         hook_guard,
         compose,
+        vault,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -869,7 +1055,7 @@ fn handle_run(mut args: RunArgs) -> Result<u8> {
     Ok(code)
 }
 
-fn handle_wrap(args: WrapArgs) -> Result<u8> {
+fn handle_wrap(args: WrapArgs, stage: Stage) -> Result<u8> {
     let target = match args.agent {
         WrapAgentArg::Claude => AgentTarget::Claude,
         WrapAgentArg::Codex => AgentTarget::Codex,
@@ -879,6 +1065,14 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         return Err(TaintLockError::CliUsage(
             "SIMULATED hold mode is only supported by `taintlock run` with --pending-dir and --mock-sink-dir".to_string(),
         ));
+    }
+
+    if !args.dry_run {
+        if let Stage::First = stage {
+            if let Some(code) = enter_vault(&args.config, &args.vault, args.sandbox_mode)? {
+                return Ok(code);
+            }
+        }
     }
 
     let mut command = build_agent_command(target, &args.extra_args);
@@ -921,11 +1115,17 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         if guard.is_some() {
             println!("hooks: pinned files and settings layers match; hook delivery not checked");
         }
+        if args.vault.mode(&cfg)? {
+            print!(
+                "{}",
+                vault_plan(&cfg, &args.config, &args.vault)?.render(&cfg)
+            );
+        }
         print_preflight(cfg.profile.auth_mode)?;
         return Ok(0);
     }
 
-    handle_run(RunArgs {
+    let run = RunArgs {
         config: args.config,
         non_interactive: args.non_interactive,
         audit: args.audit,
@@ -941,8 +1141,10 @@ fn handle_wrap(args: WrapArgs) -> Result<u8> {
         hook_manifest: args.require_hooks,
         hook_start_timeout_ms: 30_000,
         hook_arbitrary_command: false,
+        vault: args.vault,
         command,
-    })
+    };
+    handle_run(run, stage)
 }
 
 /// Add the pinned settings to a Claude command if they are not administrator configuration, then
@@ -1514,6 +1716,88 @@ fn handle_pending_inner(args: PendingArgs) -> Result<u8> {
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn run_args(config: &Path) -> RunArgs {
+        let config = config.to_str().unwrap();
+        let argv = [
+            "taintlock",
+            "run",
+            "--config",
+            config,
+            "--vault",
+            "--",
+            "true",
+        ];
+        let Commands::Run(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected a run command");
+        };
+        args
+    }
+
+    #[test]
+    fn the_help_of_run_and_wrap_says_that_a_session_taints_itself() {
+        for name in ["run", "wrap"] {
+            let mut cli = Cli::command();
+            let command = cli.find_subcommand_mut(name).unwrap();
+            for help in [command.render_help(), command.render_long_help()] {
+                let help = help.to_string();
+                let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+                for part in [
+                    "A session taints itself: a GET to a host outside taint.trusted_read_hosts \
+                     counts as an untrusted read",
+                    "the second request of a `git clone` or a second `gh` call is refused under \
+                     `deny` and asked about under `prompt`",
+                ] {
+                    assert!(help.contains(part), "{name}: {part} is not in {help}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn e12_a_policy_that_changed_between_the_halves_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        fs::write(&path, Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        let (_, before) = load_policy(&path).unwrap();
+        fs::write(
+            &path,
+            Config::starter_yaml(AuthMode::ApiKey) + "# changed\n",
+        )
+        .unwrap();
+        let handoff = Handoff {
+            policy_sha256: before,
+            binding_sha256: String::new(),
+            env: Default::default(),
+        };
+        let error = handle_run(run_args(&path), Stage::Sealed(handoff)).unwrap_err();
+        assert!(error.to_string().contains("the policy changed"), "{error}");
+    }
+
+    #[test]
+    fn the_second_half_starts_sessions_only() {
+        let argv = [
+            "taintlock",
+            EXEC_SUBCOMMAND,
+            "--handoff-fd",
+            "3",
+            "--",
+            "run",
+            "--",
+            "sh",
+        ];
+        let Commands::VaultExec(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected the hidden command");
+        };
+        assert_eq!(args.handoff_fd, 3);
+        assert_eq!(args.arguments, ["run", "--", "sh"]);
     }
 }
 

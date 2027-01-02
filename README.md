@@ -304,8 +304,8 @@ that is unknown, and the report says so. The Python
 
 | Platform | Install | Checked | Not verified |
 | :--- | :--- | :--- | :--- |
-| **Linux x86_64** | v0.1.1 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [17 of 24 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
-| **macOS arm64** | v0.1.1 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 17 targets](docs/TESTING.md) on macOS 15, less seven tests. On one clean GitHub-hosted macOS 15.8.3 arm64 runner, `install.sh --version v0.1.1` [downloaded the release](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477), verified its SHA-256 and installed it, and `demo` and `demo --same-tool` passed. | Other macOS versions, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
+| **Linux x86_64** | v0.1.1 binary (glibc 2.39+) or source | On Ubuntu 24.04 with Linux 6.8 (Landlock ABI v4) and glibc 2.39: offline tests, `demo`, `review`, `replay`, bundle packaging and clean install, and a download of v0.1.0 with `install.sh`. Hosted CI runs [18 of 25 integration targets](docs/TESTING.md). | Other distributions and kernels. Landlock was active in the supervised runs, but there has been no dedicated confinement test of an installed package. |
+| **macOS arm64** | v0.1.1 binary or source | On macOS 27.2.1 with Rust 1.85.0, at or before v0.1.0: the Rust test suite, lints, `demo`, bundle build, clean install, and the offline benchmark (16 of 16 scenarios) with its Seatbelt checks, which denied a credential read and writes to `~/.ssh` and `.git/hooks`. Hosted CI runs [the same 18 targets](docs/TESTING.md) on macOS 15, less eight tests and plus two for macOS only. On one clean GitHub-hosted macOS 15.8.3 arm64 runner, `install.sh --version v0.1.1` [downloaded the release](https://github.com/karank2512/taintlock/actions/runs/52998189271/job/164097457477), verified its SHA-256 and installed it, and `demo` and `demo --same-tool` passed. | Other macOS versions, Gatekeeper prompts, Keychain-backed secrets and the Python suites of the benchmark harness. |
 | **Windows**, Intel Macs, Linux arm64 | No binary | Nothing. Windows is **not supported** and needs its own confinement design. | Everything. |
 
 | Client or mode | Status | Tested offline | Tested with a live model |
@@ -431,6 +431,7 @@ never in a public issue.
 | `demo` | Offline comparison of trusted and untrusted sources; `--same-tool` compares origins |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client ([what was tested](#supported-platforms-and-clients)) |
+| `run --vault`, `wrap --vault` | Experimental. Give the command session tokens in place of real credentials ([how it works](docs/ARCHITECTURE.md#vault-mode-experimental)) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
 | `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; refuses `external_write` and `exec` outside `run` |
 | `read-file` | Read one workspace file and record that it was supplied |

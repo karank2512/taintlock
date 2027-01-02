@@ -1,0 +1,87 @@
+# A policy for `taintlock run --vault`: the GitHub token of your shell stays out of the command.
+#
+# The command's environment holds a random session token (`tlk_phantom_` and 40 hex digits) under the
+# name GITHUB_TOKEN. TaintLock writes the real value only into a request that matches one of the
+# `inject` rules below, and only if the session may still use it. Copy this file to your project root
+# as `taintlock.yaml` and replace OWNER/REPO, then:
+#
+#   taintlock validate --config taintlock.yaml
+#   taintlock run --vault --vault-plan -- true          # names and rules only; starts nothing
+#   taintlock run --vault -- sh -c 'curl -s -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
+#
+# The start is refused if the workspace, the command line or another variable holds a second copy of
+# the value, for example a URL with the token in `.git/config`.
+version: 1
+
+profile:
+  name: vault-github
+  auth_mode: api-key
+
+egress:
+  intercept_hosts:
+    - api.github.com
+    - github.com
+  tunnel_hosts: []
+  llm_hosts: []
+
+secrets:
+  - name: GITHUB_TOKEN
+    source: { type: env, var: GITHUB_TOKEN }    # vault mode only
+    # These rules replace the built-in ones for this name. Without `port`, a rule means port 443.
+    inject:
+      # Read the API, as `curl` and libraries send the token.
+      - host: api.github.com
+        methods: [GET, HEAD]
+        path_prefix: /
+        header: Authorization
+        prefix: "Bearer "
+      # The same as `gh` sends it. Many `gh` commands use POST /graphql, which this does not cover:
+      # add a rule for it only if the agent may use all that the token allows there.
+      - host: api.github.com
+        methods: [GET, HEAD]
+        path_prefix: /
+        header: Authorization
+        prefix: "token "
+      # `git` over HTTPS for one repository. The token is the password of this user name. Pushes
+      # over 16 MiB get 413.
+      - host: github.com
+        methods: [GET, POST]
+        path_prefix: /OWNER/REPO.git/
+        header: Authorization
+        scheme: basic_password
+        basic_username: x-access-token
+
+taint:
+  on_untrusted_read:
+    # Also decides about reads that use a credential. A GET marks the session, so the second request
+    # of a `git clone` and the second `gh` call are asked about here, and refused under `deny`.
+    external_write: prompt
+    mcp_external_write: deny
+    mcp_exec: deny
+    shell_network_write: prompt
+  # Leave GitHub out: issue and pull request text can come from anybody.
+  trusted_read_hosts: []
+
+sandbox:
+  workspace: "."
+  # See minimal-local-dev.yaml: entries inside the workspace are enforced on macOS only.
+  deny_read:
+    - ~/.ssh
+    - ~/.aws
+    - ~/.gnupg
+    - ~/.kube
+    - ~/.netrc
+    - .env
+  deny_write:
+    - .git/hooks
+    - taintlock.yaml
+    - ~/.zshrc
+    - ~/.bashrc
+    - ~/Library/LaunchAgents
+  allow_oauth_paths: []
+
+mcp_servers: []
+
+audit:
+  path: .taintlock/audit.jsonl    # add `.taintlock/` to .gitignore
+  fail_closed: true

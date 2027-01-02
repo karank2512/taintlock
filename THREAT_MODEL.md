@@ -8,19 +8,19 @@ TaintLock separates execution into two privilege domains on the developer's loca
 
 1. **Unsandboxed Supervisor (`taintlock`)**
    * Runs under the developer's host UID.
-   * Exclusively holds real API keys and secrets in RAM (loaded from macOS Keychain, Linux Secret Service, or an out-of-sandbox `.env` file).
+   * Exclusively holds real API keys and secrets in RAM (loaded from macOS Keychain, Linux Secret Service, or an out-of-sandbox `.env` file, and in vault mode from the environment of the calling shell).
    * Owns the ephemeral per-session TLS CA, selective TLS MITM proxy (`127.0.0.1:<ephemeral>`), shared in-memory session taint state machine, authenticated Unix domain socket IPC hub, MCP `stdio` JSON-RPC proxy, PTY byte-scrubber, and append-only hash-chained JSONL audit ledger.
    * Exposes an out-of-band `/dev/tty` approval gate and a supervisor-only taint-clear control that the confined child cannot invoke.
 2. **Confined Coding Agent Tree**
    * Intended to run local CLI commands or coding-agent processes, their subshells, and child tool invocations inside OS kernel confinement (macOS Seatbelt `sandbox-exec` or Linux Landlock). Current verification is limited to local offline fixtures and to the hosted CI targets for Linux `x86_64` and macOS ARM64 listed in [docs/TESTING.md](docs/TESTING.md); no live vendor subscription is shipped or verified, and live model runs are limited to the two tests in item 6 of section 4, standalone Linux host Landlock confinement verification remains incomplete, and Seatbelt/Landlock write-confinement of the simulated pending store and mock sink is not verified.
-   * Receives only opaque session-bound secret handles (`tl_sec_<32hex>`) in environment variables, never real secret bytes.
+   * Receives only opaque session-bound secret handles (`tl_sec_<32hex>`) in environment variables for the secrets that the policy vaults. Other variables of the calling shell are inherited as they are, unless the session runs with `--vault` (see T6), where captured names hold `tlk_phantom_<40hex>` instead.
    * Trusts the ephemeral session CA strictly through child process environment variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`) without modifying the host system trust store.
    * Applies platform-specific outbound network rules: on macOS, configured Seatbelt rules (exercised in offline fixture tests) deny outbound network connections except `localhost:<proxy_port>` and the supervisor IPC Unix socket; on Linux, Landlock targets TCP `connect` port restriction to `proxy_port` only under ABI v4 (Linux 6.7+, without UDP or non-TCP raw-socket blocking and with standalone host verification incomplete; Linux `< 6.7` requires a separate network namespace to block direct TCP bypasses).
    * An opt-in compose mode (`--sandbox-mode compose-bwrap`, Linux only) replaces Landlock with a bubblewrap namespace box and lets Claude Code's own sandbox run inside it for shell commands. It is off by default. Section 5 says what it gives and what it gives up.
 
 ## 2. In-Scope Threats
 
-TaintLock is designed to mitigate five concrete local coding-agent attack classes:
+TaintLock is designed to mitigate six concrete local coding-agent attack classes:
 
 ### T1: Indirect Prompt Injection Leading to Secret Exfiltration (OWASP ASI01, ASI02)
 * **Attack:** Untrusted content from a web page, GitHub issue, repository README, or MCP tool output instructs the coding agent to read `.env` or dump environment variables and exfiltrate them over `curl`, Python/Node HTTP clients, or an MCP tool.
@@ -33,7 +33,8 @@ TaintLock is designed to mitigate five concrete local coding-agent attack classe
 * **Attack:** A tool, HTTP upstream, or shell command echoes a vaulted API key into stdout, stderr, or an HTTP response body, which the agent then forwards into LLM prompts or cloud telemetry traces.
 * **Controls:**
   * Every LLM host listed in `egress.llm_hosts` must be in `egress.intercept_hosts` so response and request payloads pass through TaintLock's proxy.
-  * Sliding-window byte-scrubbing on HTTP responses and child PTY streams redacts raw, standard Base64, URL-safe Base64, URL-encoded, and JSON-escaped encodings of vaulted secrets across arbitrary chunk boundaries.
+  * Sliding-window byte-scrubbing on HTTP responses and child PTY streams redacts raw, standard Base64, URL-safe Base64, URL-encoded, JSON-escaped, and hexadecimal encodings of vaulted secrets across arbitrary chunk boundaries. Audit details are redacted before they are hashed and written.
+  * Under `taintlock run`, the MCP proxy has every message of a server, `tools/list` replies included, searched by the supervisor before it goes to the client. The proxy runs inside the confined tree and has already read the message, so this protects the client and the model, not the proxy process.
 
 ### T3: Cross-Surface Toxic Tool Chaining (OWASP ASI01, ASI03)
 * **Attack:** The agent ingests untrusted data on one surface (such as an MCP `stdio` tool or an external HTTP GET) and then invokes a state-mutating sink on another surface (such as `curl -X POST` to a webhook, `git push`, `gh`, or a mutating MCP tool).
@@ -64,6 +65,30 @@ TaintLock is designed to mitigate five concrete local coding-agent attack classe
   * With `shell_network_write: deny`, the hook adapter refuses every shell call and every skill shell command that a pinned Claude Code binary reports, before it runs and from the first call on, so one command that reads and sends does not start. Such a policy starts no other command. This holds only for calls the client reports and for a client that keeps to the answer (see Section 4, item 11). The default `prompt` is unchanged.
   * HTTP/1.1 `Upgrade` requests (such as WebSocket upgrades) fail closed with `501 Not Implemented` on `intercept_hosts` so clients cannot switch out of HTTP/1.1 framing into uninspected binary streams; hosts requiring raw tunneling must be explicitly listed in `tunnel_hosts` (which can never receive injected secrets).
 
+### T6: Credential Theft from the Agent's Environment (OWASP ASI01, ASI02)
+* **Attack:** Untrusted text steers the agent, or code it runs, to take a token such as `GITHUB_TOKEN` from the environment it inherited, and to send it away or use it for an action of the attacker. Without `--vault`, a variable of the user's shell that the policy does not vault reaches the child unchanged.
+* **Controls (experimental, only in a session started with `--vault` or `vault.enabled: true`):**
+
+```text
+For each captured name, in a session started with --vault:
+1. The command's environment holds a random session token for that name, not the real value.
+2. TaintLock writes the real value only into an outgoing HTTPS request that it has matched to a
+   binding of that name, after the checks listed in the threat model.
+3. TaintLock redacts the real value from proxied responses, terminal output, MCP frames and audit
+   details when it appears whole in one of the listed encodings.
+This does not cover copies of the value that exist elsewhere (another variable, a readable file,
+another process), sources you accepted as readable, or a value that was split or transformed.
+```
+
+  * **Checks before the real value is written (point 2).** The request is HTTPS to an intercepted host, with a well-formed head. `CONNECT` host, TLS server name, request target and `Host` header agree. The token is the whole value of the bound header or the exact Basic password of the bound user, and method, path and port match one binding. The taint policy allows the use, which for credentials includes reads. The server's certificate is valid for the name. Right before sending, the gates are open, the session has not changed since the decision, and the decision is in the audit log. TaintLock follows no redirect.
+  * **Encodings that are found (point 3).** Raw, percent-encoded, JSON-escaped, hexadecimal, and standard and URL-safe Base64 at each of the three alignments (in the middle of a longer text for values of 8 bytes or more). Compressed replies of a host with a binding are refused.
+  * The session token is a capability, not a harmless string: inside its session it can ask for every use that the bindings and the taint policy allow. Bindings are narrow by default (GitHub: `GET` and `HEAD` of the API), and the provider's own permissions of the token still decide what an allowed request can do.
+  * A token in a JSON request to a model host is replaced by a label with its name. In any other place than its bound header, or encoded, it is refused. Parts of a token are not recognised, and no part is ever replaced by the real value.
+  * After an untrusted read, a model host gets a credential only if the user consented to that by name.
+  * The start is refused when the value is also in another variable, an argument, a readable dotenv source or, as far as a limited search finds it, a file of the workspace.
+* **Unix sockets and the keychain.** Landlock does not stop `connect()` to a Unix socket. A command in the default mode on Linux can therefore reach services of the user that listen on one, if the path is readable: an unlocked Secret Service, which would hand it the stored value, or a user service manager, which could start programs outside the sandbox. For that reason `--vault` refuses `type: keychain` outside compose mode unless the name is accepted as readable. The same rule applies on macOS, where whether a command is denied the item was not tested.
+* **Not tested on macOS.** Two tests of this mode exist for macOS only (the process list, and the denial of a dotenv file) and neither has been run.
+
 ## 3. Audit Integrity Model
 
 * Audit records link to the previous JSONL entry through `prev_hash` and include a canonical SHA-256 `entry_hash`. With audit logging configured, append or lock failures can stop proxy processing, cause an IPC denial or error, propagate from MCP handling, or fail session reporting. Previously completed effects are not rolled back. Kernel sandbox denials do not produce audit records.
@@ -87,6 +112,7 @@ TaintLock does not claim to defend against the following threats:
 10. **Tool calls a vendor does not report, and same-user changes to hook files:** `run --require-hooks` fails closed for the events it receives, but it cannot detect a tool call for which the vendor runs no hook. Without root, the pinned hook files belong to the same user as the supervised command: the sandbox blocks writes to them but not `chmod`, any process of that user outside the sandbox can replace them, and a change undone between two checks is not seen. Every process in the session inherits the token that sends hook events, so a session start receipt shows that a hook ran, not that all later calls are reported. A vendor session that says it continues an earlier one starts marked, unless this supervisor saw it start. That rests on the source and session id the client reports: a resumed session reported as `startup` starts clean. Claude Code's planning tools (such as `TodoWrite` and `AskUserQuestion`) are allowed without a mark, so untrusted text that the operator pastes into an answer is not noticed. `TaskGet` and `TaskList` rely on a task list that no other session shares. TaintLock removes `CLAUDE_CODE_TASK_LIST_ID` for that, and that this is the variable which shares one is UNVERIFIED. Plugins and remotely managed vendor settings are not inspected.
 11. **What a denied shell leaves open:** `shell_network_write: deny` is enforced by the vendor client acting on a hook's answer. It was checked offline with Claude Code 2.1.353 and a scripted model: `PreToolUse` refusals for shell calls, and `PreSkillShellCommand` refusals and the `disableSkillShellExecution` setting for a skill in the user's directory. No live session was run, and skills that ship with the client or come from an administrator were not tried. The setting's own description does not name those two sources, so for them only the hook stands. Commands the client starts on its own account (from its settings, or to launch MCP servers) are no tool calls, and which hooks report them was not examined. Vendor web tools (`WebFetch`, `WebSearch`) are marked as reads and not refused, although a URL can carry data. Files the agent edits can take effect when someone runs them later. Codex is refused under this rule, because its managed hooks were never tried with shell calls.
 12. **What compose mode leaves open:** The opt-in mode of section 5 does not defend against kernel bugs in user namespaces, does not turn the vendor sandbox into a boundary that TaintLock vouches for, and is not shown to hold for a model-driven session or on macOS. Section 5.3 lists what it gives up against the default, section 5.4 what it does not do, and section 5.5 what has and has not been checked.
+13. **What vault mode leaves open:** `--vault` does not protect a credential from other processes of the same user outside the session, which can read TaintLock's memory or the shell it was started from. It does not find a value that a server or program returns split, reversed, encrypted or in an encoding that T6 does not list. It does not limit what an allowed request does at the provider, and it does not cover names accepted with `--vault-accept-readable`. The search of the workspace for copies is limited and advisory. The supervisor confirms to any process in the session whether a text contains a vaulted value, so a short or guessable value can be confirmed by trying; TaintLock warns about values under 16 bytes.
 
 ## 5. Compose Mode (Opt-in, Linux Only)
 
