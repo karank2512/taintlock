@@ -1,3 +1,5 @@
+mod wire;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::future::Future;
@@ -9,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
@@ -25,6 +27,7 @@ use crate::provenance::{
 };
 use crate::scrubber::ScrubRuleSet;
 use crate::taint::{SinkAction, SinkKind};
+use wire::{id_key, BoundedLines, Line, ParseError, ServerMessage, ShapeError};
 
 pub const MCP_SECURITY_ERROR_RUG_PULL: i64 = -32001;
 pub const MCP_SECURITY_ERROR_TAINT_DENIED: i64 = -32002;
@@ -268,8 +271,10 @@ impl McpProxy {
         let mut pending_probes: HashSet<String> = HashSet::new();
         let mut probe_counter: u64 = 0;
 
-        let mut client_lines = client_in.lines();
-        let mut child_lines = child_out_reader.lines();
+        // A client gets an answer to an oversized line, so that line is read to its end. An
+        // oversized line from the server ends the session at once.
+        let mut client_lines = BoundedLines::new(client_in, MAX_JSONRPC_LINE_BYTES, true);
+        let mut child_lines = BoundedLines::new(child_out_reader, MAX_JSONRPC_LINE_BYTES, false);
         let mut queued_client_lines: VecDeque<String> = VecDeque::new();
         let mut queued_client_bytes: usize = 0;
         let mut pending_approval: Option<PendingApproval> = None;
@@ -321,9 +326,8 @@ impl McpProxy {
                 biased;
 
                 res = client_lines.next_line(), if !client_eof => {
-                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
-                    match maybe_line {
-                        None => {
+                    match res {
+                        Ok(Line::Eof) => {
                             client_eof = true;
                             // Drop any pending approval synchronously so its supervisor IPC UDS
                             // stream closes immediately; a late terminal approval will then fail
@@ -336,17 +340,17 @@ impl McpProxy {
                             eof_deadline = Some(tokio::time::Instant::now() + CLIENT_EOF_DRAIN_TIMEOUT);
                             continue;
                         }
-                        Some(line) => {
-                            if line.len() > MAX_JSONRPC_LINE_BYTES {
-                                write_jsonrpc_error(
-                                    &mut client_out,
-                                    Value::Null,
-                                    -32600,
-                                    "taintlock: JSON-RPC message exceeded size limit",
-                                    None,
-                                ).await?;
-                                continue;
-                            }
+                        Ok(Line::TooLong) => {
+                            write_jsonrpc_error(
+                                &mut client_out,
+                                Value::Null,
+                                -32600,
+                                "taintlock: JSON-RPC message exceeded size limit",
+                                None,
+                            ).await?;
+                            continue;
+                        }
+                        Ok(Line::Text(line)) => {
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -374,45 +378,63 @@ impl McpProxy {
                             queued_client_bytes += trimmed.len();
                             queued_client_lines.push_back(trimmed.to_string());
                         }
+                        Ok(Line::NotUtf8) => {
+                            drop(pending_approval.take());
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(TaintLockError::io_no_path(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "stream did not contain valid UTF-8",
+                            )));
+                        }
+                        Err(err) => {
+                            drop(pending_approval.take());
+                            let _ = kill_child_process_group(&mut child, child_pid).await;
+                            return Err(TaintLockError::io_no_path(err));
+                        }
                     }
                 }
 
                 res = child_lines.next_line() => {
-                    let maybe_line = res.map_err(TaintLockError::io_no_path)?;
-                    let Some(child_line) = maybe_line else {
-                        break;
+                    let outcome = match res {
+                        Ok(Line::Eof) => break,
+                        Ok(Line::TooLong) => {
+                            drop(pending_approval.take());
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_oversized_response_killed",
+                                OwaspTag::Asi04,
+                                AuditDecision::Kill,
+                                json!({"server": options.server_name, "kill_ms": kill_ms}),
+                            )?;
+                            return Err(TaintLockError::Mcp(
+                                "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
+                            ));
+                        }
+                        Ok(Line::NotUtf8) => Err(ChildViolation::Malformed {
+                            reason: "invalid_utf8",
+                            message: "child MCP server emitted a line that is not UTF-8".to_string(),
+                        }),
+                        Ok(Line::Text(child_line)) => {
+                            let trimmed = child_line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            handle_child_message(
+                                trimmed,
+                                &server_cfg,
+                                &policy_sha256,
+                                &options,
+                                &mut lockfile,
+                                &mut pending,
+                                &mut pending_probes,
+                                &mut probe_counter,
+                                &mut child_stdin,
+                                &mut client_out,
+                            ).await
+                        }
+                        Err(err) => Err(ChildViolation::Fatal(TaintLockError::io_no_path(err))),
                     };
-                    if child_line.len() > MAX_JSONRPC_LINE_BYTES {
-                        drop(pending_approval.take());
-                        let kill_ms = kill_child_process_group(&mut child, child_pid).await;
-                        record_audit(
-                            &options,
-                            "mcp_oversized_response_killed",
-                            OwaspTag::Asi04,
-                            AuditDecision::Kill,
-                            json!({"server": options.server_name, "kill_ms": kill_ms}),
-                        )?;
-                        return Err(TaintLockError::Mcp(
-                            "MCP child response exceeded 8 MiB limit; child terminated".to_string(),
-                        ));
-                    }
-                    let trimmed = child_line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    let outcome = handle_child_message(
-                        trimmed,
-                        &server_cfg,
-                        &policy_sha256,
-                        &options,
-                        &mut lockfile,
-                        &mut pending,
-                        &mut pending_probes,
-                        &mut probe_counter,
-                        &mut child_stdin,
-                        &mut client_out,
-                    ).await;
 
                     match outcome {
                         Ok(()) => {}
@@ -489,6 +511,22 @@ impl McpProxy {
                             ).await;
                             return Err(TaintLockError::Mcp(reason));
                         }
+                        Err(ChildViolation::Malformed { reason, message }) => {
+                            drop(pending_approval.take());
+                            let kill_ms = kill_child_process_group(&mut child, child_pid).await;
+                            record_audit(
+                                &options,
+                                "mcp_malformed_message_killed",
+                                OwaspTag::Asi04,
+                                AuditDecision::Kill,
+                                json!({
+                                    "server": options.server_name,
+                                    "reason": reason,
+                                    "kill_ms": kill_ms
+                                }),
+                            )?;
+                            return Err(TaintLockError::Mcp(message));
+                        }
                         Err(ChildViolation::Fatal(err)) => {
                             drop(pending_approval.take());
                             let _ = kill_child_process_group(&mut child, child_pid).await;
@@ -558,6 +596,12 @@ enum ChildViolation {
         raw_id: Value,
         reason: String,
     },
+    /// The server wrote something that is not one well-formed message. `reason` is recorded, so
+    /// it is a fixed text and never comes from the server.
+    Malformed {
+        reason: &'static str,
+        message: String,
+    },
     Fatal(TaintLockError),
 }
 
@@ -579,8 +623,14 @@ where
     W1: AsyncWrite + Unpin,
     W2: AsyncWrite + Unpin,
 {
-    let msg: Value = match serde_json::from_str::<Value>(raw_line) {
-        Ok(v) if v.is_object() => v,
+    // A repeated member counts with its last value. The server might read another one, so it gets
+    // the message as it was read here instead of the raw line.
+    let (parsed, has_repeat) = match wire::parse_strict(raw_line) {
+        Err(ParseError::RepeatedMember) => (serde_json::from_str(raw_line).ok(), true),
+        other => (other.ok(), false),
+    };
+    let msg: Value = match parsed {
+        Some(v @ Value::Object(_)) => v,
         _ => {
             write_jsonrpc_error(
                 client_out,
@@ -593,6 +643,12 @@ where
             return Ok(ClientMessageOutcome::Done);
         }
     };
+    let as_read = if has_repeat {
+        Some(canonical_json_string(&msg)?)
+    } else {
+        None
+    };
+    let client_line = as_read.as_deref().unwrap_or(raw_line);
 
     let method = msg.get("method").and_then(Value::as_str);
     // Only requests expect a response. A client's reply to a server request also has an id and
@@ -601,7 +657,7 @@ where
 
     // Reusing an id that is still in flight would make responses attributable to the wrong read.
     if let Some(id) = &raw_id {
-        if pending.contains_key(&id_map_key(id)) {
+        if pending.contains_key(&id_key(id)) {
             write_jsonrpc_error(
                 client_out,
                 id.clone(),
@@ -617,10 +673,10 @@ where
     match method {
         Some("tools/list") => {
             if let Some(id) = raw_id {
-                let key = id_map_key(&id);
+                let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsList { raw_id: id });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
         Some("tools/call") => {
             let tool_name = msg
@@ -764,23 +820,27 @@ where
             }
 
             if let Some(id) = raw_id {
-                let key = id_map_key(&id);
+                let key = id_key(&id);
                 pending.insert(key, PendingCall::ToolsCall { tool_name });
             }
-            write_raw_line(child_stdin, line_to_forward.as_deref().unwrap_or(raw_line)).await?;
+            write_raw_line(
+                child_stdin,
+                line_to_forward.as_deref().unwrap_or(client_line),
+            )
+            .await?;
         }
         Some("resources/read") => {
             if let Some(id) = raw_id {
                 let uri = msg.pointer("/params/uri").cloned().unwrap_or(Value::Null);
-                pending.insert(id_map_key(&id), PendingCall::ResourcesRead { uri });
+                pending.insert(id_key(&id), PendingCall::ResourcesRead { uri });
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
         _ => {
             if let Some(id) = raw_id {
-                pending.insert(id_map_key(&id), PendingCall::Other);
+                pending.insert(id_key(&id), PendingCall::Other);
             }
-            write_raw_line(child_stdin, raw_line).await?;
+            write_raw_line(child_stdin, client_line).await?;
         }
     }
 
@@ -868,7 +928,7 @@ where
     }
 
     if let Some(id) = raw_id {
-        let key = id_map_key(&id);
+        let key = id_key(&id);
         pending.insert(key, PendingCall::ToolsCall { tool_name });
     }
     write_raw_line(child_stdin, &outbound_line).await
@@ -887,14 +947,14 @@ fn matching_cancel_request_id(raw_line: &str) -> Option<String> {
     if req_id.is_null() {
         return None;
     }
-    Some(id_map_key(req_id))
+    Some(id_key(req_id))
 }
 
 fn is_matching_cancel(raw_line: &str, pending_raw_id: Option<&Value>) -> bool {
     let Some(pending_id) = pending_raw_id else {
         return false;
     };
-    matching_cancel_request_id(raw_line).as_deref() == Some(id_map_key(pending_id).as_str())
+    matching_cancel_request_id(raw_line).as_deref() == Some(id_key(pending_id).as_str())
 }
 
 fn find_matching_cancel(
@@ -902,7 +962,7 @@ fn find_matching_cancel(
     pending_raw_id: Option<&Value>,
 ) -> Option<usize> {
     let pending_id = pending_raw_id?;
-    let target_key = id_map_key(pending_id);
+    let target_key = id_key(pending_id);
     queued
         .iter()
         .position(|line| matching_cancel_request_id(line).as_deref() == Some(target_key.as_str()))
@@ -925,16 +985,34 @@ where
     W1: AsyncWrite + Unpin,
     W2: AsyncWrite + Unpin,
 {
-    let msg: Value = serde_json::from_str(raw_line).map_err(|err| {
-        ChildViolation::Fatal(TaintLockError::Mcp(format!(
-            "child MCP server emitted invalid JSON: {}",
-            err
-        )))
+    let msg = wire::parse_strict(raw_line).map_err(|err| match err {
+        ParseError::InvalidJson(err) => ChildViolation::Malformed {
+            reason: "invalid_json",
+            message: format!("child MCP server emitted invalid JSON: {}", err),
+        },
+        ParseError::RepeatedMember => ChildViolation::Malformed {
+            reason: "repeated_member",
+            message: "child MCP server emitted an object with a repeated member name".to_string(),
+        },
+    })?;
+    let message = wire::classify_server_message(&msg).map_err(|err| match err {
+        ShapeError::NotAnObject => ChildViolation::Malformed {
+            reason: "not_an_object",
+            message: "child MCP server emitted a message that is not a JSON object".to_string(),
+        },
+        ShapeError::InvalidShape => ChildViolation::Malformed {
+            reason: "invalid_message_shape",
+            message:
+                "child MCP server emitted a message that is not a request, a notification or a response"
+                    .to_string(),
+        },
     })?;
 
-    // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
-    if msg.get("id").is_none() {
-        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+    let (id, has_result) = match message {
+        // Intercept mid-session notifications/tools/list_changed and actively re-verify schema.
+        ServerMessage::Notification {
+            method: "notifications/tools/list_changed",
+        } => {
             *probe_counter += 1;
             let probe_id = format!("{}{}", INTERNAL_VERIFY_ID_PREFIX, *probe_counter);
             pending_probes.insert(probe_id.clone());
@@ -949,22 +1027,15 @@ where
             }
             return Ok(());
         }
-
-        let outbound = maybe_scrub_line(raw_line, options)?;
-        write_raw_line(client_out, &outbound).await?;
-        return Ok(());
-    }
-
-    // A server-initiated request may share an id with a client request still in flight. It is
-    // not that request's response, so the pending entry must survive it.
-    if msg.get("method").is_some() {
-        let outbound = maybe_scrub_line(raw_line, options)?;
-        write_raw_line(client_out, &outbound).await?;
-        return Ok(());
-    }
-
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let id_key = id_map_key(&id);
+        // A server-initiated request may share an id with a client request still in flight. It
+        // is not that request's response, so the pending entry must survive it.
+        ServerMessage::Request | ServerMessage::Notification { .. } => {
+            let outbound = maybe_scrub_line(raw_line, options)?;
+            write_raw_line(client_out, &outbound).await?;
+            return Ok(());
+        }
+        ServerMessage::Response { id, has_result } => (id, has_result),
+    };
 
     // Handle responses to our internal anti-rug-pull verification probes.
     if let Some(id_str) = id.as_str() {
@@ -988,7 +1059,7 @@ where
         }
     }
 
-    match pending.remove(&id_key) {
+    match pending.remove(&id_key(id)) {
         Some(PendingCall::ToolsList { raw_id }) => {
             if msg.get("error").is_some() {
                 write_raw_line(client_out, raw_line).await?;
@@ -1017,10 +1088,29 @@ where
             let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
-        Some(PendingCall::Other) | None => {
+        Some(PendingCall::Other) => {
             let outbound = maybe_scrub_line(raw_line, options)?;
             write_raw_line(client_out, &outbound).await?;
         }
+        // JSON-RPC 2.0 section 5: an error has a null id when the server could not read the id
+        // of a request. It answers no read and carries no result.
+        None if id.is_null() && !has_result => {
+            let outbound = maybe_scrub_line(raw_line, options)?;
+            write_raw_line(client_out, &outbound).await?;
+        }
+        // The client may match ids by other rules than the proxy does. A response that the proxy
+        // cannot match was not classified, so it is not forwarded.
+        None => record_audit(
+            options,
+            "mcp_unsolicited_response_dropped",
+            OwaspTag::Asi04,
+            AuditDecision::Deny,
+            json!({
+                "server": options.server_name,
+                "reason": "no_matching_request",
+                "id_type": wire::id_type(id)
+            }),
+        )?,
     }
 
     Ok(())
@@ -1314,10 +1404,6 @@ fn maybe_scrub_line(raw_line: &str, options: &McpProxyOptions) -> Result<String>
     } else {
         Ok(raw_line.to_string())
     }
-}
-
-fn id_map_key(id: &Value) -> String {
-    canonical_json_string(id).unwrap_or_else(|_| id.to_string())
 }
 
 async fn write_raw_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {

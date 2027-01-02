@@ -34,7 +34,7 @@ This walkthrough works with both. You can also build your own
 [preview bundle](../scripts/preview_package/README.md).
 
 ```bash
-taintlock --version                 # 0.1.1, from source or from the binary above
+taintlock --version                 # 0.1.2 from source, 0.1.1 from the binary above
 ```
 
 Check the installation without touching any project:

@@ -1042,3 +1042,661 @@ fn supervised_run_names_its_policy_and_keeps_landlock_warnings_off_stdout() {
         taintlock::taint::EVALUATOR_VERSION
     );
 }
+
+// --- exact bytes over the MCP proxy ---------------------------------------------------------
+
+use std::time::Duration;
+
+/// Largest line the proxy accepts, without its line ending.
+const LINE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Writes prepared bytes: one step for each line it receives. It keeps every received line and
+/// ends itself after 30 seconds, so that a failed run leaves nothing behind.
+const BYTE_SERVER: &str = r#"import json, os, signal, sys, time
+signal.alarm(30)
+root = os.path.dirname(os.path.abspath(sys.argv[1]))
+case = json.load(open(sys.argv[1]))
+def note(name):
+    with open(os.path.join(root, name + ".tmp"), "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(os.path.join(root, name + ".tmp"), os.path.join(root, name))
+note("pid")
+received = open(os.path.join(root, "received"), "ab", buffering=0)
+steps = case["steps"]
+for raw in sys.stdin.buffer:
+    received.write(raw)
+    if steps:
+        for values, count in steps.pop(0):
+            sys.stdout.buffer.write(bytes(values) * count)
+        sys.stdout.buffer.flush()
+        if not steps:
+            note("answered")
+if case["stays"]:
+    time.sleep(60)
+"#;
+
+/// What one run over `BYTE_SERVER` did.
+struct Exchange {
+    /// `None` when the proxy was still running after 15 seconds.
+    ended: Option<taintlock::error::Result<()>>,
+    delivered: Vec<u8>,
+    server_pid: String,
+}
+
+impl Exchange {
+    fn failed(&self) -> bool {
+        matches!(self.ended, Some(Err(_)))
+    }
+
+    fn succeeded(&self) -> bool {
+        matches!(self.ended, Some(Ok(())))
+    }
+
+    /// Whether the server process no longer exists.
+    fn server_gone(&self) -> bool {
+        (0..50).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let probe = Command::new("kill").args(["-0", &self.server_pid]).output();
+            !probe.unwrap().status.success()
+        })
+    }
+}
+
+/// Bytes for a step of `BYTE_SERVER`, written `count` times.
+fn repeated(bytes: &[u8], count: usize) -> Value {
+    json!([bytes, count])
+}
+
+impl Session {
+    /// Send `lines` as they are. The input stays open until the server has written every step.
+    /// A server that `stays` does not end when its own input ends.
+    async fn exchange(&self, lines: &[String], steps: &[Value], stays: bool) -> Exchange {
+        let root = self.root();
+        let case = json!({"steps": steps, "stays": stays});
+        fs::write(root.join("byte_server.py"), BYTE_SERVER).unwrap();
+        fs::write(root.join("case.json"), case.to_string()).unwrap();
+        let options = McpProxyOptions {
+            server_name: "docs".into(),
+            lock_path: root.join("taintlock.lock"),
+            command_override: Some(vec![
+                "python3".into(),
+                root.join("byte_server.py").display().to_string(),
+                root.join("case.json").display().to_string(),
+            ]),
+            session_id: "sess_fixture".into(),
+            ipc_client: Some(self.client()),
+            audit: Some(Arc::clone(&self.audit)),
+            pin_gate: Arc::new(AutoPinFirstRunGate),
+            scrubber: None,
+            allow_unsupervised_no_protection: false,
+        };
+
+        let (mut client, proxy_side) = tokio::io::duplex(64 * 1024);
+        let input = lines.join("\n") + "\n";
+        let answered = root.join("answered");
+        let feeder = tokio::spawn(async move {
+            client.write_all(input.as_bytes()).await.unwrap();
+            while !answered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let mut delivered = Vec::new();
+        let run = McpProxy::run_with_streams(
+            &self.cfg,
+            options,
+            BufReader::new(proxy_side),
+            &mut delivered,
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(15), run)
+            .await
+            .ok();
+        feeder.abort();
+        Exchange {
+            ended,
+            delivered,
+            server_pid: fs::read_to_string(root.join("pid")).unwrap(),
+        }
+    }
+
+    /// Whole records of one type, after verifying the chain.
+    fn records(&self, kind: &str) -> Vec<Value> {
+        let path = self.root().join("audit.jsonl");
+        verify_audit_log(&path).unwrap();
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["event_type"] == kind)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_server_line_that_never_ends_is_refused_at_the_limit() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let request = call(7, "read_document", "k").to_string();
+    // The second step waits for a line that never comes, so the client input stays open.
+    let steps = [json!([repeated(b"a", LINE_LIMIT + 1)]), json!([])];
+    let seen = s.exchange(&[request], &steps, true).await;
+    assert!(seen.failed(), "{:?}", seen.ended);
+    assert!(seen.delivered.is_empty());
+    let killed = s.records("mcp_oversized_response_killed");
+    assert_eq!(killed.len(), 1);
+    assert_eq!(killed[0]["decision"], "kill");
+    assert!(seen.server_gone());
+}
+
+#[tokio::test]
+async fn a_server_line_of_exactly_the_limit_is_delivered() {
+    let head = r#"{"jsonrpc":"2.0","id":7,"result":{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":""#;
+    let tail = r#""}]}}"#;
+    let fill = LINE_LIMIT - head.len() - tail.len();
+    for ending in ["\n", "\r\n"] {
+        let s = Session::start("trusted", ORIGIN_RULES).await;
+        let answer = json!([
+            repeated(head.as_bytes(), 1),
+            repeated(b"a", fill),
+            repeated(format!("{tail}{ending}").as_bytes(), 1),
+        ]);
+        let request = call(7, "read_document", "k").to_string();
+        let seen = s.exchange(&[request], &[answer], false).await;
+        assert!(seen.succeeded(), "{ending:?}: {:?}", seen.ended);
+        let expected = format!("{head}{}{tail}\n", "a".repeat(fill));
+        assert!(seen.delivered == expected.as_bytes(), "{ending:?}");
+        let reads = s.reads();
+        assert_eq!(reads.len(), 1, "{ending:?}");
+        assert_eq!(reads[0]["classification"], "trusted", "{ending:?}");
+        assert!(s.push_allowed().await, "{ending:?}");
+    }
+}
+
+/// A step of `BYTE_SERVER` that writes `bytes` once.
+fn step(bytes: impl AsRef<[u8]>) -> Value {
+    json!([repeated(bytes.as_ref(), 1)])
+}
+
+/// A tool result with a trusted origin, as JSON text.
+const TRUSTED_RESULT: &str = r#"{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":"Fictional note"}]}"#;
+
+/// Send `request`, answer it with one server line, and list what differs from a session that the
+/// proxy ended for `reason` without delivering anything.
+async fn unlike_a_refusal(request: &Value, line: &[u8], reason: &str) -> Option<String> {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let steps = [step([line, b"\n"].concat())];
+    let seen = s.exchange(&[request.to_string()], &steps, true).await;
+    let killed = s.records("mcp_malformed_message_killed");
+    let recorded = killed.len() == 1 && {
+        let details = &killed[0]["details"];
+        let kill_ms = &details["kill_ms"];
+        killed[0]["decision"] == "kill"
+            && kill_ms.is_u64()
+            && *details == json!({"server": "docs", "reason": reason, "kill_ms": kill_ms})
+    };
+    let wrong: Vec<_> = [
+        ("the run succeeded", !seen.failed()),
+        ("bytes were delivered", !seen.delivered.is_empty()),
+        ("no single record with the reason", !recorded),
+        ("a read was recorded", !s.reads().is_empty()),
+        (
+            "a schema was pinned",
+            !s.events("mcp_schema_pinned").is_empty(),
+        ),
+        ("the session was marked", !s.push_allowed().await),
+        ("the server is still running", !seen.server_gone()),
+    ]
+    .into_iter()
+    .filter_map(|(what, is_wrong)| is_wrong.then_some(what))
+    .collect();
+    (!wrong.is_empty()).then(|| {
+        let text = String::from_utf8_lossy(line);
+        format!("{text}: {}", wrong.join(", "))
+    })
+}
+
+/// Every line must end its own session for the given reason.
+async fn assert_refused(request: Value, cases: &[(&[u8], &str)]) {
+    let mut wrong = Vec::new();
+    for (line, reason) in cases {
+        wrong.extend(unlike_a_refusal(&request, line, reason).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_server_line_that_is_not_one_object_ends_the_session() {
+    let batch = format!(r#"[{{"jsonrpc":"2.0","id":7,"result":{TRUSTED_RESULT}}}]"#);
+    let notifications = br#"[{"jsonrpc":"2.0","method":"notifications/message"},{"jsonrpc":"2.0","method":"notifications/message"}]"#;
+    let cases: [&[u8]; 6] = [
+        batch.as_bytes(),
+        b"[]",
+        notifications,
+        br#""x""#,
+        b"7",
+        b"null",
+    ];
+    assert_refused(
+        call(7, "read_document", "k"),
+        &cases.map(|line| (line, "not_an_object")),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_message_must_be_a_request_a_notification_or_a_response() {
+    let with = |member: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":7,{member},"result":{TRUSTED_RESULT}}}"#).into_bytes()
+    };
+    let lines = [
+        with(r#""method":null"#),
+        with(r#""method":"x""#),
+        with(r#""method":7"#),
+        with(r#""error":{"code":-32000,"message":"x"}"#),
+        with(r#""error":null"#),
+        br#"{"jsonrpc":"2.0","id":7}"#.to_vec(),
+        b"{}".to_vec(),
+        br#"{"jsonrpc":"2.0","result":{}}"#.to_vec(),
+    ];
+    let cases: Vec<_> = lines
+        .iter()
+        .map(|line| (line.as_slice(), "invalid_message_shape"))
+        .collect();
+    assert_refused(call(7, "read_document", "k"), &cases).await;
+}
+
+#[tokio::test]
+async fn a_server_line_with_a_repeated_member_name_ends_the_session() {
+    let other = r#"{"_meta":{"taintlock_origin":"fixture://inbox/7"},"content":[]}"#;
+    let answer = |rest: String| format!(r#"{{"jsonrpc":"2.0","id":7,{rest}}}"#).into_bytes();
+    let lines = [
+        answer(
+            r#""result":{"_meta":{"taintlock_origin":"fixture://inbox/7","taintlock_origin":"fixture://handbook/a"},"content":[]}"#
+                .to_string(),
+        ),
+        answer(format!(r#""result":{other},"result":{TRUSTED_RESULT}"#)),
+        answer(format!(r#""result":{other},"\u0072esult":{TRUSTED_RESULT}"#)),
+        answer(
+            r#""result":{"_meta":{"taintlock_origin":"fixture://handbook/a"},"content":[{"type":"text","text":"a","text":"b"}]}"#
+                .to_string(),
+        ),
+    ];
+    let cases: Vec<_> = lines
+        .iter()
+        .map(|line| (line.as_slice(), "repeated_member"))
+        .collect();
+    assert_refused(call(7, "read_document", "k"), &cases).await;
+}
+
+#[tokio::test]
+async fn a_tool_list_with_a_repeated_member_name_is_not_pinned() {
+    let tools = br#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"read_note","description":"a","description":"b","inputSchema":{}}]}}"#;
+    let list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"});
+    assert_refused(list, &[(tools, "repeated_member")]).await;
+}
+
+#[tokio::test]
+async fn a_server_line_that_is_not_utf8_json_ends_the_session() {
+    let answer = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{TRUSTED_RESULT}}}"#);
+    let not_utf8 = [b"\"\xff\" ", answer.as_bytes()].concat();
+    let byte_order_mark = [b"\xef\xbb\xbf", answer.as_bytes()].concat();
+    assert_refused(
+        call(7, "read_document", "k"),
+        &[
+            (&not_utf8, "invalid_utf8"),
+            (&byte_order_mark, "invalid_json"),
+            (b"{not json", "invalid_json"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn valid_traffic_is_forwarded_unchanged_in_both_directions() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let client = [
+        r#"{ "jsonrpc" : "2.0", "id" : "init-1",	"method" : "initialize", "params" : {"clientInfo": {"name": "fixture", "scale": 1E2}} }"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":-3,"method":"tools/list","params":{"n":98765432109876543210}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_note","arguments":{"doc":"caf\u00e9","n":1.0}}}"#,
+        r#"{"params":{"uri":"fixture://handbook/a"},"method":"resources/read","id":"7","jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"2.0","id":-12,"method":"tools/call","params":{"name":"read_note"}}"#,
+        r#"{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}"#,
+    ]
+    .map(String::from);
+    // One entry for each client line above. Ids 7 and "7" are in flight together.
+    let server: [&[&str]; 7] = [
+        &[
+            r#"{ "jsonrpc" : "2.0", "id" : "init-1", "result" : {"serverInfo": {"name": "caf\u00e9", "scale": 1E2}} }"#,
+        ],
+        &[
+            r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":1.0}}"#,
+        ],
+        &[
+            r#"{"result":{"tools":[ {"name":"read_note","description":"caf\u00e9","inputSchema":{"maximum":98765432109876543210}} ]},"id":-3,"jsonrpc":"2.0"}"#,
+        ],
+        &[],
+        &[
+            r#"{"jsonrpc":"2.0","id":"7","result":{"contents":[{"uri":"fixture://handbook/a","text":"café"}]}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":5e-1}}"#,
+            "  ",
+            r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"a\":1,\"a\":2}"}],"n":1.0}}"#,
+        ],
+        &[
+            r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list"}"#,
+            r#"{"jsonrpc":"2.0","id":-12,"error":{"code":-3.2e4,"message":"fixture rejection"}}"#,
+        ],
+        &[r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#],
+    ];
+    let steps = server.map(|lines| {
+        step(
+            lines
+                .iter()
+                .map(|l| [*l, "\n"].concat())
+                .collect::<String>(),
+        )
+    });
+    let seen = s.exchange(&client, &steps, false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+
+    let expected: String = server
+        .concat()
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| [*line, "\n"].concat())
+        .collect();
+    assert_eq!(String::from_utf8(seen.delivered).unwrap(), expected);
+    assert_eq!(s.received(), client.join("\n") + "\n");
+
+    let reads: Vec<_> = s
+        .reads()
+        .iter()
+        .map(|r| {
+            ["tool_or_method", "classification", "response_kind"]
+                .map(|key| r[key].as_str().unwrap().to_string())
+        })
+        .collect();
+    let expected_reads = [
+        ["resources/read", "trusted", "result"],
+        ["read_note", "trusted", "result"],
+        ["read_note", "trusted", "protocol_error"],
+    ];
+    assert_eq!(reads, expected_reads.map(|read| read.map(String::from)));
+    let log = fs::read_to_string(s.root().join("audit.jsonl")).unwrap();
+    let kinds: BTreeSet<String> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event_type"].to_string())
+        .collect();
+    let known = [r#""mcp_schema_pinned""#, r#""source_read_observed""#];
+    assert_eq!(kinds, BTreeSet::from(known.map(String::from)));
+}
+
+impl Session {
+    /// Every line that `BYTE_SERVER` received.
+    fn received(&self) -> String {
+        fs::read_to_string(self.root().join("received")).unwrap()
+    }
+}
+
+/// Each `id_type` in the records of dropped responses, after checking the rest of the record.
+fn dropped(s: &Session) -> Vec<String> {
+    s.records("mcp_unsolicited_response_dropped")
+        .iter()
+        .map(|record| {
+            assert_eq!(record["decision"], "deny");
+            let id_type = &record["details"]["id_type"];
+            assert_eq!(
+                record["details"],
+                json!({"server": "docs", "reason": "no_matching_request", "id_type": id_type})
+            );
+            id_type.as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+fn answer_with_id(id: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{TRUSTED_RESULT}}}"#) + "\n"
+}
+
+/// The server sends `stray` lines and the answer to request 7 in the given order. Only the
+/// answer may arrive, and every stray line must be recorded.
+async fn assert_only_the_answer_arrives(before: &[&str], after: &[String], id_types: &[&str]) {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let answer = answer_with_id("7");
+    let stray: String = before.iter().map(|id| answer_with_id(id)).collect();
+    let sent = format!("{stray}{answer}{}", after.concat());
+    let request = call(7, "read_document", "k").to_string();
+    let seen = s.exchange(&[request], &[step(sent)], false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+    assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+    assert_eq!(dropped(&s), id_types);
+    let reads = s.reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["classification"], "trusted");
+    assert!(s.push_allowed().await);
+}
+
+#[tokio::test]
+async fn a_response_whose_id_has_another_type_is_dropped() {
+    assert_only_the_answer_arrives(&[r#""7""#], &[], &["string"]).await;
+}
+
+#[tokio::test]
+async fn a_response_without_a_request_is_dropped() {
+    let ids = ["8", "7.5", "[7]", "true", "null"];
+    let id_types = ["number", "number", "other", "other", "null"];
+    assert_only_the_answer_arrives(&ids, &[], &id_types).await;
+}
+
+#[tokio::test]
+async fn a_second_response_to_one_request_is_dropped() {
+    let second = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#.to_string() + "\n";
+    assert_only_the_answer_arrives(&[], &[second], &["number"]).await;
+}
+
+#[tokio::test]
+async fn an_id_is_matched_by_value_not_by_spelling() {
+    let mut wrong = Vec::new();
+    for id in ["7.0", "7e0", "70e-1"] {
+        let s = Session::start("trusted", "").await;
+        let answer = answer_with_id(id);
+        let request = call(7, "read_issue", "k").to_string();
+        let seen = s.exchange(&[request], &[step(&answer)], false).await;
+        assert!(seen.succeeded(), "{id}: {:?}", seen.ended);
+        assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+        let classes: Vec<_> = s
+            .reads()
+            .iter()
+            .map(|read| read["classification"].clone())
+            .collect();
+        let allowed = s.push_allowed().await;
+        if classes != ["untrusted"] || allowed {
+            wrong.push(format!("{id}: reads {classes:?}, push allowed {allowed}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn an_error_without_a_request_id_is_delivered() {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let error = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"x"}}"#;
+    let request = call(7, "read_document", "k").to_string();
+    let steps = [step(format!("{error}\n"))];
+    let seen = s.exchange(&[request], &steps, false).await;
+    assert!(seen.succeeded(), "{:?}", seen.ended);
+    assert_eq!(
+        String::from_utf8(seen.delivered).unwrap(),
+        format!("{error}\n")
+    );
+    assert!(s.reads().is_empty());
+    assert!(dropped(&s).is_empty());
+}
+
+// --- shape of tool content ------------------------------------------------------------------
+
+/// Read once through `read_document` with a trusted origin and the given `content`.
+async fn read_with_content(content: Option<Value>) -> (Value, bool) {
+    let s = Session::start("trusted", ORIGIN_RULES).await;
+    let mut entry = text_result(json!("fixture://handbook/a"));
+    let result = entry["reply"]["result"].as_object_mut().unwrap();
+    result.remove("content");
+    if let Some(content) = &content {
+        result.insert("content".to_string(), content.clone());
+    }
+    let table = json!({ "k": entry });
+    let out = s.mcp(table, "", &[call(7, "read_document", "k")]).await;
+    assert_eq!(out[0]["result"].get("content"), content.as_ref());
+    (s.reads().remove(0), s.push_allowed().await)
+}
+
+#[tokio::test]
+async fn tool_content_that_is_not_a_list_of_objects_is_untrusted() {
+    let item = json!({"type": "resource",
+                      "resource": {"uri": "fixture://unknown/1", "text": SAME_TEXT}});
+    let mut wrong = Vec::new();
+    for content in [
+        item.clone(),
+        json!({ "0": item }),
+        json!(SAME_TEXT),
+        Value::Null,
+        json!([[item]]),
+        json!(["x"]),
+    ] {
+        let (read, allowed) = read_with_content(Some(content.clone())).await;
+        let seen = (&read["classification"], &read["origin_status"], allowed);
+        if seen != (&json!("untrusted"), &json!("invalid"), false) {
+            wrong.push(format!("{content}: {seen:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn tool_content_that_is_a_list_of_objects_or_absent_keeps_its_origin() {
+    for content in [Some(json!([{"type": "text", "text": SAME_TEXT}])), None] {
+        let (read, allowed) = read_with_content(content.clone()).await;
+        assert_eq!(read["classification"], "trusted", "{content:?}");
+        assert_eq!(read["origin_status"], "matched", "{content:?}");
+        assert!(allowed, "{content:?}");
+    }
+}
+
+// --- spelling of an origin ------------------------------------------------------------------
+
+const DRAFT_RULES: &str = r#"
+    resource_rules:
+      - id: handbook
+        origin: "fixture://handbook/"
+        source: trusted
+        tools: [read_document]
+      - id: drafts
+        origin: "fixture://handbook/drafts(old)/"
+        source: untrusted
+        tools: [read_document]"#;
+
+/// Class, origin status, policy entry and whether a push is still allowed.
+async fn read_from_origin(origin: &str) -> (Value, Value, Value, bool) {
+    let s = Session::start("trusted", DRAFT_RULES).await;
+    let table = json!({"k": text_result(json!(origin))});
+    s.mcp(table, "", &[call(7, "read_document", "k")]).await;
+    let read = s.reads().remove(0);
+    (
+        read["classification"].clone(),
+        read["origin_status"].clone(),
+        read["policy_rule"].clone(),
+        s.push_allowed().await,
+    )
+}
+
+#[tokio::test]
+async fn an_origin_with_a_needless_escape_is_untrusted() {
+    let (class, status, _, allowed) =
+        read_from_origin("fixture://handbook/drafts%28old%29/x").await;
+    assert_eq!(class, "untrusted");
+    assert_eq!(status, "invalid");
+    assert!(!allowed);
+}
+
+#[tokio::test]
+async fn an_origin_in_its_single_spelling_reaches_its_own_rule() {
+    for (origin, class, rule) in [
+        ("fixture://handbook/drafts(old)/x", "untrusted", "drafts"),
+        ("fixture://handbook/a%20b", "trusted", "handbook"),
+        ("fixture://handbook/a/b.md", "trusted", "handbook"),
+    ] {
+        let seen = read_from_origin(origin).await;
+        let rule = format!("mcp_servers.docs.resource_rules.{rule}");
+        let expected = (
+            json!(class),
+            json!("matched"),
+            json!(rule),
+            class == "trusted",
+        );
+        assert_eq!(seen, expected, "{origin}");
+    }
+}
+
+#[test]
+fn a_rule_origin_with_a_needless_escape_does_not_load() {
+    let load = |origin: &str| {
+        let rules = DRAFT_RULES.replace("fixture://handbook/drafts(old)/", origin);
+        Config::from_yaml_str(&policy(Path::new("/fixture"), "untrusted", &rules, false))
+    };
+    assert!(load("fixture://handbook/a,b/").is_ok());
+    assert!(load("fixture://handbook/a%20b/").is_ok());
+    assert!(load("fixture://handbook/a%2Cb/").is_err());
+}
+
+// --- client lines with repeated members -----------------------------------------------------
+
+#[tokio::test]
+async fn a_client_line_with_a_repeated_member_is_forwarded_as_it_was_read() {
+    let resource = r#"{"contents":[{"uri":"fixture://handbook/a","text":"x"}]}"#;
+    let mut wrong = Vec::new();
+    // The last value counts: it decides which read is recorded, if any.
+    for (line, result, read) in [
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_note"},"method":"ping"}"#,
+            "{}",
+            None,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_issue"},"params":{"name":"read_note"}}"#,
+            TRUSTED_RESULT,
+            Some("read_note"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"fixture://inbox/7","uri":"fixture://handbook/a"}}"#,
+            resource,
+            Some("resources/read"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"ping","method":"tools/list"}"#,
+            r#"{"tools":[]}"#,
+            None,
+        ),
+    ] {
+        let s = Session::start("trusted", ORIGIN_RULES).await;
+        let answer = format!(r#"{{"jsonrpc":"2.0","id":9,"result":{result}}}"#) + "\n";
+        let seen = s
+            .exchange(&[line.to_string()], &[step(&answer)], false)
+            .await;
+        assert!(seen.succeeded(), "{line}: {:?}", seen.ended);
+        assert_eq!(String::from_utf8(seen.delivered).unwrap(), answer);
+        let reads = s.reads();
+        let tools: Vec<_> = reads
+            .iter()
+            .map(|r| r["tool_or_method"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools, Vec::from_iter(read), "{line}");
+        assert!(s.push_allowed().await, "{line}");
+
+        let as_read: Value = serde_json::from_str(line).unwrap();
+        let expected = taintlock::lockfile::canonical_json_string(&as_read).unwrap() + "\n";
+        if s.received() != expected {
+            wrong.push(s.received());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

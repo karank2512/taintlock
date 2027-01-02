@@ -116,16 +116,16 @@ taintlock demo
 ### Or build a preview bundle yourself
 
 This packages your clean checkout in the format of the release files, and installs it for your
-user without root. A build of `main` can report `0.1.1` without being the v0.1.1 release; the
+user without root. A build of `main` can report `0.1.2` without being the v0.1.2 release; the
 `source_commit` in its `BUNDLE-INFO` tells them apart. On Linux x86_64, with Python 3.12+ and
 `objdump`:
 
 ```bash
 scripts/preview_package/build_preview_bundle.py --out-dir ../preview-bundle
 cd ../preview-bundle
-sha256sum --check taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz.sha256
-tar -xzf taintlock-0.1.1-preview-linux-x86_64-unsigned.tar.gz
-cd taintlock-0.1.1-preview-linux-x86_64-unsigned
+sha256sum --check taintlock-0.1.2-preview-linux-x86_64-unsigned.tar.gz.sha256
+tar -xzf taintlock-0.1.2-preview-linux-x86_64-unsigned.tar.gz
+cd taintlock-0.1.2-preview-linux-x86_64-unsigned
 ./install.sh                        # installs to ~/.local/bin; ./uninstall.sh removes it
 ```
 
@@ -357,12 +357,15 @@ its own against local Ollama, not a vendor client. Its current text has been
 * A local-only runtime supervisor written in Rust, in `0.1.x` development.
   [v0.1.1](https://github.com/karank2512/taintlock/releases/tag/v0.1.1) is an unsigned,
   experimental prerelease. There is no hosted service.
-* **This page describes v0.1.1. If you have v0.1.0, upgrade.** In the v0.1.0 binary, `mcp-proxy`
+* **This page describes v0.1.2, which hardens how `mcp-proxy` handles server messages.** It also rejects
+  some `resource_rules` origins that v0.1.1 accepted; see the [changelog](CHANGELOG.md#012---2027-01-02).
+  The [install commands](#install-the-preview-binary) above name v0.1.1 until the v0.1.2 files can be
+  downloaded. Until then, build from source to get the changes.
+* **If you have v0.1.0, upgrade.** In the v0.1.0 binary, `mcp-proxy`
   outside `taintlock run` does **not** refuse `external_write` and `exec` tools, and the approval
   prompt does not show the arguments of an MCP write. Both are fixed in v0.1.1, which
   also adds `demo --same-tool` and a clearer `replay` comparison; see the
-  [changelog](CHANGELOG.md). The [install commands](#install-the-preview-binary) above
-  install v0.1.1 and replace an older `taintlock` in `~/.local/bin`.
+  [changelog](CHANGELOG.md). The install commands replace an older `taintlock` in `~/.local/bin`.
 * The demo and the approval workflow use fictional data or local mock receipts. Approving a
   held action never sends it.
 * **Live model testing is narrow:** three vendor-client tests on Linux, all on 29 December 2026, before v0.1.1:

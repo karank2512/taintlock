@@ -5,17 +5,54 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.1.2] - 2027-01-02
+
+Unsigned, experimental prerelease.
+
+### Security hardening
+
+TaintLock v0.1.2 hardens MCP response validation, request correlation, resource-origin handling, and
+8 MiB input buffering (found in internal review, no known exploitation; upgrade recommended).
+
+**Breaking policy check:** 22 percent-escaped resource-origin spellings are now rejected on policy load;
+review resource-origin policy compatibility.
+
+* **Resource origins.** Each character has one accepted spelling. These 22 must be written plainly, and
+  their percent-escaped form is no longer accepted: ``! " $ & ' ( ) + , : ; < = > @ [ ] ^ ` { | }``. For
+  example, write `:` instead of `%3A`. A policy with such an escape in the `origin` of a rule does not
+  load. A read whose reported origin has one is untrusted, with `origin_status` `invalid`.
+* **Tool content.** When a resource rule covers a tool, the `content` of its result must be absent or a
+  list of objects. With any other shape the read is untrusted, with `origin_status` `invalid`.
+* **Response validation.** Lines from an MCP server with only whitespace are ignored. Each other line must
+  be valid UTF-8 and a single JSON object without repeated member names, with the shape of a JSON-RPC
+  request, notification or response. If a line within the 8 MiB limit fails this check, for example a
+  JSON-RPC batch, the session ends and `mcp_malformed_message_killed` is recorded. The check covers the
+  shape of a message, not full conformance to JSON-RPC 2.0.
+* **Request correlation.** Responses are matched to requests by the value of the id, so `7` and `7.0` are
+  the same id and a string never matches a number. A response that matches no request in flight is dropped
+  and recorded as `mcp_unsolicited_response_dropped`. An error with a null id is still forwarded.
+* **Repeated members from a client.** The proxy still decides on the last value. The server now receives
+  the message as the proxy read it, not the original line.
+* **Input buffering.** The 8 MiB limit on a line is enforced while the line is read, not after it. The
+  limit itself has not changed.
+
 ### Added
 
 * A [benchmark harness](research/perf-bench/README.md) for the runtime overhead of `taintlock run`. It has
   no timing results yet. Development tool only, not in the binary. (#37)
 * An [example](examples/poisoned-issue-ollama/README.md) with a poisoned issue, a local Ollama model, a
-  fake key and a simulated webhook, plus an offline mode with a scripted model.
+  fake key and a simulated webhook, plus an offline mode with a scripted model. (#40)
+* A first [research result](docs/RESEARCH.md#results) on how much of a fixture trace `taintlock replay` can
+  compare, with its [script and data](research/README.md). Not in the binary. (#39)
 
 ### Changed
 
 * The README starts with a definition, a short story and a one-command install. The full experimental
-  scope moved lower on the page with the same content.
+  scope moved lower on the page with the same content. (#40)
+* The README has a demo video, and records one live test of `agy` through the MCP proxy. See the README
+  for its limits. (#41, #43)
 
 ## [0.1.1] - 2026-12-31
 

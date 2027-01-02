@@ -79,16 +79,16 @@ pub fn classify_tool_read(
 
     let mut origins = vec![attested_origin(response).unwrap_or(&Value::Null)];
     // An embedded resource names its own origin. It can only lower trust, never raise it.
-    if let Some(items) = response
-        .pointer("/result/content")
-        .and_then(Value::as_array)
-    {
-        origins.extend(
+    // Content that is not a list of objects could hold one that is not seen here.
+    match response.pointer("/result/content") {
+        None => {}
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => origins.extend(
             items
                 .iter()
                 .filter_map(|item| item.get("resource"))
                 .map(|resource| resource.get("uri").unwrap_or(&Value::Null)),
-        );
+        ),
+        Some(_) => return unresolved(server, "invalid"),
     }
     classify_origins(server, &rules, &origins)
 }
@@ -232,8 +232,9 @@ pub fn is_canonical_origin(uri: &str) -> bool {
     scheme_ok && authority_ok && path_ok
 }
 
-/// Escapes must be uppercase hex and must not hide a character that could be written plainly
-/// or that would change how the path splits.
+/// Escapes must be uppercase hex, and only a byte that cannot be written plainly may be escaped:
+/// a space, one of `*`, `?` and `#`, or a byte outside ASCII. An escape never stands for a control
+/// byte or for a character that would change how the path splits.
 fn has_canonical_escapes(bytes: &[u8]) -> bool {
     let hex = |b: Option<&u8>| match b {
         Some(b @ b'0'..=b'9') => Some(b - b'0'),
@@ -248,9 +249,7 @@ fn has_canonical_escapes(bytes: &[u8]) -> bool {
             |(i, _)| match (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
                 (Some(high), Some(low)) => {
                     let decoded = high * 16 + low;
-                    !(decoded.is_ascii_alphanumeric()
-                        || decoded.is_ascii_control()
-                        || b"-._~/\\%".contains(&decoded))
+                    !decoded.is_ascii() || b" *?#".contains(&decoded)
                 }
                 _ => false,
             },
@@ -345,5 +344,31 @@ mod origin_tests {
         ] {
             assert!(!is_canonical_origin(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn no_byte_has_two_accepted_spellings() {
+        let accepted = |text: &str| is_canonical_origin(&format!("fixture://handbook/a{text}b"));
+        let mut plain_only = String::new();
+        for byte in 0..=u8::MAX {
+            let plain = accepted(&char::from(byte).to_string());
+            let (upper, lower) = (format!("%{byte:02X}"), format!("%{byte:02x}"));
+            let escaped = accepted(&upper);
+            assert!(lower == upper || !accepted(&lower), "{byte:#x}");
+            assert!(!(plain && escaped), "{byte:#x}");
+
+            let can_be_plain = byte.is_ascii_graphic() && !b"*?#\\%".contains(&byte);
+            assert_eq!(plain, can_be_plain, "{byte:#x}");
+            // These bytes have no meaning of their own in a path, so one spelling must be accepted.
+            let is_ordinary = !(byte.is_ascii_alphanumeric()
+                || byte.is_ascii_control()
+                || b"-._~/\\%".contains(&byte));
+            assert_eq!(escaped, is_ordinary && !can_be_plain, "{byte:#x}");
+            if is_ordinary && can_be_plain {
+                plain_only.push(char::from(byte));
+            }
+        }
+        assert_eq!(plain_only, "!\"$&'()+,:;<=>@[]^`{|}");
+        assert_eq!(plain_only.len(), 22);
     }
 }

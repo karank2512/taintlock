@@ -1056,7 +1056,7 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 31] = [
+    const KNOWN: [&str; 33] = [
         HELD_EVENT_TYPE,
         "hook_call_conflict",
         "hook_orphan_completion",
@@ -1068,10 +1068,12 @@ fn safe_event(v: &Value) -> &'static str {
         "http_body_too_large",
         "http_upgrade_denied",
         "ipc_auth_denied",
+        "mcp_malformed_message_killed",
         "mcp_oversized_response_killed",
         "mcp_rug_pull_killed",
         "mcp_schema_pin_denied",
         "mcp_sink_denied",
+        "mcp_unsolicited_response_dropped",
         "mcp_unsupervised_no_protection",
         "mcp_untrusted_read",
         "plaintext_secret_denied",
