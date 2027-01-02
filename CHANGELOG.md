@@ -25,9 +25,11 @@ review resource-origin policy compatibility.
   load. A read whose reported origin has one is untrusted, with `origin_status` `invalid`.
 * **Tool content.** When a resource rule covers a tool, the `content` of its result must be absent or a
   list of objects. With any other shape the read is untrusted, with `origin_status` `invalid`.
-* **Response validation.** Each line from an MCP server must be one JSON-RPC request, notification or
-  response, in UTF-8 and without repeated member names. Any other line, including a JSON-RPC batch, ends
-  the session and is recorded as `mcp_malformed_message_killed`.
+* **Response validation.** Lines from an MCP server with only whitespace are ignored. Each other line must
+  be valid UTF-8 and a single JSON object without repeated member names, with the shape of a JSON-RPC
+  request, notification or response. If a line within the 8 MiB limit fails this check, for example a
+  JSON-RPC batch, the session ends and `mcp_malformed_message_killed` is recorded. The check covers the
+  shape of a message, not full conformance to JSON-RPC 2.0.
 * **Request correlation.** Responses are matched to requests by the value of the id, so `7` and `7.0` are
   the same id and a string never matches a number. A response that matches no request in flight is dropped
   and recorded as `mcp_unsolicited_response_dropped`. An error with a null id is still forwarded.
