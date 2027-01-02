@@ -431,6 +431,7 @@ never in a public issue.
 | `demo` | Offline comparison of trusted and untrusted sources; `--same-tool` compares origins |
 | `init`, `validate`, `doctor` | Create a policy, check it, check host prerequisites |
 | `run`, `wrap` | Supervise a command, or a named vendor client ([what was tested](#supported-platforms-and-clients)) |
+| `run --vault`, `wrap --vault` | Experimental. Give the command session tokens in place of real credentials ([how it works](docs/ARCHITECTURE.md#vault-mode-experimental)) |
 | `hook-config` | Generate and check a pinned vendor hook configuration (experimental) |
 | `mcp-wrap`, `mcp-proxy` | Route MCP `stdio` servers through schema pinning and source tracking; refuses `external_write` and `exec` outside `run` |
 | `read-file` | Read one workspace file and record that it was supplied |

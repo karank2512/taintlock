@@ -6,6 +6,7 @@ How TaintLock works inside, and where each control stops. Start with the
 
 * [Overview](#overview)
 * [Secret handles and TLS egress](#secret-handles-and-tls-egress)
+* [Vault mode (experimental)](#vault-mode-experimental)
 * [Session taint tracking](#session-taint-tracking)
 * [MCP proxy: pinning and resource rules](#mcp-proxy-pinning-and-resource-rules)
 * [Shell shims](#shell-shims)
@@ -52,12 +53,14 @@ vendor clients, or that the kernel protects the pending store or mock sink from 
 
 * A secret comes from the macOS Keychain, the Linux Secret Service (through `secret-tool`) or an
   `env_file`. It stays in supervisor memory.
-* The child's environment holds an opaque session handle, `tl_sec_<32 hex>`, not the value.
+* The child's environment holds an opaque session handle, `tl_sec_<32 hex>`, not the value. Variables of
+  your shell that the policy does not name reach the child as they are, unless you use
+  [vault mode](#vault-mode-experimental).
 * The TLS proxy replaces the handle only when host, method and path prefix match an `inject`
   rule in `taintlock.yaml`.
-* Responses and terminal output are scrubbed for the raw value and its Base64, URL-safe
-  Base64, URL-encoded and JSON-escaped forms, across chunk boundaries. Other encodings are not
-  covered.
+* Responses, terminal output, MCP messages and audit details are scrubbed for the raw value and its
+  Base64, URL-safe Base64, URL-encoded, JSON-escaped and hexadecimal forms, across chunk boundaries.
+  Other encodings are not covered. [Redaction](#redaction) has the details.
 
 Every proxied host falls into one of three groups:
 
@@ -70,6 +73,174 @@ Every proxied host falls into one of three groups:
 Hosts are exact names; wildcards are rejected. `llm_hosts` must also be intercepted. HTTP/1.1
 `Upgrade` requests, including WebSocket, get `501` on intercepted hosts. The CA is passed to the
 child through environment variables and never added to the system trust store.
+
+On an intercepted host the `CONNECT` host, the TLS server name, the request target and the `Host` header must
+agree (`421`), and the proxy writes the `Host` header itself. A request head with a folded line, a control
+byte, a space before the colon, a repeated `Content-Length` or both `Content-Length` and
+`Transfer-Encoding` gets `400`.
+
+## Vault mode (experimental)
+
+`taintlock run --vault` (or `vault.enabled: true` in the policy) takes credentials out of the
+environment that the command inherits. Without it, a variable such as `GITHUB_TOKEN` in your shell
+reaches the command unchanged.
+
+```text
+For each captured name, in a session started with --vault:
+1. The command's environment holds a random session token for that name, not the real value.
+2. TaintLock writes the real value only into an outgoing HTTPS request that it has matched to a
+   binding of that name, after the checks listed in the threat model.
+3. TaintLock redacts the real value from proxied responses, terminal output, MCP frames and audit
+   details when it appears whole in one of the listed encodings.
+This does not cover copies of the value that exist elsewhere (another variable, a readable file,
+another process), sources you accepted as readable, or a value that was split or transformed.
+```
+
+Two separate properties are at work:
+
+* **Session capability protection.** The command holds `tlk_phantom_` and 40 hexadecimal digits, new for
+  each name and session. That token is no secret of the provider, but inside its session it is the
+  authority to ask for the use of the credential. What it can do is decided by the bindings and checks
+  below.
+* **Real-value redaction.** What comes back is searched for the real value, as in every session.
+
+### What is captured
+
+| Source | How |
+| :--- | :--- |
+| Your shell | By default the names with a built-in binding below, and `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, if they are set. Others with `--vault-env NAME` or `vault.capture_env`. `--vault-no-presets` turns the default list off |
+| A dotenv file | Every pair of a file given with `--vault-env-file PATH` or `vault.env_files` |
+| The policy | `secrets:` entries: `type: env` (vault mode only), `env_file`, `keychain` |
+
+A captured value has 8 bytes to 8 KiB. Under 16 bytes TaintLock warns: any program in the session can
+confirm a guess of a short value, because a match is visible. A value that is itself a TaintLock token,
+and names that TaintLock sets or needs (`PATH`, `HOME`, `TMPDIR`, `TAINTLOCK_*`, proxy and CA variables),
+are refused.
+
+`--vault-plan`, and `wrap --dry-run --vault`, print the names, where they come from and every effective
+binding, and start nothing.
+
+### Bindings
+
+A captured name can be used only where a binding says so. A policy entry of the same name replaces the
+built-in bindings. A name with no binding is withheld: the command has a token that no request can use.
+
+| Name | Built-in binding, if the host is in `intercept_hosts` |
+| :--- | :--- |
+| `OPENAI_API_KEY` | `api.openai.com:443`, `GET`, `POST`, `DELETE` below `/v1/`, `Authorization: Bearer` |
+| `ANTHROPIC_API_KEY` | `api.anthropic.com:443`, `GET`, `POST` below `/v1/`, `x-api-key` |
+| `GITHUB_TOKEN`, `GH_TOKEN` | `api.github.com:443`, `GET` and `HEAD` only, `Authorization: Bearer` or `token` |
+| `AWS_*` above | None: AWS signs requests with the key, and TaintLock does not sign |
+
+Two GitHub bindings are off until you give them a scope, with `--vault-preset` or `vault.preset_opt_in`:
+
+* `github-api-write=OWNER/REPO` adds `POST`, `PATCH`, `PUT` and `DELETE` below `/repos/OWNER/REPO/`.
+  `github-api-write=*` adds them for the whole API. Many `gh` commands use `POST /graphql`, and only `*`
+  covers that.
+* `github-git-basic=OWNER/REPO` lets `git` use the token over HTTPS for that repository, as the password of
+  the user `x-access-token` (`--vault-git-username` changes it). Pushes over 16 MiB get `413`.
+
+A binding narrows where TaintLock sends a token. What the token may do there is decided by its own
+permissions at the provider. In vault mode a binding without `port` means port 443, and a binding to an IP
+address is rejected.
+
+### Before a credential is sent
+
+1. The request is HTTPS through the proxy to an intercepted host. Its head is well-formed (`400` otherwise).
+2. The `CONNECT` host, the TLS server name, the request target and the single `Host` header name the same
+   host and port (`421` otherwise). The use of a credential needs a TLS server name.
+3. The token is the whole value of the bound header, or the exact Basic password of the bound user, and
+   method, path and port match one binding. A token anywhere else, or in Base64, percent, hex or JSON
+   escapes, is refused (`403`).
+4. The taint policy allows it. In vault mode this covers **reads that use a credential**, not only writes:
+   the decision is that of `external_write`. An approval prompt names the credential, and is for one exact
+   request with its query.
+5. The TLS connection to the server stands, and its certificate is valid for the name.
+6. The gates are still open, the session has not changed since the decision, and the audit record was
+   written. If the session has changed, it is judged once more. A second change refuses the request.
+
+Only then is the value written, into one buffer that is wiped before the reply is read. TaintLock follows no
+redirect. The next request starts again at step 1.
+
+**A session marks itself.** A `GET` to a host outside `trusted_read_hosts` is an untrusted read. So the second
+request of a `git clone`, or a second `gh` call, is asked about under `prompt` and refused under `deny`.
+
+**Model hosts.** Inference stays allowed after an untrusted read, but a credential is then used for it only
+with your consent: `--vault-tier0-credential NAME` or `vault.tier0_credentials`. A token in the JSON body of a
+request to a model host is replaced by the label `[PHANTOM:NAME]`, so the model sees the name only. In any
+other kind of body it is refused. Providers that sign the request body are not supported for this rewrite.
+
+### Copies the command could read
+
+The start is refused, naming the variable, argument or file, if:
+
+* another variable or an argument of the command holds the same value;
+* a dotenv source lies where the command can read: the workspace, the session's temporary directory or a
+  system directory such as `/etc`, `/opt` or `/run`. Under Seatbelt such a file is denied to the command
+  instead (not yet run on macOS);
+* a search of the workspace finds the value, also encoded. It covers `.git/config`, where a remote URL or an
+  `extraheader` can hold a token. It is advisory: it goes 4 directories deep, looks at 2,000 entries and at
+  files of up to 1 MiB, and skips the rest of `.git`, `node_modules`, `target` and `.venv`. When it reaches a limit it
+  prints `scan incomplete` and the session starts;
+* the source is the system keychain and the session is not in compose mode. Landlock does not stop a
+  connection to a Unix socket, so the command could ask an unlocked keychain itself. macOS is treated the
+  same way, because nothing has shown that a command is denied the item there.
+
+`--vault-accept-readable NAME` starts anyway for one name. The guarantees above then do not apply to it, and
+`session_start` records it. The templates of `taintlock init` take their key from the keychain, so with
+`--vault` they need that option, compose mode or another source.
+
+### How the values leave the environment
+
+The process you start would show its first environment to other processes of your user for as long as it
+runs. So it writes the captured values to a file that has no name any more, replaces itself with a copy of
+TaintLock that has a clean environment, and that copy reads and closes the file. Only the open descriptor
+leads to the file, and nothing is left under a name after a crash. The bytes may have reached a storage
+device before the file was freed, and TaintLock does not claim that they were erased. The policy and the
+bindings are compared across this step.
+
+TaintLock wipes the buffers it owns that held a real secret when they are dropped: vault entries, scrub
+patterns, the rewritten header and the outgoing request buffer. Copies inside the TLS library, the kernel and
+the operating system's swap are outside its control.
+
+### Redaction
+
+Every session redacts a vaulted value in raw, percent, JSON-escaped and hexadecimal form and in standard and
+URL-safe Base64 at all three alignments, across chunk boundaries. Base64 in the middle of a longer text is
+found for values of 8 bytes or more. During a reply the header value that was sent is redacted too. Replies
+with a `Content-Encoding`, or a transfer coding other than `chunked`, are refused (`502`) from a host that has
+a binding for a vaulted secret, because TaintLock cannot search them. A value that is split, reversed,
+encrypted or encoded in another way is **not** found.
+
+**MCP.** `mcp-proxy` runs inside the confined tree and does not get the secrets. It sends each message of the
+server to the supervisor, which answers with the positions to redact. This covers every message to the client,
+`tools/list` replies included, whose pin is checked on the original first. If the supervisor does not answer,
+or redaction would break the message, the message is withheld. This protects what goes on to the client and the
+model, not the proxy process, which has already read the message. Any process in the session can ask the same
+question, and so confirm a guess of a short value.
+
+### Records
+
+`session_start` has a `vault` object: the number of captured and of withheld names, names accepted as
+readable, names with consent for model hosts, whether the search was incomplete, and `binding_sha256`, which
+identifies the effective bindings. These events carry names, never values or tokens:
+
+| Event | Meaning |
+| :--- | :--- |
+| `malformed_request_denied` | A request head was refused (`400`) |
+| `authority_mismatch_denied` | The names of the server did not agree, or the TLS server name was missing (`421`) |
+| `secret_injection_denied` | A token was in the wrong place, or no binding matched |
+| `phantom_exfil_attempt` | A whole token was found in encoded form |
+| `phantom_in_llm_context` | A token in a model request was replaced by its label. Once for each name and session |
+| `vault_tier0_credential_denied` | A credential for a model host was refused after an untrusted read |
+| `swap_state_changed_denied` | The session kept changing while a request was prepared |
+| `compressed_response_refused` | An encoded reply was refused |
+| `mcp_response_withheld` | An MCP message was not passed on |
+
+`replay` knows all of them, and none is a policy decision. A sink decision about a credential lists it in
+`credential_use`.
+
+An example is [examples/policies/vault-github.yaml](../examples/policies/vault-github.yaml).
 
 ## Session taint tracking
 

@@ -7,7 +7,8 @@
 #   taintlock run --enable-shims -- sh -c 'ls'
 #
 # No secret is vaulted, so `run` works without a keychain entry. `taintlock init` writes
-# policies that do need one.
+# policies that do need one. Variables of your shell reach the command as they are, tokens included;
+# vault-github.yaml shows how to keep one out.
 version: 1
 
 profile:

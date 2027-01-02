@@ -244,6 +244,28 @@ The separate [poisoned-issue example](../examples/poisoned-issue-ollama/README.m
 against local Ollama, and its current text has been checked offline only. Read the
 [limits](../README.md#limits-to-know-before-you-rely-on-it) first.
 
+### Keep your tokens out of the command
+
+`run` passes your shell's variables on. With `--vault` (experimental) the command gets a random session token
+in place of each captured credential, and TaintLock puts the real value into matching requests only:
+
+```bash
+taintlock run --vault --vault-plan -- true    # which names, and where each can be used; starts nothing
+taintlock run --vault -- sh -c 'echo "$GITHUB_TOKEN"'    # prints tlk_phantom_...
+```
+
+* Start with [vault-github.yaml](../examples/policies/vault-github.yaml). Without a policy entry, a GitHub
+  token can only read the API. For more, give a scope: `--vault-preset github-api-write=OWNER/REPO`, or
+  `github-git-basic=OWNER/REPO` for `git` over HTTPS. Many `gh` commands need `github-api-write=*`.
+* A `GET` marks the session. Every later use of a credential, reads included, is then asked about or
+  refused, as `external_write` says. Expect that for the second request of a `git clone`. Do not solve it
+  by trusting a host whose text others can write.
+* A model key needs `--vault-tier0-credential NAME` to stay usable after an untrusted read.
+* If the start is refused because of a second copy of the value, remove that copy. Move a dotenv file out
+  of the workspace and name it with `--vault-env-file`.
+
+[Vault mode](ARCHITECTURE.md#vault-mode-experimental) says what this covers and what it does not.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -252,6 +274,9 @@ against local Ollama, and its current text has been checked offline only. Read t
 | `git`: `unknown error occurred while reading the configuration files` | Landlock blocks `~/.gitconfig`. Set `GIT_CONFIG_GLOBAL=/dev/null` and keep the identity in the repository's own config. |
 | `Permission denied` for a tool under your home directory | On Linux only system directories, the workspace and the session's temporary directory are accessible. This includes toolchains in `~/.cargo` or `~/.nvm`. Use a system-wide installation. |
 | `Could not read from remote repository` for a local remote | The bare repository is outside the workspace. Move it inside for a trial. |
+| `--vault cannot protect NAME` | The same value is in another variable or an argument. Capture that variable as well (`--vault-env`) or unset it. |
+| HTTP `421` on an intercepted host | The `Host` header or the TLS server name differs from the host of the tunnel. |
+| HTTP `502` and `compressed_response_refused` | The server compressed a reply although it was asked not to, and TaintLock cannot search it for your credential. |
 | `CONNECT tunnel failed, response 403` | The host is not in `intercept_hosts` or `tunnel_hosts`. |
 | HTTP `501` on an intercepted host | WebSocket and other `Upgrade` requests are not supported there. |
 | `the pending directory must be outside the session temporary directory` | Choose a directory outside `/tmp` (or `$TMPDIR`) and outside the workspace. |

@@ -17,6 +17,39 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 * In the review JSON, each decision has a `category`, and each session has `hook_evidence`,
   `unprotected_mcp_starts` and its own `attention`. `review_schema_version` stays `1`.
 * The review prints why an action was refused (`Why`) when no policy rule explains it.
+* **Vault mode (experimental):** `taintlock run --vault` and `wrap --vault` give the command a random session
+  token (`tlk_phantom_...`) in place of each captured credential. The real value is written only into an
+  HTTPS request that matches a binding of that name, after the taint policy has allowed its use, for reads
+  too. Credentials can come from your shell (`--vault-env`, and common provider names by default), from a
+  dotenv file (`--vault-env-file`) or from the policy. `--vault-plan` shows names and bindings without
+  starting anything. GitHub tokens are read-only on the API unless you add a scope with `--vault-preset`. The
+  start is refused when the command could read another copy of the value, and for keychain sources outside
+  compose mode, unless you accept that by name.
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#vault-mode-experimental) says what it covers and what it does not.
+* Policy: an optional `vault:` block, the secret source `type: env` (vault mode only), and `scheme`,
+  `basic_username` and `port` in `inject` rules.
+* An example policy: [vault-github.yaml](examples/policies/vault-github.yaml).
+
+### Security
+
+These apply to every session, with or without `--vault`:
+
+* **MCP messages are redacted under `taintlock run`.** The proxy that the command line starts did not redact
+  vaulted secrets in server messages, and `tools/list` replies were passed on without redaction in every case.
+  Now the supervisor searches each message when the session has vaulted secrets, including `tools/list` replies
+  and the server's text in pin and rug-pull errors. Pins are still checked on the original. A message that
+  cannot be searched is withheld (`mcp_response_withheld`).
+* **Redaction finds more forms:** hexadecimal, and Base64 of a value that stands in the middle of a longer
+  text.
+* **Audit details are redacted** before a record is hashed and written. Keys, hashes and references are left
+  as they are.
+* **One name for the server.** On intercepted hosts the TLS server name, the request target and the `Host`
+  header must agree with the `CONNECT` host, or the request gets `421` (`authority_mismatch_denied`). The proxy
+  writes the `Host` header itself.
+* **Malformed request heads get `400`** (`malformed_request_denied`): folded lines, control bytes, spaces
+  before the colon, repeated or conflicting `Content-Length`, and `Content-Length` with `Transfer-Encoding`.
+* **Encoded replies are refused** with `502` (`compressed_response_refused`) from a host that has a binding
+  for a vaulted secret. TaintLock asks for plain replies and cannot search others.
 
 ### Changed
 
@@ -28,7 +61,7 @@ explained in [docs/VERSIONING.md](docs/VERSIONING.md).
 * The review and the handoff name three more ways in which a session ended: invalidated hook evidence,
   incomplete hook evidence and a supervisor error. All three read `ended without an exit code` before.
   A handoff close to its limit of 1 MiB keeps the old text if the new one would not fit.
-* Hosted CI also runs the new `review_attention` target: 17 of 24 integration targets.
+* Hosted CI also runs the new `review_attention` and `vault_phantom` targets: 18 of 25 integration targets.
 
 ### Fixed
 
