@@ -18,7 +18,9 @@ use super::replay_error;
 use super::schema::*;
 
 /// Known records that carry no source, state or sink decision.
-const NON_DECISION_EVENTS: [&str; 43] = [
+const NON_DECISION_EVENTS: [&str; 51] = [
+    "authority_mismatch_denied",
+    "compressed_response_refused",
     "egress_denied",
     "hook_call_conflict",
     "hook_orphan_completion",
@@ -41,15 +43,19 @@ const NON_DECISION_EVENTS: [&str; 43] = [
     "https_tunnel_connect",
     "ipc_auth_denied",
     "local_read_refused",
+    "malformed_request_denied",
     "mcp_malformed_message_killed",
     "mcp_oversized_response_killed",
     "mcp_response_secret_scrubbed",
+    "mcp_response_withheld",
     "mcp_rug_pull_killed",
     "mcp_schema_pin_denied",
     "mcp_schema_pinned",
     "mcp_schema_verified",
     "mcp_unsolicited_response_dropped",
     "mcp_unsupervised_no_protection",
+    "phantom_exfil_attempt",
+    "phantom_in_llm_context",
     "plaintext_secret_denied",
     "pty_secret_scrubbed",
     "secret_injection_denied",
@@ -60,7 +66,9 @@ const NON_DECISION_EVENTS: [&str; 43] = [
     "shell_tunnel_open",
     "source_file_opened",
     "source_supplied_to_client",
+    "swap_state_changed_denied",
     "taint_clear_denied",
+    "vault_tier0_credential_denied",
     // The approval before it is the decision. Its effect is not recorded either way.
     UNDELIVERED_APPROVAL_EVENT,
 ];

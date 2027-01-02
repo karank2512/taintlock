@@ -1196,8 +1196,10 @@ fn safe_source(s: &Value) -> String {
 
 /// Event names TaintLock itself writes for reads and decisions.
 fn safe_event(v: &Value) -> &'static str {
-    const KNOWN: [&str; 33] = [
+    const KNOWN: [&str; 41] = [
         HELD_EVENT_TYPE,
+        "authority_mismatch_denied",
+        "compressed_response_refused",
         "hook_call_conflict",
         "hook_orphan_completion",
         "hook_session_incomplete",
@@ -1208,18 +1210,23 @@ fn safe_event(v: &Value) -> &'static str {
         "http_body_too_large",
         "http_upgrade_denied",
         "ipc_auth_denied",
+        "malformed_request_denied",
         "mcp_malformed_message_killed",
         "mcp_oversized_response_killed",
+        "mcp_response_withheld",
         "mcp_rug_pull_killed",
         "mcp_schema_pin_denied",
         "mcp_sink_denied",
         "mcp_unsolicited_response_dropped",
         "mcp_unsupervised_no_protection",
         "mcp_untrusted_read",
+        "phantom_exfil_attempt",
+        "phantom_in_llm_context",
         "plaintext_secret_denied",
         "recorded_in_pending_record",
         "secret_injection_denied",
         "source_read_observed",
+        "swap_state_changed_denied",
         "taint_clear_denied",
         "taint_cleared_by_admin",
         "taint_cleared_by_human",
@@ -1230,6 +1237,7 @@ fn safe_event(v: &Value) -> &'static str {
         "taint_sink_approval_undelivered",
         "taint_sink_approved_once",
         "taint_sink_denied",
+        "vault_tier0_credential_denied",
     ];
     KNOWN.into_iter().find(|k| v == k).unwrap_or("other_event")
 }
