@@ -41,6 +41,8 @@ pub(crate) struct SelfTest<'a> {
     /// The command's environment without the session's own socket, token and id.
     pub env_set: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    /// Whether the command gets nothing but `env_set`.
+    pub env_clear: bool,
 }
 
 fn failed(step: &str) -> TaintLockError {
@@ -99,6 +101,7 @@ impl SelfTest<'_> {
             confinement: self.confinement.clone(),
             env,
             env_remove: self.env_remove.clone(),
+            env_clear: self.env_clear,
             engine,
             log,
         };
@@ -120,6 +123,7 @@ struct Steps {
     confinement: Confinement,
     env: Vec<(String, String)>,
     env_remove: Vec<String>,
+    env_clear: bool,
     engine: Arc<TaintEngine>,
     log: PathBuf,
 }
@@ -308,7 +312,7 @@ impl Steps {
         for name in &self.env_remove {
             launch.env_remove(name);
         }
-        if self.confinement.clears_env() {
+        if self.env_clear {
             launch.env_clear();
         }
         let mut child = launch

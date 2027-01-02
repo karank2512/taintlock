@@ -1504,6 +1504,7 @@ impl Session {
             strict_sandbox: false,
             hook_guard: Some(guard),
             compose: Some(ComposeOptions::default()),
+            vault: None,
         }
     }
 
