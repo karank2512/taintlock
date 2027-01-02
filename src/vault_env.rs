@@ -51,7 +51,6 @@ const MIN_POLICY_LEN: usize = 4;
 const MAX_VALUE_LEN: usize = 8 * 1024;
 /// A shorter value can be confirmed by guessing, because a match is visible to the session.
 const GUESSABLE_LEN: usize = 16;
-const MAX_DOTENV_BYTES: u64 = 1024 * 1024;
 const MAX_HANDOFF_BYTES: usize = 1024 * 1024;
 
 const SCAN_DEPTH: usize = 4;
@@ -379,6 +378,7 @@ struct PlannedSecret {
 }
 
 /// A file that holds vaulted values. It is opened once; everything is read from that descriptor.
+/// It may have any size. Only the search for copies has a limit for each file.
 struct DeclaredFile {
     path: PathBuf,
     canonical: PathBuf,
@@ -397,9 +397,9 @@ impl DeclaredFile {
             .open(&canonical)
             .map_err(fail)?;
         let meta = file.metadata().map_err(fail)?;
-        if !meta.is_file() || meta.len() > MAX_DOTENV_BYTES {
+        if !meta.is_file() {
             return Err(vault_error(format!(
-                "{} is not a regular file of at most 1 MiB",
+                "{} is not a regular file",
                 path.display()
             )));
         }
@@ -413,14 +413,12 @@ impl DeclaredFile {
     }
 
     fn read(&self) -> Result<Zeroizing<String>> {
-        let mut text = Zeroizing::new(String::with_capacity(MAX_DOTENV_BYTES as usize + 1));
+        // For a file this reserves the size of the file first, so that the text does not grow and
+        // leave copies behind.
+        let mut text = Zeroizing::new(String::new());
         (&self.file)
-            .take(MAX_DOTENV_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|err| TaintLockError::io(&self.path, err))?;
-        if text.len() as u64 > MAX_DOTENV_BYTES {
-            return Err(vault_error(format!("{} is too large", self.path.display())));
-        }
         Ok(text)
     }
 

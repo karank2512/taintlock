@@ -109,6 +109,8 @@ struct Setup {
     /// Keep the TLS handshakes of the server back until the test lets them go on.
     held: bool,
     certificate: &'static str,
+    /// The port that clients ask for, if it is not the one the server listens on.
+    port: Option<u16>,
 }
 
 impl Default for Setup {
@@ -124,6 +126,7 @@ impl Default for Setup {
             tier0: false,
             held: false,
             certificate: "localhost",
+            port: None,
         }
     }
 }
@@ -206,6 +209,8 @@ fn record(log: &Mutex<AuditLogger>, kind: &str, details: Value) {
 struct Lab {
     dir: TempDir,
     upstream: VaultUpstream,
+    /// The port that clients ask for.
+    port: u16,
     taint: Arc<TaintEngine>,
     proxy: ProxyHandle,
     ca: Arc<SessionCa>,
@@ -231,7 +236,8 @@ impl Lab {
         let policy_path = dir.path().join("policy.yaml");
         fs::write(&policy_path, policy(dir.path(), &setup)).unwrap();
         let config = Config::from_file(&policy_path).unwrap();
-        let rules = (setup.rules)(upstream.addr.port());
+        let port = setup.port.unwrap_or(upstream.addr.port());
+        let rules = (setup.rules)(port);
         let vault = SecretVault::from_items(vec![item(NAME, VAULT_VALUE, rules)], setup.format);
         let vault = Arc::new(vault.unwrap());
         let token = vault.handle_for(NAME).unwrap().to_string();
@@ -259,6 +265,7 @@ impl Lab {
                 approval_gate: setup.gate,
                 tier0_credentials: setup.tier0.then(|| NAME.to_string()).into_iter().collect(),
                 binding_sha256: "b".repeat(64),
+                upstream_port: setup.port.map(|_| upstream.addr.port()),
                 ..ProxyOptions::default()
             },
         )
@@ -267,6 +274,7 @@ impl Lab {
         Self {
             dir,
             upstream,
+            port,
             taint,
             proxy,
             ca,
@@ -286,7 +294,7 @@ impl Lab {
     }
 
     fn port(&self) -> u16 {
-        self.upstream.addr.port()
+        self.port
     }
 
     fn bearer(&self) -> String {
@@ -751,6 +759,65 @@ async fn h9_h12_h13_the_proxy_writes_host_and_target_itself() {
     );
     assert_eq!(seen.sni.as_deref(), Some("localhost"));
     lab.finish().await;
+}
+
+/// Port 80 is the default of plain HTTP only, so over HTTPS it must stay in the `Host` header.
+#[tokio::test(flavor = "multi_thread")]
+async fn h12_over_https_host_names_port_80_and_leaves_out_port_443() {
+    for (port, written, agreed, refused) in [
+        (
+            80,
+            "localhost:80",
+            vec!["localhost:80", "LocalHost:80"],
+            vec!["localhost", "localhost:443"],
+        ),
+        (
+            443,
+            "localhost",
+            vec!["localhost", "localhost:443"],
+            vec!["localhost:80"],
+        ),
+    ] {
+        let lab = Lab::start(Setup {
+            port: Some(port),
+            ..Setup::default()
+        })
+        .await;
+        let authority = format!("localhost:{port}");
+        let bearer = lab.bearer();
+        let fields = [("Authorization", bearer.as_str())];
+        let absolute = |authority: &str| format!("https://{authority}/v1/echo");
+        for given in &agreed {
+            for target in ["/v1/echo".to_string(), absolute(given)] {
+                let before = lab.seen().len();
+                let ask = request(given, "POST", &target, &fields, "x");
+                let reply = lab.raw(&authority, Some("localhost"), &ask).await;
+                assert_eq!(reply.status, 200, "{port} {given} {target}: {reply:?}");
+                let seen = lab.seen();
+                assert_eq!(seen.len(), before + 1);
+                let seen = &seen[before];
+                assert_eq!(seen.line(), "POST /v1/echo HTTP/1.1");
+                assert_eq!(seen.header("host"), [written], "{port} {given} {target}");
+                let credential = format!("Bearer {VAULT_VALUE}");
+                assert_eq!(seen.header("authorization"), [credential]);
+            }
+        }
+        // Without a port a name means port 443, in the header and in the target.
+        let connections = lab.upstream.connections.load(Ordering::SeqCst);
+        for given in &refused {
+            for (host, target, reason) in [
+                (*given, "/v1/echo".to_string(), "host_header_mismatch"),
+                (authority.as_str(), absolute(given), "target_mismatch"),
+            ] {
+                let ask = request(host, "POST", &target, &fields, "x");
+                let reply = lab.raw(&authority, Some("localhost"), &ask).await;
+                assert_eq!(reply.status, 421, "{port} {host} {target}: {reply:?}");
+                assert!(reply.text.contains(reason), "{reply:?}");
+            }
+        }
+        assert_eq!(lab.upstream.connections.load(Ordering::SeqCst), connections);
+        lab.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2097,6 +2164,102 @@ fn f8_a_dotenv_file_below_a_system_directory_is_within_reach() {
     let desk = Desk::new("");
     let error = desk.refused(&["--vault", "--vault-env-file", file.to_str().unwrap()]);
     assert!(error.contains("FILE_KEY"), "{error}");
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// A dotenv file of more than 1 MiB with its only assignment at the end.
+fn large_dotenv(name: &str, value: &str) -> String {
+    let line = "# This line is here to make the file longer.\n";
+    let text = format!("{}{name}={value}\n", line.repeat(MIB / line.len() + 1));
+    assert!(text.len() > MIB);
+    text
+}
+
+/// The three ways to declare a dotenv file, all in one session.
+#[test]
+fn f10_a_declared_dotenv_file_may_have_any_size() {
+    let sources = [
+        ("POLICY_KEY", "policy.env", "large-policy-value-0001"),
+        ("LISTED_KEY", "listed.env", "large-listed-value-0002"),
+        ("GIVEN_KEY", "given.env", "large-given-value-0003"),
+    ];
+    // The paths are those of the policy entry, of `vault.env_files` and of the command line.
+    let desk_with = |paths: [&str; 3]| {
+        let [policy, listed, _] = paths;
+        let source = format!("{{type: env_file, path: '{{dir}}/{policy}', key: POLICY_KEY}}");
+        let desk = Desk::new(&format!(
+            "{}vault:\n  env_files: ['{{dir}}/{listed}']\n",
+            declare("POLICY_KEY", &source)
+        ));
+        for ((name, _, value), path) in sources.iter().zip(paths) {
+            desk.write(path, large_dotenv(name, value));
+        }
+        desk
+    };
+    let outside = sources.map(|(_, file, _)| file);
+    let desk = desk_with(outside);
+    let script = format!(
+        "for file in policy listed given; do \
+         head -c 1 \"{}/$file.env\" && echo leaked || echo blocked; done; \
+         echo \"$POLICY_KEY $LISTED_KEY $GIVEN_KEY\"",
+        desk.dir.path().display()
+    );
+    let output = desk.run(&["--vault", "--vault-env-file", outside[2]], &script);
+    let out = stdout(&output);
+    assert_eq!(out.matches("blocked").count(), 3, "{out}");
+    assert!(!out.contains("leaked"), "{out}");
+    assert_eq!(out.matches(PHANTOM_PREFIX).count(), 3, "{out}");
+    let log = desk.log();
+    let vault = &find(&log, "session_start")["details"]["vault"];
+    // The fourth is the credential in the environment of the desk.
+    assert_eq!(vault["captured"], 4);
+    assert_eq!(vault["scan_incomplete"], false);
+
+    // A large file is held to the same rules as a small one.
+    for (index, (name, file, value)) in sources.into_iter().enumerate() {
+        if cfg!(target_os = "linux") {
+            let inside = format!("ws/{file}");
+            let mut paths = outside;
+            paths[index] = &inside;
+            let desk = desk_with(paths);
+            let error = desk.refused(&["--vault", "--vault-env-file", paths[2]]);
+            assert!(error.contains(name) && error.contains(&inside), "{error}");
+            assert!(!error.contains(value), "{error}");
+        }
+        let desk = desk_with(outside);
+        let path = desk.path(file);
+        fs::remove_file(&path).unwrap();
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let error = desk.refused(&["--vault", "--vault-env-file", outside[2]]);
+        assert!(
+            error.contains(file) && error.contains("is not a regular file"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn f11_the_search_for_copies_keeps_its_limit_of_1_mib() {
+    let value = "large-given-value-0003";
+    let desk = Desk::new("");
+    desk.write("keys.env", large_dotenv("FILE_KEY", value));
+    let flags = ["--vault", "--vault-env-file", "keys.env"];
+    let copy = |size: usize| format!("{}{value}", "x".repeat(size - value.len()));
+    desk.write("ws/copy.txt", copy(MIB));
+    let error = desk.refused(&flags);
+    assert!(
+        error.contains("FILE_KEY") && error.contains("ws/copy.txt"),
+        "{error}"
+    );
+
+    desk.write("ws/copy.txt", copy(MIB + 1));
+    let output = desk.run(&flags, "true");
+    stdout(&output);
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    let notice = "scan incomplete: 0 files, 0 directories and 1 files over 1 MiB";
+    assert!(error.contains(notice), "{error}");
 }
 
 #[cfg(target_os = "macos")]

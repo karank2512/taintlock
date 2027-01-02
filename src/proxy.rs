@@ -56,6 +56,10 @@ pub struct ProxyOptions {
     pub tier0_credentials: BTreeSet<String>,
     /// Vault sessions: digest of the binding set, shown to whoever approves a credential use.
     pub binding_sha256: String,
+    /// The port to connect to for intercepted HTTPS, in place of the one that was asked for. Only
+    /// for tests, which cannot listen on ports 80 and 443.
+    #[doc(hidden)]
+    pub upstream_port: Option<u16>,
 }
 
 impl fmt::Debug for ProxyOptions {
@@ -79,6 +83,7 @@ impl Default for ProxyOptions {
             approval_gate: Arc::new(NonInteractiveDenyGate),
             tier0_credentials: BTreeSet::new(),
             binding_sha256: String::new(),
+            upstream_port: None,
         }
     }
 }
@@ -121,6 +126,7 @@ struct ProxyState {
     policy_sha256: String,
     tier0_credentials: BTreeSet<String>,
     binding_sha256: String,
+    upstream_port: Option<u16>,
     /// Names already reported as having reached a model host's request body.
     labelled: Mutex<BTreeSet<String>>,
 }
@@ -208,6 +214,7 @@ impl ProxyServer {
             policy_sha256: config.decision_policy_sha256()?,
             tier0_credentials: options.tier0_credentials,
             binding_sha256: options.binding_sha256,
+            upstream_port: options.upstream_port,
             labelled: Mutex::default(),
         });
 
@@ -523,7 +530,8 @@ async fn handle_intercepted_https(
     if !guarded {
         record_authorized()?;
     }
-    let upstream_tcp = match TcpStream::connect((host, port)).await {
+    let upstream_port = state.upstream_port.unwrap_or(port);
+    let upstream_tcp = match TcpStream::connect((host, upstream_port)).await {
         Ok(conn) => conn,
         Err(_) => {
             write_error_response(
@@ -2181,6 +2189,7 @@ mod response_tests {
             policy_sha256: String::new(),
             tier0_credentials: BTreeSet::new(),
             binding_sha256: String::new(),
+            upstream_port: None,
             labelled: Mutex::default(),
         };
         std::fs::remove_file(path).unwrap();

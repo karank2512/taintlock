@@ -34,7 +34,7 @@ and `vault_phantom` were added later and were not part of that run.
 | `schema_and_audit` | 43 | 43 | Configuration schema, lockfile and CLI exit codes |
 | `taint_ipc_gate` | 7 | 7 | Session state across the proxy and the supervisor socket |
 | `vault_proxy_scrubber` | 10 | 10 | Secret handles, the egress allowlist and output scrubbing |
-| `vault_phantom` | 63 | 64 | `taintlock run --vault`: session tokens, bindings, checks before a credential is sent, redaction, and MCP messages searched by the supervisor |
+| `vault_phantom` | 66 | 67 | `taintlock run --vault`: session tokens, bindings, checks before a credential is sent, redaction, and MCP messages searched by the supervisor |
 | `hardening_release` | 4 | 4 | Upload limit, refused upgrades and cleanup on `SIGTERM` |
 
 The differences on macOS:
