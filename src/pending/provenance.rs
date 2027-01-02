@@ -52,9 +52,10 @@ fn category_of(event_type: &str, details: &Value) -> &'static str {
         | "hook_unsandboxed_shell"
         | "hook_orphan_completion"
         | "hook_call_conflict" => SESSION_INTEGRITY,
-        "mcp_rug_pull_killed" | "mcp_schema_pin_denied" | "mcp_oversized_response_killed" => {
-            MCP_SERVER_STOPPED
-        }
+        "mcp_rug_pull_killed"
+        | "mcp_schema_pin_denied"
+        | "mcp_oversized_response_killed"
+        | "mcp_malformed_message_killed" => MCP_SERVER_STOPPED,
         "mcp_sink_denied" => match details["evaluation_record"].as_str() {
             Some("unavailable") => MCP_UNSUPERVISED,
             Some("supervisor") => POLICY,
@@ -456,7 +457,7 @@ impl SessionLog {
             "mcp_server_stopped",
             self.server_stops,
             None,
-            format!("{} MCP server stop(s): a tools/list that no longer matched its pin, a refused first pin, or an oversized response. Inspect the change before you pin again.", self.server_stops),
+            format!("{} MCP server stop(s): a tools/list that no longer matched its pin, a refused first pin, an oversized response, or a malformed message. Inspect the change before you pin again.", self.server_stops),
         );
         add(
             "mcp_unsupervised_refused",

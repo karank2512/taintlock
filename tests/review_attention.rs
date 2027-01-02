@@ -435,6 +435,7 @@ fn t07_known_denials_and_kills_have_fixed_categories() {
         ("http_body_too_large", Deny, "boundary"),
         ("http_upgrade_denied", Deny, "boundary"),
         ("ipc_auth_denied", Deny, "boundary"),
+        ("mcp_malformed_message_killed", Kill, "mcp_server_stopped"),
         ("mcp_oversized_response_killed", Kill, "mcp_server_stopped"),
         ("mcp_rug_pull_killed", Kill, "mcp_server_stopped"),
         ("mcp_schema_pin_denied", Deny, "mcp_server_stopped"),
@@ -480,7 +481,7 @@ fn t07_known_denials_and_kills_have_fixed_categories() {
     assert_eq!(s["decisions_total"], cases.len() + 256);
     let findings = noisy["attention"].as_array().unwrap();
     assert_eq!(findings.len(), 2);
-    for (code, count) in [("hook_evidence_invalidated", 1), ("mcp_server_stopped", 3)] {
+    for (code, count) in [("hook_evidence_invalidated", 1), ("mcp_server_stopped", 4)] {
         let f = findings.iter().find(|f| f["code"] == code).unwrap();
         audit_finding(f, code, SESSION, count);
     }

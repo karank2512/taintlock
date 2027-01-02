@@ -136,7 +136,7 @@ event of the session) or `SIMULATED` (the pending workflow). In `--json` it is t
 | `items_waiting` | The item shown needs nobody, but others wait. Names up to ten and the time the first window closes |
 | `hook_evidence_invalidated`, `hook_evidence_incomplete` | The hook evidence of the session does not hold. What else the agent did is unknown |
 | `gates_closed_refusals` | Refusals behind closed gates, or failed hook evidence, in a session without a recorded hook verdict |
-| `mcp_server_stopped` | A tool list changed against its pin, a first pin was refused, or a response was too large |
+| `mcp_server_stopped` | A tool list changed against its pin, a first pin was refused, a response was too large, or a message was malformed |
 | `mcp_unsupervised_refused` | MCP calls refused while the proxy had no usable evaluation record |
 | `mcp_unprotected` | An MCP proxy ran with `--allow-unsupervised-no-protection`, so writes were not gated |
 
