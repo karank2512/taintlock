@@ -27,6 +27,7 @@ use crate::compose::BoxSpec;
 use crate::config::{
     validate_basic_username, Config, InjectScheme, SecretConfig, SecretInjectionRule, SecretSource,
 };
+use crate::dotenv::{read_pairs, Pair, MAX_NAME_LEN, MAX_VALUE_LEN};
 use crate::error::{Result, TaintLockError};
 use crate::lockfile::{canonical_json_string, sha256_hex};
 use crate::mcp_preview::ApprovalPreview;
@@ -37,7 +38,7 @@ use crate::taint::{
     mint_random_hex_token, ApprovalDecision, ApprovalGate, SinkAction, TaintSnapshot,
 };
 use crate::vault::{
-    env_file_pairs, SecretBackend, SecretOrigin, SecretVault, TokenFormat, VaultItem,
+    require_env_value, SecretBackend, SecretOrigin, SecretVault, TokenFormat, VaultItem,
     DEFAULT_VAULT_PORT, HANDLE_PREFIX, PHANTOM_PREFIX,
 };
 
@@ -48,7 +49,6 @@ pub const DEFAULT_GIT_USERNAME: &str = "x-access-token";
 
 const MIN_CAPTURED_LEN: usize = 8;
 const MIN_POLICY_LEN: usize = 4;
-const MAX_VALUE_LEN: usize = 8 * 1024;
 /// A shorter value can be confirmed by guessing, because a match is visible to the session.
 const GUESSABLE_LEN: usize = 16;
 const MAX_HANDOFF_BYTES: usize = 1024 * 1024;
@@ -81,7 +81,7 @@ pub(crate) fn check_capture_name(name: &str) -> Result<()> {
     let first = bytes.next();
     let valid = first.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && name.len() <= 64;
+        && name.len() <= MAX_NAME_LEN;
     if !valid {
         return Err(TaintLockError::ConfigValidation(
             "a captured name must match [A-Za-z_][A-Za-z0-9_]{0,63}".to_string(),
@@ -412,14 +412,10 @@ impl DeclaredFile {
         })
     }
 
-    fn read(&self) -> Result<Zeroizing<String>> {
-        // For a file this reserves the size of the file first, so that the text does not grow and
-        // leave copies behind.
-        let mut text = Zeroizing::new(String::new());
-        (&self.file)
-            .read_to_string(&mut text)
-            .map_err(|err| TaintLockError::io(&self.path, err))?;
-        Ok(text)
+    /// Call `each` for every assignment, or only for the first one of `key`. This reads the file to
+    /// its end, in a fixed amount of memory.
+    fn read_pairs(&self, key: Option<&str>, each: impl FnMut(Pair) -> Result<()>) -> Result<()> {
+        read_pairs(&self.file, &self.path, key, each)
     }
 
     /// Refuse if the path leads to another file than the one that was read.
@@ -602,32 +598,34 @@ impl VaultPlan {
         values: &mut BTreeMap<String, (ValueSource, Option<Zeroizing<String>>)>,
     ) -> Result<()> {
         let mut file = DeclaredFile::open(path)?;
-        let text = file.read()?;
-        for (line, name, value) in env_file_pairs(&text) {
+        let index = self.files.len();
+        let mut names = Vec::new();
+        file.read_pairs(None, |Pair { line, name, value }| {
             // The text may be the middle of a multi-line value, so it is not repeated.
-            check_capture_name(name).map_err(|_| {
+            let name = name.filter(|name| check_capture_name(name).is_ok());
+            let name = name.ok_or_else(|| {
                 vault_error(format!(
                     "line {line} of {} has a name that cannot be captured",
                     path.display()
                 ))
             })?;
-            if value.is_empty() {
+            if value.as_ref().is_some_and(|value| value.is_empty()) {
                 return Err(vault_error(format!(
                     "{name} in {} is empty",
                     path.display()
                 )));
             }
-            let source = ValueSource::Dotenv(self.files.len());
-            if values
-                .insert(name.to_string(), (source, Some(value)))
-                .is_some()
-            {
+            if values.contains_key(name) {
                 return Err(TaintLockError::CliUsage(format!(
                     "{name} is set twice in the dotenv files of this session"
                 )));
             }
-            file.names.push(name.to_string());
-        }
+            let value = value.ok_or_else(|| value_too_long(name))?;
+            values.insert(name.to_string(), (ValueSource::Dotenv(index), Some(value)));
+            names.push(name.to_string());
+            Ok(())
+        })?;
+        file.names = names;
         self.files.push(file);
         Ok(())
     }
@@ -838,10 +836,14 @@ impl VaultPlan {
                 ),
                 ValueSource::PolicyEnvFile { path, key } => {
                     let mut file = DeclaredFile::open(path)?;
-                    let text = file.read()?;
+                    let mut found = None;
+                    file.read_pairs(Some(key), |pair| {
+                        found = Some(pair.value.ok_or_else(|| value_too_long(&secret.name))?);
+                        Ok(())
+                    })?;
                     file.names.push(secret.name.clone());
                     self.files.push(file);
-                    let value = crate::vault::parse_env_file_content(&text, key)?;
+                    let value = require_env_value(key, found)?;
                     (Some(value), SecretOrigin::EnvFile, MIN_POLICY_LEN)
                 }
                 ValueSource::Keychain { service, account } => {
@@ -889,6 +891,12 @@ fn required(env: &dyn EnvSource, var: &str, name: &str) -> Result<Zeroizing<Stri
     })
 }
 
+fn value_too_long(name: &str) -> TaintLockError {
+    vault_error(format!(
+        "the value of {name} is longer than 8 KiB, so it cannot be vaulted"
+    ))
+}
+
 fn check_value(name: &str, value: &str, floor: usize) -> Result<()> {
     let fail = |what: &str| Err(vault_error(format!("the value of {name} {what}")));
     if value.starts_with(PHANTOM_PREFIX) || value.starts_with(HANDLE_PREFIX) {
@@ -900,7 +908,7 @@ fn check_value(name: &str, value: &str, floor: usize) -> Result<()> {
         ));
     }
     if value.len() > MAX_VALUE_LEN {
-        return fail("is longer than 8 KiB, so it cannot be vaulted");
+        return Err(value_too_long(name));
     }
     if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return fail("has a line break or a NUL byte, so it cannot be vaulted");

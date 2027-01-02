@@ -7,6 +7,7 @@ pub mod compose;
 mod compose_stubs;
 pub mod config;
 pub mod demo;
+mod dotenv;
 pub mod error;
 pub mod hook_adapter;
 pub mod hook_guard;

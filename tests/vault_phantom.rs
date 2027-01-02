@@ -2262,6 +2262,88 @@ fn f11_the_search_for_copies_keeps_its_limit_of_1_mib() {
     assert!(error.contains(notice), "{error}");
 }
 
+/// A dotenv file is read in pieces: what is passed over costs no memory, and what is kept is limited.
+#[test]
+fn f12_a_declared_dotenv_file_is_read_in_bounded_memory() {
+    let value = "large-given-value-0003";
+    let source = "{type: env_file, path: '{dir}/keys.env', key: FILE_KEY}";
+    let listed = "vault:\n  env_files: ['{dir}/keys.env']\n".to_string();
+    // The policy entry, `vault.env_files` and the command line.
+    for (extra, flags) in [
+        (declare("FILE_KEY", source), &["--vault"][..]),
+        (listed, &["--vault"]),
+        (
+            String::new(),
+            &["--vault", "--vault-env-file", "keys.env"][..],
+        ),
+    ] {
+        let one_name = extra.starts_with("secrets:");
+        let desk = Desk::new(&extra);
+        let peak = |text: &str| {
+            desk.write("keys.env", text);
+            for name in ["ready", "go"] {
+                let _ = fs::remove_file(desk.path("ws").join(name));
+            }
+            let script = "echo \"$FILE_KEY\"; touch ready; while [ ! -e go ]; do sleep 0.05; done";
+            let mut session = desk.session(flags, script);
+            session.stderr(Stdio::null());
+            let mut session = Running(session.spawn().unwrap());
+            wait_for("the command", || desk.path("ws/ready").exists());
+            let status = fs::read_to_string(format!("/proc/{}/status", session.0.id()));
+            desk.write("ws/go", "");
+            assert!(session.0.wait().unwrap().success());
+            let out = std::io::read_to_string(session.0.stdout.take().unwrap()).unwrap();
+            assert!(out.contains(PHANTOM_PREFIX), "{out}");
+            // Without `/proc` only the result is checked.
+            let status = status.unwrap_or_default();
+            let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            assert_eq!(line.is_some(), cfg!(target_os = "linux"));
+            let size = line.and_then(|line| line.split_whitespace().next());
+            size.map_or(0, |size| size.parse::<usize>().unwrap() * 1024)
+        };
+        let pair = format!("export FILE_KEY = '{value}' \n");
+        let small = peak(&pair);
+        let big = 8 * MIB;
+        let mut shapes = vec![
+            format!("{}{pair}", "# A short comment.\n".repeat(big / 19)),
+            format!("# {}\n{pair}", "x".repeat(big)),
+            format!("{}{pair}", " ".repeat(big)),
+            format!("{}\n{pair}", "no assignment ".repeat(big / 14)),
+        ];
+        if one_name {
+            shapes.push(format!("OTHER={}\n{pair}", "x".repeat(big)));
+            shapes.push(format!(
+                "{pair}{}",
+                "OTHER=another-value\n".repeat(big / 20)
+            ));
+        }
+        for (index, text) in shapes.iter().enumerate() {
+            let large = peak(text);
+            assert!(large < small + 4 * MIB, "{index}: {small} and {large}");
+        }
+
+        let long = "secret-text-".repeat(big / 12);
+        desk.write("keys.env", format!("FILE_KEY={long}\n"));
+        let error = desk.refused(flags);
+        assert!(
+            error.contains("the value of FILE_KEY is longer than 8 KiB"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-text"), "{error}");
+        let comment = "# A short comment.\n".repeat(MIB / 19);
+        desk.write(
+            "keys.env",
+            [pair.as_bytes(), comment.as_bytes(), b"# \xff\n"].concat(),
+        );
+        let error = desk.refused(flags);
+        assert!(
+            error.contains("keys.env") && error.contains("valid UTF-8"),
+            "{error}"
+        );
+        assert!(!error.contains(value), "{error}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn sb1_a_dotenv_file_is_denied_under_seatbelt_even_in_the_workspace() {

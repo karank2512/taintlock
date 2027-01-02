@@ -113,10 +113,11 @@ Two separate properties are at work:
 | The policy | `secrets:` entries: `type: env` (vault mode only), `env_file`, `keychain` |
 
 A captured value has 8 bytes to 8 KiB. Only a value that a `secrets:` entry reads from its own `env_file`
-or `keychain` may be shorter, down to 4 bytes. The size of a dotenv file itself is not limited. Under 16
-bytes TaintLock warns: any program in the session can confirm a guess of a short value, because a match is
-visible. A value that is itself a TaintLock token, and names that TaintLock sets or needs (`PATH`, `HOME`,
-`TMPDIR`, `TAINTLOCK_*`, proxy and CA variables), are refused.
+or `keychain` may be shorter, down to 4 bytes. The size of a dotenv file itself is not limited: it is read
+in pieces, and only the captured names and values are kept. Under 16 bytes TaintLock warns: any program in
+the session can confirm a guess of a short value, because a match is visible. A value that is itself a
+TaintLock token, and names that TaintLock sets or needs (`PATH`, `HOME`, `TMPDIR`, `TAINTLOCK_*`, proxy and
+CA variables), are refused.
 
 `--vault-plan`, and `wrap --dry-run --vault`, print the names, where they come from and every effective
 binding, and start nothing.

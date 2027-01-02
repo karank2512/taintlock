@@ -134,12 +134,22 @@ impl SecretBackend for HostSecretBackend {
 /// Parse a `.env` file body and extract `key` into a zeroizing string.
 /// Supports `#` comments, optional `export ` prefixes, and matching single or double quotes.
 pub fn parse_env_file_content(content: &str, key: &str) -> Result<Zeroizing<String>> {
-    match env_file_pairs(content).find(|(_, name, _)| *name == key) {
-        Some((_, _, value)) if value.is_empty() => Err(TaintLockError::Vault(format!(
+    let mut pairs = env_file_pairs(content);
+    let found = pairs.find(|(_, name, _)| *name == key);
+    require_env_value(key, found.map(|(_, _, value)| value))
+}
+
+/// The value of `key`, if it was found and is not empty.
+pub(crate) fn require_env_value(
+    key: &str,
+    found: Option<Zeroizing<String>>,
+) -> Result<Zeroizing<String>> {
+    match found {
+        Some(value) if value.is_empty() => Err(TaintLockError::Vault(format!(
             "secret '{}' in env file is empty",
             key
         ))),
-        Some((_, _, value)) => Ok(value),
+        Some(value) => Ok(value),
         None => Err(TaintLockError::Vault(format!(
             "secret key '{}' not found in env file",
             key
@@ -158,25 +168,36 @@ pub(crate) fn env_file_pairs(
         }
         let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
         let (name, value) = line.split_once('=')?;
-        let value = Zeroizing::new(unquote_env_value(value.trim()));
+        let value = unquote_env_value(value.trim());
         Some((index + 1, name.trim(), value))
     })
 }
 
-fn unquote_env_value(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        let inner = &raw[1..raw.len() - 1];
-        inner
-            .replace("\\n", "\n")
-            .replace("\\r", "\r")
-            .replace("\\t", "\t")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        raw[1..raw.len() - 1].to_string()
-    } else {
-        raw.to_string()
+/// The value that `raw` stands for, without its quotes and escapes.
+pub(crate) fn unquote_env_value(raw: &str) -> Zeroizing<String> {
+    let inside = |quote: char| raw.strip_prefix(quote)?.strip_suffix(quote);
+    let Some(inner) = inside('"') else {
+        return Zeroizing::new(inside('\'').unwrap_or(raw).to_string());
+    };
+    let mut value = Zeroizing::new(inner.to_string());
+    for (escape, plain) in [
+        ("\\n", "\n"),
+        ("\\r", "\r"),
+        ("\\t", "\t"),
+        ("\\\"", "\""),
+        ("\\\\", "\\"),
+    ] {
+        // It does not get longer, so the text does not move and leave copies behind.
+        let mut next = Zeroizing::new(String::with_capacity(value.len()));
+        for (index, part) in value.split(escape).enumerate() {
+            if index > 0 {
+                next.push_str(plain);
+            }
+            next.push_str(part);
+        }
+        value = next;
     }
+    value
 }
 
 /// The kind of token a session hands to its command.
