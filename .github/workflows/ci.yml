@@ -61,6 +61,7 @@ jobs:
           --test schema_and_audit
           --test taint_ipc_gate
           --test vault_proxy_scrubber
+          --test vault_phantom
           --test hardening_release
           -- -D warnings
 
@@ -83,6 +84,7 @@ jobs:
           timeout 300 cargo test --locked --test schema_and_audit -- --test-threads=2
           timeout 300 cargo test --locked --test taint_ipc_gate -- --test-threads=2
           timeout 300 cargo test --locked --test vault_proxy_scrubber -- --test-threads=2
+          timeout 300 cargo test --locked --test vault_phantom -- --test-threads=2
           timeout 300 cargo test --locked --test hardening_release -- --test-threads=2
 
       - name: Build release and print SHA-256 checksum
@@ -132,6 +134,7 @@ jobs:
           --test schema_and_audit
           --test taint_ipc_gate
           --test vault_proxy_scrubber
+          --test vault_phantom
           --test hardening_release
           -- -D warnings
 
@@ -157,6 +160,7 @@ jobs:
           cargo test --locked --test schema_and_audit -- --test-threads=2
           cargo test --locked --test taint_ipc_gate -- --test-threads=2
           cargo test --locked --test vault_proxy_scrubber -- --test-threads=2
+          cargo test --locked --test vault_phantom -- --test-threads=2
           cargo test --locked --test hardening_release -- --test-threads=2
 
       - name: Build release and print SHA-256 checksum
