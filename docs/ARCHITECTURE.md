@@ -208,8 +208,9 @@ the operating system's swap are outside its control.
 Every session redacts a vaulted value in raw, percent, JSON-escaped and hexadecimal form and in standard and
 URL-safe Base64 at all three alignments, across chunk boundaries. Base64 in the middle of a longer text is
 found for values of 8 bytes or more. During a reply the header value that was sent is redacted too. Replies
-with a `Content-Encoding`, or a transfer coding other than `chunked`, are refused (`502`) from a host that has
-a binding for a vaulted secret, because TaintLock cannot search them. A value that is split, reversed,
+with a `Content-Encoding` other than `identity`, or a transfer coding other than `chunked`, are refused
+(`502`) from a host that has a binding for a vaulted secret, because TaintLock cannot search them. Replies
+without a body are exempt: those to `HEAD`, and `1xx`, `204` and `304`. A value that is split, reversed,
 encrypted or encoded in another way is **not** found.
 
 **MCP.** `mcp-proxy` runs inside the confined tree and does not get the secrets. It sends each message of the
@@ -217,13 +218,15 @@ server to the supervisor, which answers with the positions to redact. This cover
 `tools/list` replies included, whose pin is checked on the original first. If the supervisor does not answer,
 or redaction would break the message, the message is withheld. This protects what goes on to the client and the
 model, not the proxy process, which has already read the message. Any process in the session can ask the same
-question, and so confirm a guess of a short value.
+question, and so confirm a guess of a short value. It can also ask how far the segments of a long message
+have to overlap (`scrub_overlap`). That answer discloses a coarse upper bound on the length of the longest
+search pattern, and so on the length of the longest secret.
 
 ### Records
 
 `session_start` has a `vault` object: the number of captured and of withheld names, names accepted as
 readable, names with consent for model hosts, whether the search was incomplete, and `binding_sha256`, which
-identifies the effective bindings. These events carry names, never values or tokens:
+identifies the effective bindings. These events carry names, not values or tokens:
 
 | Event | Meaning |
 | :--- | :--- |

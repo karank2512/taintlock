@@ -638,7 +638,7 @@ async fn h5_another_name_in_the_handshake_is_answered_and_not_reset() {
     let lab = Lab::start(Setup::default()).await;
     let authority = format!("localhost:{}", lab.port());
     let bearer = lab.bearer();
-    // The body is never read by the proxy, which must not cost the client the reply.
+    // The proxy does not read the body, which must not cost the client the reply.
     let body = "x".repeat(200_000);
     let fields = [("Authorization", bearer.as_str())];
     let ask = request(&authority, "POST", "/v1/echo", &fields, &body);
@@ -2515,7 +2515,7 @@ impl McpLab {
             let _ = input.write_all(asks.as_bytes()).await;
             let mut lines = BufReader::new(&mut output).lines();
             let mut frames = Vec::new();
-            // A withheld frame never comes, so the wait for the next one has an end.
+            // A withheld frame does not arrive, so the wait for the next one has an end.
             let patience = Duration::from_secs(12);
             while let Ok(Ok(Some(line))) = tokio::time::timeout(patience, lines.next_line()).await {
                 frames.push(line);

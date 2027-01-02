@@ -230,7 +230,9 @@ pub struct VaultArgs {
     /// Keep real credentials out of the command. Each vaulted name is set to a random phantom token
     /// in the command's environment. TaintLock swaps in the real value only inside its own outbound
     /// proxy, only for an allowlisted host that the secret is bound to, and only when the session's
-    /// taint policy allows it.
+    /// taint policy allows it. A session taints itself: a GET to a host outside
+    /// taint.trusted_read_hosts counts as an untrusted read, so the second request of a `git clone`
+    /// or a second `gh` call is refused under `deny` and asked about under `prompt`.
     #[arg(long, default_value_t = false)]
     pub vault: bool,
 
@@ -1720,6 +1722,7 @@ fn handle_pending_inner(args: PendingArgs) -> Result<u8> {
 #[cfg(test)]
 mod vault_cli_tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn run_args(config: &Path) -> RunArgs {
         let config = config.to_str().unwrap();
@@ -1736,6 +1739,26 @@ mod vault_cli_tests {
             panic!("expected a run command");
         };
         args
+    }
+
+    #[test]
+    fn the_help_of_run_and_wrap_says_that_a_session_taints_itself() {
+        for name in ["run", "wrap"] {
+            let mut cli = Cli::command();
+            let command = cli.find_subcommand_mut(name).unwrap();
+            for help in [command.render_help(), command.render_long_help()] {
+                let help = help.to_string();
+                let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+                for part in [
+                    "A session taints itself: a GET to a host outside taint.trusted_read_hosts \
+                     counts as an untrusted read",
+                    "the second request of a `git clone` or a second `gh` call is refused under \
+                     `deny` and asked about under `prompt`",
+                ] {
+                    assert!(help.contains(part), "{name}: {part} is not in {help}");
+                }
+            }
+        }
     }
 
     #[test]

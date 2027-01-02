@@ -1324,7 +1324,7 @@ mod tests {
     ) -> std::result::Result<AuthorizedRequest, RequestDenied> {
         let path_only = target_path.split('?').next().unwrap_or(target_path);
 
-        // 1. Never allow minted handles or raw secret bytes inside URL paths/queries or bodies.
+        // 1. Refuse minted handles and raw secret bytes inside URL paths/queries and bodies.
         for entry in &vault.entries {
             if target_path.contains(entry.handle.as_str()) {
                 return Err(RequestDenied {
