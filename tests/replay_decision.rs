@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{json, Value};
-use taintlock::audit::{AuditDecision, AuditEvent, AuditLogger, AuditSurface, OwaspTag};
+use taintlock::audit::{
+    compute_record_hash, AuditDecision, AuditEvent, AuditLogger, AuditRecord, AuditSurface,
+    OwaspTag, GENESIS_PREV_HASH,
+};
 use taintlock::config::Config;
 use taintlock::lockfile::sha256_hex;
 use taintlock::replay::{analyze, load_trace, HYPOTHETICAL};
@@ -374,6 +377,76 @@ fn legacy_records_are_listed_as_insufficient_evidence_never_as_agreement() {
     assert_eq!(report["comparison"]["status"], "refused");
     assert!(report["comparison"].get("decisions").is_none());
     assert_eq!(report["candidate_policy"], Value::Null);
+}
+
+/// The audit log of a fixture with one more MCP record before its only decision, chained again.
+fn with_mcp_record(name: &str, event_type: &str, decision: AuditDecision) -> String {
+    let mut records: Vec<AuditRecord> = fs::read_to_string(fixture(name))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at = records
+        .iter()
+        .position(|r| r.event_type == "taint_sink_held_pending")
+        .unwrap();
+    let mut added = records[at].clone();
+    added.surface = AuditSurface::Mcp;
+    added.event_type = event_type.to_string();
+    added.owasp_tag = OwaspTag::Asi04;
+    added.decision = decision;
+    added.details = json!({"server": "tracker", "reason": "fictional"});
+    records.insert(at, added);
+
+    let mut prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut out = String::new();
+    for (seq, record) in records.iter_mut().enumerate() {
+        record.seq = seq as u64;
+        record.prev_hash = prev_hash;
+        record.entry_hash = compute_record_hash(record).unwrap();
+        prev_hash = record.entry_hash.clone();
+        out.push_str(&serde_json::to_string(record).unwrap());
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn a_refused_mcp_server_message_is_no_gap_and_later_decisions_still_match() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let run = |event_type: &str, decision: AuditDecision| {
+        let log = with_mcp_record("F1/1001", event_type, decision);
+        let trace = load_trace(log.as_bytes(), &policy(RECORDED)).unwrap();
+        let events = serde_json::to_value(&trace.events).unwrap();
+        let of_type = |kind: &str| {
+            let events = events.as_array().unwrap().iter();
+            events.filter(|e| e["event"]["type"] == kind).count()
+        };
+        fs::write(&path, log).unwrap();
+        let (report, code) = check(&path);
+        let f = report["faithfulness"].clone();
+        (of_type("gap"), of_type("non_decision"), f, code)
+    };
+
+    // An event of the same shape with an unknown name does end the evidence.
+    let (gaps, known_before, f, code) = run("fictional_future_event", AuditDecision::Kill);
+    assert_eq!((gaps, code), (1, 4), "{f}");
+    assert_eq!(f["matches"], 0);
+    assert_eq!(f["decisions"][0]["reason"], "state_unknown_after_gap");
+
+    for (event_type, decision) in [
+        ("mcp_malformed_message_killed", AuditDecision::Kill),
+        ("mcp_unsolicited_response_dropped", AuditDecision::Deny),
+    ] {
+        let (gaps, known, f, code) = run(event_type, decision);
+        assert_eq!((gaps, code), (0, 0), "{event_type}: {f}");
+        assert_eq!(known, known_before + 1, "{event_type}");
+        assert_eq!(f["matches"], 1, "{event_type}: {f}");
+        assert_eq!(f["insufficient_evidence"], 0, "{event_type}: {f}");
+        assert_eq!(f["decisions"][0]["outcome"], "match", "{event_type}");
+        assert_eq!(f["decisions"][0]["reason"], Value::Null, "{event_type}");
+    }
 }
 
 #[test]

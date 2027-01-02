@@ -1251,6 +1251,59 @@ fn a_redacted_snapshot_is_read_as_untrusted_data() {
 }
 
 #[test]
+fn a_redacted_review_names_refused_mcp_server_messages() {
+    let fx = fixture();
+    let mut logger = AuditLogger::open(&fx.audit).unwrap();
+    for (event_type, decision) in [
+        ("mcp_unsolicited_response_dropped", AuditDecision::Deny),
+        ("mcp_malformed_message_killed", AuditDecision::Kill),
+        ("private_event_name", AuditDecision::Deny),
+    ] {
+        logger
+            .append(AuditEvent {
+                session_id: SESSION.into(),
+                surface: AuditSurface::Mcp,
+                event_type: event_type.into(),
+                owasp_tag: OwaspTag::Asi04,
+                decision,
+                details: json!({"server": "brindle_payouts", "reason": "fictional"}),
+                timestamp: None,
+            })
+            .unwrap();
+    }
+    drop(logger);
+
+    let shown = |v: &Value| -> Vec<(String, String)> {
+        let decisions = v["sessions"][0]["decisions"].as_array().unwrap();
+        let field = |d: &Value, key: &str| d[key].as_str().unwrap().to_string();
+        decisions
+            .iter()
+            .map(|d| (field(d, "event_type"), field(d, "outcome")))
+            .collect()
+    };
+    let expected = [
+        ("mcp_unsolicited_response_dropped", "denied"),
+        ("mcp_malformed_message_killed", "killed"),
+        ("other_event", "denied"),
+    ]
+    .map(|(event_type, outcome)| (event_type.to_string(), outcome.to_string()));
+
+    let handoff = json_of(&fx, &["--audit", p(&fx.audit), "--handoff"]);
+    assert_eq!(shown(&handoff), expected);
+    assert!(!handoff.to_string().contains("brindle_payouts"));
+
+    // The names also survive when the handoff is opened again as a redacted snapshot.
+    let dir = fx.root.path().join("shared");
+    fs::create_dir(&dir).unwrap();
+    let bundle = json!({"mode": "redacted_snapshot", "handoff": "handoff.json"});
+    fs::write(dir.join("review-bundle.json"), bundle.to_string()).unwrap();
+    fs::write(dir.join("handoff.json"), handoff.to_string()).unwrap();
+    let reopened = json_of(&fx, &["--dir", p(&dir)]);
+    assert_eq!(reopened["view"], "redacted_snapshot");
+    assert_eq!(shown(&reopened["snapshot"]), expected);
+}
+
+#[test]
 fn discovery_rejects_ambiguity_and_links_that_leave_the_directory() {
     use std::os::unix::fs::symlink;
     let fx = fixture();
