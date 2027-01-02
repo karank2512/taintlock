@@ -1,7 +1,7 @@
 # What the tests cover, and where they run
 
 Hosted CI runs a reviewed list of offline, defensive targets, not the whole suite. This page lists
-all 23 integration targets in `tests/`, so that a green check is not read as more than it is. The
+all 24 integration targets in `tests/`, so that a green check is not read as more than it is. The
 list itself is in [ci.yml](../.github/workflows/ci.yml).
 
 Every target uses fictional data, fake keys, loopback servers and temporary directories. No test needs
@@ -13,7 +13,8 @@ Both jobs run Clippy on the targets below, the unit tests (`--lib`) and a releas
 checks formatting. The Linux numbers were measured in a local run on Linux x86_64. **The macOS numbers
 are expected counts, not results:** they are derived from the conditional compilation (`#[cfg(...)]`)
 of the tests and the one explicit skip described below. The macOS job passed in hosted CI on 30 December
-2026 at commit `32e029e`, but its counts were not compared with this table.
+2026 at commit `32e029e`, but its counts were not compared with this table. `review_attention` was added
+later and was not part of that run.
 
 | Target | Linux x86_64 | macOS arm64 (expected) | What it checks |
 | :--- | :--- | :--- | :--- |
@@ -26,6 +27,7 @@ of the tests and the one explicit skip described below. The macOS job passed in 
 | `demo_comparison` | 8 | 8 | `taintlock demo` |
 | `source_tracking_provenance` | 38 | 37 | Source classification and `resource_rules` |
 | `review_experience` | 25 | 25 | `taintlock review` and redacted handoffs |
+| `review_attention` | 11 | 11 | The `ATTENTION` block, refusal categories and hook verdicts in `taintlock review` |
 | `replay_decision` | 70 | 70 | `taintlock replay` and the Python reader |
 | `mcp_approval_preview` | 11 | 10 | The approval prompt for MCP writes |
 | `late_approval` | 13 | 10 | Approvals that arrive after the caller has gone |

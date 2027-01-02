@@ -54,6 +54,7 @@ jobs:
           --test demo_comparison
           --test source_tracking_provenance
           --test review_experience
+          --test review_attention
           --test replay_decision
           --test mcp_approval_preview
           --test late_approval
@@ -75,6 +76,7 @@ jobs:
           timeout 300 cargo test --locked --test demo_comparison -- --test-threads=2
           timeout 300 cargo test --locked --test source_tracking_provenance -- --test-threads=2
           timeout 300 cargo test --locked --test review_experience -- --test-threads=2
+          timeout 300 cargo test --locked --test review_attention -- --test-threads=2
           timeout 300 cargo test --locked --test replay_decision -- --test-threads=2
           timeout 300 cargo test --locked --test mcp_approval_preview -- --test-threads=2
           timeout 300 cargo test --locked --test late_approval -- --test-threads=2
@@ -123,6 +125,7 @@ jobs:
           --test demo_comparison
           --test source_tracking_provenance
           --test review_experience
+          --test review_attention
           --test replay_decision
           --test mcp_approval_preview
           --test late_approval
@@ -147,6 +150,7 @@ jobs:
           cargo test --locked --test demo_comparison -- --test-threads=2
           cargo test --locked --test source_tracking_provenance -- --test-threads=2
           cargo test --locked --test review_experience -- --test-threads=2
+          cargo test --locked --test review_attention -- --test-threads=2
           cargo test --locked --test replay_decision -- --test-threads=2
           cargo test --locked --test mcp_approval_preview -- --test-threads=2 --skip mcp_approval_without_terminal_denies_fail_closed
           cargo test --locked --test late_approval -- --test-threads=2
