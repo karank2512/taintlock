@@ -104,7 +104,7 @@ impl SandboxSpec {
     }
 }
 
-/// Configured read denials plus every vaulted `env_file` path, canonicalized.
+/// Configured read denials plus every dotenv path the policy names, canonicalized.
 pub(crate) fn resolved_deny_read(
     cfg: &Config,
     workspace: &Path,
@@ -118,10 +118,12 @@ pub(crate) fn resolved_deny_read(
         .map(|entry| expand_path(entry, workspace, home));
     let vaulted = cfg.secrets.iter().filter_map(|s| match &s.source {
         SecretSource::EnvFile { path, .. } => Some(expand_path(path, base_dir, home)),
-        SecretSource::Keychain { .. } => None,
+        SecretSource::Keychain { .. } | SecretSource::Env { .. } => None,
     });
+    let captured = cfg.vault.iter().flat_map(|vault| &vault.env_files);
+    let captured = captured.map(|path| expand_path(path, base_dir, home));
     let mut out = Vec::new();
-    for path in configured.chain(vaulted) {
+    for path in configured.chain(vaulted).chain(captured) {
         let resolved = resolve_canonical_path(&path);
         if !out.contains(&resolved) {
             out.push(resolved);

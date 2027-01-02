@@ -735,7 +735,7 @@ impl BoxSpec {
     }
 
     /// Whether the box has the host's `path`, masked or not.
-    fn shows(&self, path: &Path) -> bool {
+    pub(crate) fn shows(&self, path: &Path) -> bool {
         if self.is_writable(path) || self.read_only.iter().any(|shown| path.starts_with(shown)) {
             return true;
         }
@@ -745,7 +745,7 @@ impl BoxSpec {
         !empty && system.any(|(dir, _)| path.starts_with(dir))
     }
 
-    fn is_masked(&self, path: &Path) -> bool {
+    pub(crate) fn is_masked(&self, path: &Path) -> bool {
         self.masks.iter().any(|(mask, _)| path.starts_with(mask))
     }
 

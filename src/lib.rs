@@ -31,4 +31,5 @@ pub mod shims;
 pub mod taint;
 pub mod timeutil;
 pub mod vault;
+pub mod vault_env;
 pub mod wrap;

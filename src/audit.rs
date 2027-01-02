@@ -1,4 +1,5 @@
 use nix::fcntl::{flock, FlockArg};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::{
@@ -12,12 +13,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::config::Config;
 use crate::error::{Result, TaintLockError};
 use crate::lockfile::{
     canonical_json_string, canonicalize_json_value, sha256_hex, validate_raw_sha256_hex,
 };
 use crate::sandbox::normalize_lexical;
+use crate::scrubber::ScrubRuleSet;
+use crate::taint::GateClosure;
 use crate::timeutil::now_utc_rfc3339;
+use crate::vault::SecretVault;
 
 /// Genesis prev_hash for the first record (seq = 0) of every audit chain.
 pub const GENESIS_PREV_HASH: &str =
@@ -188,6 +193,143 @@ impl LockCutoff {
     }
 }
 
+/// Keys whose values come from a closed list in TaintLock. A secret that happens to be part of such
+/// a word must not change it, or the log would mean something else.
+const CLOSED_KEYS: [&str; 23] = [
+    "basis",
+    "channel",
+    "classification",
+    "classification_scope",
+    "door",
+    "enforcement_mode",
+    "evaluation_record",
+    "evaluator_version",
+    "human_answer",
+    "id_type",
+    "label",
+    "launch",
+    "mode",
+    "policy_rule",
+    "pre_human_verdict",
+    "schema",
+    "scheme",
+    "shell_enforcement",
+    "shell_network_write",
+    "sink_kind",
+    "stage",
+    "trigger",
+    "vendor",
+];
+
+/// Values of any key that are part of a protocol rather than text.
+const PROTOCOL_WORDS: [&str; 12] = [
+    "CONNECT",
+    "DELETE",
+    "GET",
+    "HEAD",
+    "OPTIONS",
+    "PATCH",
+    "POST",
+    "PUT",
+    "notifications/tools/list_changed",
+    "resources/read",
+    "tools/call",
+    "tools/list",
+];
+
+/// Takes vaulted secrets and session tokens out of audit details before they are stored or hashed.
+///
+/// Only values are changed. Keys, digests, references, words from a closed list and the names that
+/// the policy itself uses stay as they are, so that a log can still be verified and replayed.
+#[derive(Debug, Clone)]
+pub struct AuditRedactor {
+    secrets: Arc<ScrubRuleSet>,
+    tokens: Arc<ScrubRuleSet>,
+    policy_names: BTreeSet<String>,
+}
+
+impl AuditRedactor {
+    /// The redactor for a session, or `None` if its vault is empty.
+    pub(crate) fn new(cfg: &Config, vault: &SecretVault) -> Option<Self> {
+        let secrets = vault.scrub_rules();
+        if secrets.is_empty() {
+            return None;
+        }
+        let egress = &cfg.egress;
+        let hosts = [
+            &egress.intercept_hosts,
+            &egress.tunnel_hosts,
+            &egress.llm_hosts,
+            &egress.shell_hosts,
+        ];
+        let mut policy_names: BTreeSet<String> = hosts.into_iter().flatten().cloned().collect();
+        policy_names.extend(vault.values().map(|(name, _)| name.to_string()));
+        for server in &cfg.mcp_servers {
+            policy_names.insert(server.name.clone());
+            for tool in server.tools.keys() {
+                policy_names.extend([tool.clone(), format!("{}.{tool}", server.name)]);
+            }
+            for rule in &server.resource_rules {
+                policy_names.extend([rule.id.clone(), rule.origin.clone()]);
+            }
+        }
+        Some(Self {
+            secrets,
+            tokens: vault.token_rules(),
+            policy_names,
+        })
+    }
+
+    pub(crate) fn redact(&self, details: &mut Value) {
+        for text in free_texts(details) {
+            self.redact_text(text);
+        }
+    }
+
+    fn redact_text(&self, text: &mut String) {
+        let fixed = PROTOCOL_WORDS.contains(&text.as_str())
+            || self.policy_names.contains(text.as_str())
+            || GateClosure::known_reason(text).is_some();
+        if fixed {
+            return;
+        }
+        for rules in [&self.secrets, &self.tokens] {
+            let (clean, hits) = rules.scrub_str(text);
+            if !hits.is_empty() {
+                *text = clean;
+            }
+        }
+    }
+}
+
+/// The string values of `details` that can hold text from outside: no keys, no digests, no
+/// references and no words from a closed list.
+pub(crate) fn free_texts(details: &mut Value) -> Vec<&mut String> {
+    match details {
+        Value::String(text) => vec![text],
+        Value::Array(items) => items.iter_mut().flat_map(free_texts).collect(),
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(key, value)| {
+                let reference = value.as_str().is_some_and(|text| is_reference(key, text));
+                !reference && !CLOSED_KEYS.contains(&key.as_str())
+            })
+            .flat_map(|(_, value)| free_texts(value))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Vec::new(),
+    }
+}
+
+/// Whether `text` is a digest or a random reference, under a key that stands for one.
+fn is_reference(key: &str, text: &str) -> bool {
+    let named = ["_sha256", "_hash", "_ref"]
+        .iter()
+        .any(|end| key.ends_with(end))
+        || ["pending_id", "supersedes"].contains(&key);
+    let random = text.rsplit([':', '_']).next().unwrap_or(text);
+    named && random.len() >= 16 && random.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Append-only hash-chained JSONL audit logger.
 /// On open, any existing file is fully verified before new records may be appended.
 ///
@@ -203,6 +345,7 @@ pub struct AuditLogger {
     last_hash: String,
     lock_limit: Duration,
     cutoff: LockCutoff,
+    redactor: Option<AuditRedactor>,
 }
 
 impl AuditLogger {
@@ -230,6 +373,7 @@ impl AuditLogger {
             last_hash: GENESIS_PREV_HASH.into(),
             lock_limit: LOCK_LIMIT,
             cutoff,
+            redactor: None,
         };
         logger.refresh(&mut file)?;
         Ok(logger)
@@ -296,6 +440,13 @@ impl AuditLogger {
         &self.path
     }
 
+    /// Redact the details of every later record with `redactor`, unless there is one already.
+    pub(crate) fn redact_with(&mut self, redactor: Option<AuditRedactor>) {
+        if self.redactor.is_none() {
+            self.redactor = redactor;
+        }
+    }
+
     /// Change how long one record may wait for the lock.
     pub fn set_lock_limit(&mut self, limit: Duration) {
         self.lock_limit = limit;
@@ -324,7 +475,10 @@ impl AuditLogger {
         result
     }
 
-    fn append_locked(&mut self, event: AuditEvent) -> Result<AuditRecord> {
+    fn append_locked(&mut self, mut event: AuditEvent) -> Result<AuditRecord> {
+        if let Some(redactor) = &self.redactor {
+            redactor.redact(&mut event.details);
+        }
         let mut file = locked_file(&self.path, false, self.lock_limit, &self.cutoff)?;
         self.refresh(&mut file)?;
         if event.session_id.trim().is_empty() {
@@ -755,5 +909,107 @@ mod explanation_tests {
             .to_string();
         assert!(error.contains("no explanation returned"));
         assert!(!error.contains("invalid JSON record"));
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::config::AuthMode;
+    use crate::vault::{SecretOrigin, TokenFormat, VaultItem};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    fn redactor(secrets: &[(&str, &str)]) -> (AuditRedactor, SecretVault) {
+        let items = secrets.iter().map(|(name, value)| VaultItem {
+            name: name.to_string(),
+            value: Zeroizing::new(value.to_string()),
+            inject: Vec::new(),
+            origin: SecretOrigin::EnvFile,
+        });
+        let vault = SecretVault::from_items(items.collect(), TokenFormat::Phantom).unwrap();
+        let cfg = Config::from_yaml_str(&Config::starter_yaml(AuthMode::ApiKey)).unwrap();
+        (AuditRedactor::new(&cfg, &vault).unwrap(), vault)
+    }
+
+    #[test]
+    fn u8_nested_text_is_redacted_and_the_rest_is_kept() {
+        let (redactor, vault) = redactor(&[("KEY", "fixture-value")]);
+        let token = vault.handle_for("KEY").unwrap();
+        let mut details = json!({
+            "path": "/a/fixture-value",
+            "list": ["x fixture-value y", 7, null, {"deep": format!("t={token}")}],
+            "count": 1234,
+            "flag": true,
+        });
+        redactor.redact(&mut details);
+        assert_eq!(
+            details,
+            json!({
+                "path": "/a/[REDACTED:KEY]",
+                "list": ["x [REDACTED:KEY] y", 7, null, {"deep": "t=[PHANTOM:KEY]"}],
+                "count": 1234,
+                "flag": true,
+            })
+        );
+    }
+
+    #[test]
+    fn a4_a_short_value_cannot_rename_the_schema() {
+        // Each of these values is a word of the schema, or a part of one.
+        for word in [
+            "host",
+            "allow",
+            "http",
+            "POST",
+            "GET ",
+            "0000",
+            "trusted",
+            "api.anthropic.com",
+        ] {
+            let (redactor, _) = redactor(&[("KEY", word)]);
+            let digest = "0".repeat(64);
+            let details = json!({
+                "host": "api.anthropic.com",
+                "method": "POST",
+                "channel": "http",
+                "classification": "trusted",
+                "action_sha256": digest,
+                "request_ref": "req_00000000000000000000000000000000",
+                "basis": "host_allowlist",
+                "reason": "no hook session start receipt yet",
+                "verdict_sha256": digest,
+            });
+            let mut redacted = details.clone();
+            redactor.redact(&mut redacted);
+            assert_eq!(redacted, details, "{word}");
+        }
+        // A key that ends like a reference does not protect text that is none.
+        let (redactor, _) = redactor(&[("KEY", "fixture-value")]);
+        let mut details = json!({"some_ref": "fixture-value", "action_sha256": "fixture-value"});
+        redactor.redact(&mut details);
+        assert!(!details.to_string().contains("fixture-value"), "{details}");
+    }
+
+    #[test]
+    fn a1_the_log_is_redacted_before_it_is_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit");
+        let mut log = AuditLogger::open(&path).unwrap();
+        log.redact_with(Some(redactor(&[("KEY", "fixture-value")]).0));
+        let record = log
+            .append(AuditEvent {
+                session_id: "fixture".into(),
+                surface: AuditSurface::Http,
+                event_type: "fixture".into(),
+                owasp_tag: OwaspTag::None,
+                decision: AuditDecision::Info,
+                details: json!({"path": "/fixture-value"}),
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(record.details["path"], "/[REDACTED:KEY]");
+        assert_eq!(verify_audit_log(&path).unwrap().record_count, 1);
+        assert!(!fs::read_to_string(&path).unwrap().contains("fixture-value"));
     }
 }
