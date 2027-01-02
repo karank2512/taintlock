@@ -75,14 +75,14 @@ If any output differs, that is a useful bug report. Include your platform and th
 | One integration target | `cargo test --locked --test pending_workflow` |
 | Everything | `make check` |
 
-CI runs formatting, lints, the unit tests and 16 of the 23 integration targets, on Linux x86_64 and
+CI runs formatting, lints, the unit tests and 17 of the 24 integration targets, on Linux x86_64 and
 macOS arm64. [docs/TESTING.md](docs/TESTING.md) lists what runs where and why the rest does not. Run the
 target nearest to your change before you push:
 
 | Area | Target |
 | :--- | :--- |
 | Demo | `demo_comparison` |
-| Review and handoff | `review_experience` |
+| Review and handoff | `review_experience`, `review_attention` |
 | Source tracking, `resource_rules` | `source_tracking_provenance` |
 | Replay and the reader | `replay_decision` |
 | MCP proxy and approval prompt | `mcp_approval_preview`, `late_approval` and `mcp_proxy_rugpull` (not in CI) |
